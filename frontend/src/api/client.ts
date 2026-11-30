@@ -241,6 +241,23 @@ function wordEvidencePath(id: string, revisionId: string, mapId: string) {
   return `/v1/file-entries/${encodeURIComponent(id)}/word-evidence/${encodeURIComponent(revisionId)}/${encodeURIComponent(mapId)}`;
 }
 
+export type PdfRegion = {kind: string; text: string; caption: string;
+  bbox: [number, number, number, number] | null;
+  grid: {rows: number; cols: number; cells: {row: number; col: number; rowspan: number; colspan: number; text: string; header: boolean}[]} | null};
+export type PdfRevision = {revision_id: string;
+  original_verification?: "verified" | "not_checked";
+  coverage: {total: number; pages: {page: number; engine: string; status: string; warnings: string[]}[]};
+  layout: {complete: boolean; warning: string | null; pages: {page: number; regions: PdfRegion[]}[]} | null;
+  segments: {page: number; kind: string; asset_ids: string[]; text: string}[]};
+const revisionsPath = (id: string) => `/v1/file-entries/${encodeURIComponent(id)}/pdf-revisions`;
+export const pdfRevisions = {
+  list: (id: string) => _request<{versions: string[]; vision_available: boolean}>(revisionsPath(id)),
+  build: (id: string, allow: boolean) => _request<{revision_id: string}>(revisionsPath(id),
+    {method: "POST", body: JSON.stringify({allow_vision: allow})}),
+  read: (id: string, rid: string) => _request<PdfRevision>(revisionsPath(id) + "/" + encodeURIComponent(rid)),
+  url: (id: string, rid: string) => _base + revisionsPath(id) + "/" + encodeURIComponent(rid),
+};
+
 export const fileEntries = {
   metadata: (id: string) =>
     _request<FileMetadata>(`/v1/file-entries/${encodeURIComponent(id)}/metadata`),

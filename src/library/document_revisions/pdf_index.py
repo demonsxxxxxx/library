@@ -31,7 +31,8 @@ async def index_pdf_revision(ctx: PipelineContext, ref: RevisionRef, pipeline: P
     coverage = {
         "revision_id": str(ref.revision_id), "parser": manifest.parser.name,
         "parse_status": manifest.status, "failed_pages": list(c.failed), "partial_pages": list(c.partial),
-        "indexed_pages": c.processed, "max_index_pages": MAX_PDF_PAGES, "indexed_partial": manifest.status != "parsed",
+        "indexed_pages": c.processed, "max_index_pages": max(MAX_PDF_PAGES, c.total),
+        "indexed_partial": manifest.status != "parsed",
         "partial_reasons": sorted({reason for pg in c.pages for reason in pg.warnings}),
     }
     if manifest.parser.ocr_backend:

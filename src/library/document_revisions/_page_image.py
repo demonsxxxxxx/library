@@ -1,12 +1,14 @@
 """Render a physical page in its own PDFium process (PDFium is not thread-safe)."""
 import io
 import sys
+from pathlib import Path
 
 import pypdfium2 as pdfium
 
 
 def main():
-    with pdfium.PdfDocument(sys.stdin.buffer.read()) as doc:
+    source = Path(sys.argv[2]) if len(sys.argv) > 2 else sys.stdin.buffer.read()
+    with pdfium.PdfDocument(source) as doc:
         n = int(sys.argv[1])
         if not 1 <= n <= len(doc):
             raise ValueError("no such physical page")
