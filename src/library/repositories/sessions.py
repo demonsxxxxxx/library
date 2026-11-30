@@ -430,6 +430,7 @@ async def append_tool_call(
     tool_call_id: str | None = None,
     tool_index: int | None = None,
     turn: int | None = None,
+    visible_result: Any = None,
 ) -> None:
     """Append one tool call record to conversation.tool_calls and bump totals."""
     conv = await db.get(Conversation, conversation_id)
@@ -449,6 +450,8 @@ async def append_tool_call(
         record["tool_index"] = int(tool_index)
     if turn is not None:
         record["turn"] = int(turn)
+    if visible_result is not None:
+        record["visible_result"] = visible_result
     conv.tool_calls = list(conv.tool_calls or []) + [record]
     conv.total_tool_calls = (conv.total_tool_calls or 0) + 1
     conv.total_duration_ms = (conv.total_duration_ms or 0) + duration_ms

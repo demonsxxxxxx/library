@@ -44,6 +44,7 @@ _ENV_PREFIXES = (
     "SEMANTIC_",
     "STORAGE_",
     "WEBDAV_",
+    "WORD_REVISION_",
     "WORKER_",
 )
 

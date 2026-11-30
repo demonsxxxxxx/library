@@ -17,6 +17,7 @@ import {
   PdfView,
   TextView,
 } from "./FileViewerViews";
+import { WordEvidenceView } from "./viewers/WordEvidenceViewer";
 
 export interface ViewerLocator {
   quote?: string;
@@ -26,6 +27,9 @@ export interface ViewerLocator {
   sheet?: string;
   cell?: string;
   row?: string;
+  revisionId?: string;
+  sourceMapId?: string;
+  sourceRange?: string;
 }
 
 interface Props {
@@ -104,6 +108,10 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
   const blockLoc = locator?.block ? parseInt(locator.block, 10) : null;
   const rowLoc = locator?.row ? parseInt(locator.row, 10) : null;
   const quoteLoc = locator?.quote || null;
+  const wordCitation = kind === "docx" && Boolean(locator?.revisionId || locator?.sourceMapId);
+  const citationKey = `${entryId}:${locator?.revisionId}:${locator?.sourceMapId}:${locator?.sourceRange}`;
+  const [originalKey, setOriginalKey] = useState<string | null>(null);
+  const showWordEvidence = wordCitation && originalKey !== citationKey;
 
   useEffect(() => {
     if (kind === "pdf" && locator && onLocatorConsumed) onLocatorConsumed();
@@ -181,6 +189,10 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
 
         {!needsHydrate && (
           <>
+            {showWordEvidence && locator && (
+              <WordEvidenceView key={citationKey} entryId={entryId} locator={locator}
+                onOpenOriginal={() => setOriginalKey(citationKey)} />
+            )}
             {kind === "pdf" && (
               <PdfView
                 url={contentUrl}
@@ -213,20 +225,30 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
                 onScrolled={onLocatorConsumed}
               />
             )}
-            {isOfficeKind(kind) && (
-              <OfficeDocumentView
+            {isOfficeKind(kind) && !showWordEvidence && (
+              <div className="flex h-full min-h-0 flex-col">
+                {wordCitation && (
+                  <button type="button" onClick={() => setOriginalKey(null)}
+                    className="shrink-0 self-start px-4 py-2 text-sm text-accent hover:underline">
+                    {t.viewer.wordBackToEvidence}
+                  </button>
+                )}
+                <div className="min-h-0 flex-1">
+                <OfficeDocumentView
                 url={contentUrl}
                 format={kind}
                 name={name}
                 downloadUrl={downloadUrl}
-                quote={quoteLoc}
+                quote={wordCitation ? null : quoteLoc}
                 page={Number.isFinite(pageLoc as number) ? (pageLoc as number) : null}
                 block={Number.isFinite(blockLoc as number) ? (blockLoc as number) : null}
                 sheet={locator?.sheet || null}
                 cell={locator?.cell || null}
                 row={Number.isFinite(rowLoc as number) ? (rowLoc as number) : null}
                 onScrolled={onLocatorConsumed}
-              />
+                />
+                </div>
+              </div>
             )}
             {kind === "epub" && (
               <EpubView
