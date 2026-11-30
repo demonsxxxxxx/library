@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from sqlalchemy import text
 
+from library.config import get_settings
 from library.db.models import (
     Catalog,
     EntryTag,
@@ -37,6 +38,7 @@ from library.db.models import (
 )
 from library.repositories import audit_events as audit_events_repo
 from library.db.session import session_scope
+from library.document_revisions.models import RevisionRef
 from library.pipelines import resolve_pipeline
 from library.pipelines.base import PipelineContext, PipelineResult, TagSuggestion
 from library.repositories import catalogs as catalogs_repo
@@ -141,8 +143,30 @@ async def handle_ingest_file(payload: Mapping[str, Any]) -> None:
     # --- phase 2: pipeline -------------------------------------------------
     try:
         await check_ingest_delivery()
+        settings = get_settings()
+        external_pdf = settings.pdf_ingest_parser == "weknora-builtin" and pipeline.name == "pdf"
+        office_format = None
+        if settings.office_ingest_parser in {"anydoc", "docling-office", "weknora-builtin"}:
+            office_format = {"docx":"docx", "spreadsheet":"xlsx", "pptx":"pptx"}.get(pipeline.name)
+            if ((settings.office_ingest_parser == "docling-office" and office_format not in settings.office_docling_formats)
+                    or (ctx.original_ext or "").lower().lstrip(".") != office_format):
+                office_format = None  # Macro/legacy formats retain their old handler.
+        ref = None
+        if office_format or external_pdf or (settings.document_revision_ingest_enabled and pipeline.name in {"pdf", "docx"}):
+            from library.document_revisions.ingest import archive_delivery
+            with measure_stage("revision_archive"):
+                ref = await archive_delivery(ctx, entry_id, office_format or pipeline.name, storage, payload.get("_task_id"),
+                                             use_weknora=external_pdf, use_office=bool(office_format))
+            await check_ingest_delivery()
         with measure_stage("pipeline_total"):
-            result = await pipeline.run(ctx=ctx, storage=storage)
+            if office_format:
+                from library.document_revisions.office import index_office_revision
+                result = await index_office_revision(ctx, ref, office_format)
+            elif external_pdf:
+                from library.document_revisions.pdf_index import index_pdf_revision
+                result = await index_pdf_revision(ctx, ref, pipeline)
+            else:
+                result = await pipeline.run(ctx=ctx, storage=storage)
     except Exception:
         await _mark_failed(file_id, reason="pipeline_exception")
         raise
@@ -150,7 +174,7 @@ async def handle_ingest_file(payload: Mapping[str, Any]) -> None:
     # --- phase 3: persist --------------------------------------------------
     with measure_stage("status_persist"):
         async with session_scope() as session:
-            await _persist(session, file_id=file_id, entry_id=entry_id, result=result)
+            await _persist(session, file_id=file_id, entry_id=entry_id, result=result, revision_ref=ref)
             await session.commit()
     with measure_stage("embedding"):
         await check_ingest_delivery()
@@ -271,6 +295,7 @@ async def _persist(
     file_id: str,
     entry_id: str,
     result: PipelineResult,
+    revision_ref: RevisionRef | None = None,
 ) -> None:
     # This phase owns a fresh transaction. Acquire SQLite's writer before
     # reading shared catalog/tag identities: deferred read-then-write lets
@@ -300,6 +325,16 @@ async def _persist(
         file_row.ingested_at = now
     file_row.ingest_status = "done"
     file_row.updated_at = now
+    settings = get_settings()
+    extension = (file_row.original_ext or "").lower().lstrip(".")
+    index_revision = ((extension == "docx" and settings.word_revision_recall_enabled)
+                      or (extension == "pdf" and settings.pdf_revision_recall_enabled))
+    if revision_ref is not None and index_revision:
+        from library.document_revisions.passages import active_ref, index_passages
+
+        owner = await session.get(FileEntry, revision_ref.document.entry_id)
+        if owner is not None and active_ref(owner.id, file_row) == revision_ref:
+            await index_passages(session, owner, file_row)
 
     # --- entry per-position fields ----------------------------------------
     catalog_id = None

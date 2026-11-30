@@ -32,6 +32,7 @@ from library.db.models.ai_structural import (
 from library.db.models.ai_recall import EntryRelation, Journal
 from library.db.models.task_outcomes import TaskOutcome
 from library.db.models.tasks import Task
+from library.db.models.revision_passage import revision_passages
 
 __all__ = [
     "AuditEvent",
@@ -51,4 +52,5 @@ __all__ = [
     "Task",
     "TaskOutcome",
     "View",
+    "revision_passages",
 ]

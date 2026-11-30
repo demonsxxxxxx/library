@@ -40,6 +40,7 @@ export function LibraryPage() {
   const [expandPath, setExpandPath] = useState<string[]>([]);
   const [pendingEntryId, setPendingEntryId] = useState<string | null>(null);
   const [pendingLocator, setPendingLocator] = useState<ViewerLocator | null>(null);
+  const [pinnedEntryId, setPinnedEntryId] = useState<string | null>(null);
   const { t } = useI18n();
 
   const [newFolderUnder, setNewFolderUnder] = useState<{ id: string | null; name: string } | null>(null);
@@ -111,12 +112,16 @@ export function LibraryPage() {
     const sheet = searchParams.get("sheet") || undefined;
     const cell = searchParams.get("cell") || undefined;
     const row = searchParams.get("row") || undefined;
+    const revisionId = searchParams.get("revision_id") || undefined;
+    const sourceMapId = searchParams.get("source_map_id") || undefined;
+    const sourceRange = searchParams.get("source_range") || undefined;
     const locator: ViewerLocator | null =
-      quote || line || page || block || sheet || cell || row
-        ? { quote, line, page, block, sheet, cell, row }
+      quote || line || page || block || sheet || cell || row || revisionId || sourceMapId
+        ? { quote, line, page, block, sheet, cell, row, revisionId, sourceMapId, sourceRange }
         : null;
     const hasLocator = Boolean(locator);
-    const locatorParams = ["q", "quote", "line", "page", "block", "sheet", "cell", "row"];
+    const locatorParams = ["q", "quote", "line", "page", "block", "sheet", "cell", "row",
+      "revision_id", "source_map_id", "source_range"];
 
     let cancelled = false;
     fileEntries
@@ -126,6 +131,7 @@ export function LibraryPage() {
           if (cancelled) return;
           setExpandPath(p.ancestors.map((a) => a.id));
           setPendingEntryId(p.entry_id);
+          setPinnedEntryId(revisionId || sourceMapId ? p.entry_id : null);
           setPendingLocator(hasLocator ? locator : null);
           const next = new URLSearchParams(searchParams);
           next.delete("entry");
@@ -286,7 +292,7 @@ export function LibraryPage() {
           <FileViewer
             entryId={selectedEntry.id}
             meta={meta}
-            locator={pendingLocator}
+            locator={!pinnedEntryId || pinnedEntryId === selectedEntry.id ? pendingLocator : null}
             onLocatorConsumed={() => setPendingLocator(null)}
             onHydrated={triggerRefresh}
           />

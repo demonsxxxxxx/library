@@ -70,6 +70,25 @@ SCHEMA: dict[str, Any] = {
             "maximum": MAX_LIMIT,
             "description": "Max candidates returned. Default 100.",
         },
+        "entry_id": {"type": "string", "description": "Verified Word entry UUID for scoped recall."},
+        "revision_id": {"type": "string", "description": "Existing Word revision pin on follow-up recall."},
+        "word_questions": {
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "description": "On a named Word document, keep all requested subquestions in order. "
+                           "Give exact short search clues per item; omit text for a structural question.",
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["question"],
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "text": {"type": "array", "maxItems": 6,
+                             "items": {"type": "string", "maxLength": 256}},
+                    "word_part": {"type": "string", "enum": ["header", "footer", "footnote"],
+                                  "description": "Only for an explicit request to read this Word part."},
+                    "part_offset": {"type": "integer", "minimum": 0,
+                                    "description": "Use next_part_offset on a same-revision follow-up."},
+                },
+            },
+        },
     },
 }
 
@@ -80,7 +99,10 @@ SCHEMA: dict[str, Any] = {
         "Preferred high-level entrypoint for broad knowledge-base material "
         "recall. Resolves tag hints, searches journal notes and entry "
         "metadata, then returns compact candidate entries for verification "
-        "and file reading."
+        "and file reading. When Word revision recall is enabled, also searches archived text. "
+        "Pass revision_read and relevant other_revision_reads unchanged as read_files reads items "
+        "for the same entry, including multiple items for questions that need several sources of evidence. "
+        "For a known Word entry, entry_id plus word_questions recalls each subquestion within one revision."
     ),
     schema=SCHEMA,
     policy=ToolPolicy(concurrency="session_serial"),
@@ -90,6 +112,10 @@ async def recall_knowledge(
     ctx: ToolContext,
     args: Mapping[str, Any],
 ) -> dict[str, Any]:
+    if {"entry_id", "revision_id", "word_questions"} & args.keys():
+        from library.agent.word_research import recall_word_questions
+
+        return await recall_word_questions(db, args)
     raw_tags = _dedupe(_string_list(args.get("tags")))
     text_terms = _dedupe(normalize_text_queries(args.get("text")))
     limit = _limit(args.get("limit"))
@@ -161,6 +187,24 @@ async def recall_knowledge(
     stages_ms["metadata"] = _elapsed_ms(started)
 
     settings = get_settings()
+    revision_formats = tuple(ext for ext, enabled in (
+        ("docx", settings.word_revision_recall_enabled), ("pdf", settings.pdf_revision_recall_enabled),
+    ) if enabled)
+    if text_terms and revision_formats:
+        started = time.monotonic()
+        from library.document_revisions.passages import search_passages
+        # Preserve explicit short phrases. Expanding "Sample Beta" to an OR on
+        # "Sample" hides the distinction between the row label and the column.
+        revision_terms = [term for phrase in text_terms for term in
+                          (_score_terms([phrase]) if len(phrase.split()) > 4 else [phrase])]
+        passages = await search_passages(db, revision_terms, fetch_limit, formats=revision_formats)
+        stages_ms["revision_text"] = _elapsed_ms(started)
+        trace["revision_text"] = len(passages)
+        _merge_entries(entry_map, passages, "revision_text")
+        for hit in passages:
+            entry_map[hit["entry_id"]]["revision_read"] = hit["revision_read"]
+            if "other_revision_reads" in hit:
+                entry_map[hit["entry_id"]]["other_revision_reads"] = hit["other_revision_reads"]
     started = time.monotonic()
     if text_terms and semantic_recall_configured():
         try:
@@ -747,6 +791,8 @@ def _score_components(
 
 
 def _rank_key_for_source(source: str) -> str | None:
+    if source == "revision_text":
+        return "revision_rank"
     if source == "metadata_tags":
         return "tag_rank"
     if source == "metadata_text":
@@ -758,7 +804,7 @@ def _rank_key_for_source(source: str) -> str | None:
 
 def _rrf_score(row: Mapping[str, Any], *, k: int = 60) -> float:
     score = 0.0
-    for key in ("tag_rank", "lexical_rank", "semantic_rank"):
+    for key in ("tag_rank", "lexical_rank", "semantic_rank", "revision_rank"):
         raw = row.get(key)
         if raw is None:
             continue
@@ -907,7 +953,7 @@ def _term_weight(term: str) -> float:
 
 def _entry_bucket(row: Mapping[str, Any]) -> str:
     matched_by = set(row.get("matched_by") or [])
-    has_lexical = "metadata_text" in matched_by
+    has_lexical = bool({"metadata_text", "revision_text"} & matched_by)
     has_semantic = "semantic" in matched_by
     if has_lexical and has_semantic:
         return "overlap"

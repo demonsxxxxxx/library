@@ -85,6 +85,12 @@ from library.agent.tool_scheduler import ScheduledTool, schedule_waves
 from library.agent.tool_locks import tool_execution_lock
 from library.agent.tools import ToolContext, all_tool_defs, get_tool
 from library.agent.types import AgentEvent, AgentTurnError, RunOptions, TurnUsage
+from library.agent.word_research import (
+    WORD_RESEARCH_NUDGE,
+    first_word_scope,
+    prepare_word_delivery,
+    render_word_delivery,
+)
 from library.citations import (
     CITATION_FOOTNOTE_RE,
     CitationFootnote,
@@ -529,6 +535,7 @@ class _DispatchStats:
     evidence_status: str | None = None
     citation_manifest: list[dict[str, Any]] | None = None
     numeric_results: list[dict[str, Any]] | None = None
+    word_delivery: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -2029,6 +2036,8 @@ async def _rewrite_footnotes_for_display(
             # printed labels or relocated by a damaged text-layer quote.
             continue
         if _is_pdf_file(file):
+            if footnote.revision_id:
+                continue  # Archived PDF evidence already pins a physical page.
             located = None
             if locate_pdf_quotes and quote:
                 located = await _locate_pdf_quote_page(
@@ -2043,6 +2052,8 @@ async def _rewrite_footnotes_for_display(
             continue
         if locate_pdf_quotes and quote:
             if _is_docx_file(file):
+                if footnote.revision_id:
+                    continue  # Never replace a pinned Word location with a first-text match.
                 block = await _locate_docx_quote_block(
                     file, quote, blocks_cache=docx_blocks_cache,
                 )
@@ -2089,15 +2100,27 @@ async def _rewrite_footnotes_for_display(
             query_quote = quote
             if quote and _is_pdf_file(file) and m.start() not in located_pdf_quotes:
                 query_quote = None
-            qs = _pick_query_string(
-                file,
-                query_quote,
-                page,
-                located_pdf_page=located_pdf_pages.get(m.start()),
-                located_docx_block=located_docx_blocks.get(m.start()),
-                located_pptx_slide=located_pptx_slides.get(m.start()),
-                located_xlsx_cell=located_xlsx_cells.get(m.start()),
-            )
+            if _is_docx_file(file) and footnote.revision_id:
+                qs = _citation_query_string([("revision_id", footnote.revision_id),
+                                             ("source_map_id", footnote.source_map_id),
+                                             ("source_range", footnote.source_range)])
+            elif _is_pdf_file(file) and footnote.revision_id:
+                from library.document_revisions.passages import active_ref
+
+                ref = active_ref(full_eid, file)
+                if ref is None or str(ref.revision_id) != footnote.revision_id or not page:
+                    return f"[^{marker}]: (archived PDF version unavailable)"
+                qs = _citation_query_string([("page", page)])
+            else:
+                qs = _pick_query_string(
+                    file,
+                    query_quote,
+                    page,
+                    located_pdf_page=located_pdf_pages.get(m.start()),
+                    located_docx_block=located_docx_blocks.get(m.start()),
+                    located_pptx_slide=located_pptx_slides.get(m.start()),
+                    located_xlsx_cell=located_xlsx_cells.get(m.start()),
+                )
             head = f"[{_escape_markdown_label(name)}](entry:{full_eid}{qs})"
         detail = _footnote_detail(reason, quote)
         if detail:
@@ -2177,6 +2200,9 @@ async def _run_execute_phase(
             )),
         ]
     )
+    word_pilot = get_settings().word_revision_recall_enabled
+    if tools_supported and word_pilot:
+        messages.append(ChatMessage(role="user", content=WORD_RESEARCH_NUDGE))
 
     settings = get_settings()
     max_execute_turns = budget_state.limit
@@ -2264,6 +2290,12 @@ async def _run_execute_phase(
             and answer_phase == "researching"
             and turn >= effective_execute_turns - 1
         ):
+            if word_pilot and (scope := first_word_scope(await _load_prior_tool_calls(conversation_id))):
+                outcome.answer = render_word_delivery(
+                    [(label, "", []) for label in scope["questions"]], [], user_message=user_message,
+                )
+                yield AgentEvent(event_type="answer", data=outcome.answer)
+                return
             enter_finalizing()
         if (
             turn >= effective_execute_turns
@@ -2497,6 +2529,15 @@ async def _run_execute_phase(
             messages.append(ChatMessage(role="tool", content=tool_result_blocks))
             last_text = resp.text or last_text
             if dispatch_stats.finish_research_requested:
+                if dispatch_stats.word_delivery is not None:
+                    outcome.answer = attach_numeric_claims(
+                        render_word_delivery(*dispatch_stats.word_delivery, user_message=user_message),
+                        dispatch_stats.numeric_results or [],
+                    )
+                    yield AgentEvent(event_type="answer", data=await _rewrite_footnotes_for_display(
+                        outcome.answer, numeric_results=dispatch_stats.numeric_results or [],
+                    ))
+                    return
                 enter_finalizing(
                     manifest=dispatch_stats.citation_manifest,
                     numbers=dispatch_stats.numeric_results,
@@ -2867,6 +2908,7 @@ async def _persist_tool_call(
     tool_call_id: str | None = None,
     tool_index: int | None = None,
     turn: int | None = None,
+    visible_result: Any = None,
 ) -> None:
     """Persist one tool_call row in its own transaction. Used by all four
     dispatch paths (unknown / exception / success / dedup-skipped)."""
@@ -2882,6 +2924,7 @@ async def _persist_tool_call(
             tool_call_id=tool_call_id,
             tool_index=tool_index,
             turn=turn,
+            **({"visible_result": visible_result} if visible_result is not None else {}),
         )
         await db.commit()
 
@@ -3000,6 +3043,7 @@ async def _dispatch_tool_calls(
         else []
     )
     finish_manifests: dict[int, list[dict[str, Any]]] = {}
+    word_deliveries: dict[int, tuple] = {}
     preflight_errors: dict[int, dict[str, Any]] = {}
 
     # ---- preflight: classify in source order, yield tool_call events ----
@@ -3093,11 +3137,17 @@ async def _dispatch_tool_calls(
 
         preflight_error = _finish_research_preflight(tc, prior_tool_calls)
         finish_manifest: list[dict[str, Any]] = []
+        if tc.name == "finish_research" and get_settings().word_revision_recall_enabled:
+            delivery, word_error = prepare_word_delivery(tc, prior_tool_calls)
+            if word_error or delivery is not None:
+                preflight_error = word_error
+            if delivery is not None:
+                word_deliveries[idx] = delivery
         if preflight_error is None:
-            finish_manifest, preflight_error = prepare_finish_citation_manifest(
-                tc,
-                prior_tool_calls,
-            )
+            if idx in word_deliveries:
+                finish_manifest = word_deliveries[idx][1]
+            else:
+                finish_manifest, preflight_error = prepare_finish_citation_manifest(tc, prior_tool_calls)
         if tc.name == "finish_research":
             finish_manifests[idx] = finish_manifest
         if preflight_error is not None:
@@ -3411,6 +3461,7 @@ async def _dispatch_tool_calls(
                     and result_ok
                 ):
                     stats.finish_research_requested = True
+                    stats.word_delivery = word_deliveries.get(idx)
                     stats.evidence_status = str(
                         result_for_model_source.get("evidence_status") or ""
                     ) or None
@@ -3436,20 +3487,29 @@ async def _dispatch_tool_calls(
                     else result_for_model_source
                 )
                 result_for_model = _copy_jsonish(model_payload)
+                trim_marker = None
                 if isinstance(result_for_model, (dict, list)):
-                    result_text, _trim_marker = _structured_truncate(
+                    result_text, trim_marker = _structured_truncate(
                         result_for_model, MAX_TOOL_RESULT_LEN,
                     )
                 else:
                     result_text = json.dumps(result_for_model, ensure_ascii=False)
                     if len(result_text) > MAX_TOOL_RESULT_LEN:
                         result_text = result_text[:MAX_TOOL_RESULT_LEN] + "...(truncated)"
+                visible_kwargs = {}
+                if (tc.name == "read_files" and get_settings().word_revision_recall_enabled
+                        and (compressed_for_model is not None or trim_marker is not None)):
+                    try:
+                        visible_kwargs["visible_result"] = json.loads(result_text)
+                    except ValueError:
+                        visible_kwargs["visible_result"] = {}
                 await _persist_tool_call(
                     conversation_id=conversation_id,
                     name=tc.name, arguments=tc.arguments,
                     result=result, error=None,
                     duration_ms=duration_ms,
                     tool_call_id=public_ids[idx], tool_index=idx, turn=turn,
+                    **visible_kwargs,
                 )
                 if user_only is not None:
                     yield AgentEvent(

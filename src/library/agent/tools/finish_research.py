@@ -56,6 +56,18 @@ SCHEMA: dict[str, Any] = {
             "maxLength": 500,
             "description": "Brief internal reason for ending evidence gathering.",
         },
+        "word_answers": {
+            "type": "array", "maxItems": 8,
+            "description": "For a scoped Word request, include every question number from its first "
+                           "word_scope. Omit answer only when targeted reads could not verify it.",
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["question"],
+                "properties": {
+                    "question": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "answer": {"type": "string", "minLength": 1, "maxLength": 1600},
+                },
+            },
+        },
         "citations": {
             "type": "array",
             "maxItems": 20,
@@ -82,9 +94,13 @@ SCHEMA: dict[str, Any] = {
                         "maxLength": 500,
                         "description": (
                             "Verbatim visible source text from read_files; do not "
-                            "quote omitted or metadata-only content."
+                            "quote omitted content or the related context in extras."
                         ),
                     },
+                    "revision_id": {"type": "string", "description": "Optional, from the selected read's revision_evidence."},
+                    "source_map_id": {"type": "string", "description": "Pair with revision_id to cite a specific read location."},
+                    "word_question": {"type": "integer", "minimum": 1, "maximum": 8,
+                                      "description": "Scoped Word question supported by this verbatim quote."},
                     "page": {
                         "type": "integer",
                         "minimum": 1,

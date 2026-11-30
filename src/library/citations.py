@@ -10,6 +10,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from uuid import UUID
+
+from library.document_revisions.evidence_ids import WORD_EVIDENCE_ID_PATTERN
 
 
 CITATION_FOOTNOTE_RE = re.compile(
@@ -45,6 +48,9 @@ class CitationFootnote:
     reason: str | None = None
     start: int = 0
     end: int = 0
+    revision_id: str | None = None
+    source_map_id: str | None = None
+    source_range: str | None = None
 
 
 def iter_citation_footnotes(text: str) -> list[CitationFootnote]:
@@ -64,6 +70,14 @@ def parse_citation_footnote_match(match: re.Match[str]) -> CitationFootnote:
         entry_id = _extract_entry_id_from_body(body) or ""
     page = _extract_page(fields.get("page") or fields.get("slide"))
     reason = _clean_value(trailer_reason or fields.get("reason") or "")
+    revision_id = fields.get("revision_id", "")
+    map_id = fields.get("source_map_id", "")
+    source_range = fields.get("source_range", "")
+    try:
+        rid = UUID(revision_id)
+        pinned = rid.version == 4 and str(rid) == revision_id and bool(re.fullmatch(WORD_EVIDENCE_ID_PATTERN, map_id))
+    except ValueError:
+        pinned = False
     return CitationFootnote(
         marker=match.group(1),
         entry_id=entry_id,
@@ -73,6 +87,9 @@ def parse_citation_footnote_match(match: re.Match[str]) -> CitationFootnote:
         reason=_none_if_empty(reason),
         start=match.start(),
         end=match.end(),
+        revision_id=revision_id if pinned else None,
+        source_map_id=map_id if pinned else None,
+        source_range=source_range if pinned and re.fullmatch(r"[0-9]{1,9}:[0-9]{1,9}", source_range) else None,
     )
 
 

@@ -38,6 +38,9 @@ export interface EntryLocator {
   sheet?: string;
   cell?: string;
   row?: string;
+  revisionId?: string;
+  sourceMapId?: string;
+  sourceRange?: string;
 }
 
 function parseEntryHref(href: string): { id: string; locator?: EntryLocator } {
@@ -58,6 +61,9 @@ function parseEntryHref(href: string): { id: string; locator?: EntryLocator } {
   assign("sheet", "sheet");
   assign("cell", "cell");
   assign("row", "row");
+  assign("revisionId", "revision_id");
+  assign("sourceMapId", "source_map_id");
+  assign("sourceRange", "source_range");
   return Object.keys(locator).length > 0 ? { id, locator } : { id };
 }
 

@@ -1070,6 +1070,7 @@ POST_BASELINE_SHIMS: tuple[tuple[str, Callable[[Any], None]], ...] = (
     ("0015_agent_events", _ensure_agent_events),
     ("0016_scale_safety_indexes", _ensure_scale_safety_indexes),
     ("0017_cancelled_ingest_tasks", _ensure_cancelled_tasks),
+    ("0018_revision_passages", lambda bind: Base.metadata.tables["revision_passages"].create(bind, checkfirst=True)),
 )
 
 ALEMBIC_HEAD_REVISION = POST_BASELINE_SHIMS[-1][0]

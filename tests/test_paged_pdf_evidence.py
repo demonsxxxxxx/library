@@ -4,6 +4,7 @@ import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from PIL import Image
@@ -54,6 +55,39 @@ async def test_continuation_and_statuses(monkeypatch):
     assert not (await handler(None, alien, {'cursor': first['next_cursor']}))['ok']
     live.return_value = []
     assert not (await handler(None, ctx, {'cursor': first['next_cursor']}))['ok']
+
+
+async def test_pinned_word_continuation_preserves_exact_range_and_rejects_new_revision(monkeypatch):
+    from library.agent.citation_manifest import prepare_finish_citation_manifest
+    from library.llm import ToolCall
+
+    eid, rid = str(uuid4()), str(uuid4())
+    file = SimpleNamespace(id='file1', sha256='a' * 64, ingest_status='done',
+                           description={'coverage': {'revision_id': rid}})
+    monkeypatch.setattr(entries, 'list_live_with_file_by_ids', AsyncMock(
+        return_value=[(SimpleNamespace(id=eid), file)],
+    ))
+    text = '"' * 30000 + '\nlast unique fragment'
+    delivery = ReadDelivery()
+    payload = packet([{'ok': True, 'text': text, 'extras': {'revision_evidence': {
+        'entry_id': eid, 'file_id': file.id, 'source_sha': file.sha256, 'revision_id': rid,
+        'source_map_id': 'map-1', 'locator': {'paragraph': 1}, 'content_range': [100, len(text) + 100],
+    }}}])
+    payload['results'][0]['entry_id'] = eid
+    first = delivery.start(payload)
+    cursor = first['next_cursor']
+    assert cursor
+    page = await delivery.resume(None, cursor)
+    read = page['results'][0]['reads'][0]
+    assert read['extras']['revision_evidence']['content_range'] == [100 + read['char_start'], 100 + len(text)]
+    manifest, error = prepare_finish_citation_manifest(ToolCall('finish', 'finish_research', {
+        'evidence_status': 'sufficient', 'citations': [{'entry_id': eid, 'revision_id': rid,
+            'source_map_id': 'map-1', 'quote': 'last unique fragment', 'reason': 'fixture'}],
+    }), [{'name': 'read_files', 'result': page}])
+    assert not error
+    assert manifest[0]['revision_evidence']['content_range'] == [100 + text.index('last unique fragment'), 100 + len(text)]
+    file.description = {'coverage': {'revision_id': str(uuid4())}}
+    assert not (await delivery.resume(None, cursor))['ok']
 
 
 def test_small_partial_keeps_success_and_failure():
