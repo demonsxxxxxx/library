@@ -94,3 +94,60 @@ def test_out_of_range_is_not_published(tmp_path):
 
     assert not isinstance(error.value, PdfShardTooLarge)
     assert not output.exists()
+
+
+def test_checkpoint_rejects_changed_paddle_destination():
+    from library.config import Settings
+    from library.document_revisions.models import DocumentRef
+    from library.document_revisions.sharded_ingest import _checkpoint_settings, _validated_checkpoint
+
+    source = DocumentRef(entry_id="e", file_id="f", sha256="a" * 64)
+    one = Settings(_env_file=None, pdf_revision_paddle_ocr_enabled=True,
+                   pdf_revision_paddle_ocr_endpoint="https://ocr-a.example.invalid/layout-parsing")
+    two = one.model_copy(update={"pdf_revision_paddle_ocr_endpoint": "https://ocr-b.example.invalid/layout-parsing"})
+    saved = _checkpoint_settings(source, 20, one)
+    assert "ocr-a.example.invalid" not in str(saved)
+    assert _validated_checkpoint(saved, _checkpoint_settings(source, 20, one)) == saved
+    with pytest.raises(ValueError, match="PDF checkpoint source or parser changed"):
+        _validated_checkpoint(saved, _checkpoint_settings(source, 20, two))
+
+
+@pytest.mark.parametrize("args", [{}, {"pdf_text_view": "prose"}, {"numeric_check": {}}])
+async def test_large_weknora_revision_never_enters_whole_file_read(args):
+    from types import SimpleNamespace
+
+    from library.pipelines.pdf import PdfPipeline
+
+    row = SimpleNamespace(
+        size_bytes=(16 << 20) + 1, storage_key="fixture",
+        description={"coverage": {"revision_id": "archive", "parser": "weknora-docreader-builtin"}},
+    )
+
+    class NoWholeFileRead:
+        def get(self, key):
+            pytest.fail("sharded PDF entered the whole-file read path")
+
+    result = await PdfPipeline().read_segment(file_row=row, args=args, storage=NoWholeFileRead())
+    assert "revision" in result.error.lower()
+
+
+@pytest.mark.parametrize("size,coverage", [
+    ((16 << 20) + 1, {}),
+    (16 << 20, {"revision_id": "archive", "parser": "weknora-docreader-builtin"}),
+])
+async def test_legacy_and_small_pdf_reads_keep_existing_dispatch(size, coverage, monkeypatch):
+    from types import SimpleNamespace
+
+    from library.pipelines.base import SegmentResult
+    from library.pipelines.pdf import PdfPipeline
+
+    row = SimpleNamespace(size_bytes=size, storage_key="fixture", description={"coverage": coverage})
+
+    async def read(storage, key):
+        assert key == row.storage_key
+        return b"pdf"
+
+    pipeline = PdfPipeline()
+    monkeypatch.setattr(pipeline, "_read_bytes", read)
+    monkeypatch.setattr(pipeline, "_slice", lambda data, *args, **kwargs: SegmentResult(text=data.decode()))
+    assert (await pipeline.read_segment(file_row=row, args={}, storage=object())).text == "pdf"

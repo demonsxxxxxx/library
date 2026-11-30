@@ -225,6 +225,7 @@ export type PdfRegion = {kind: string; text: string; caption: string;
   bbox: [number, number, number, number] | null;
   grid: {rows: number; cols: number; cells: {row: number; col: number; rowspan: number; colspan: number; text: string; header: boolean}[]} | null};
 export type PdfRevision = {revision_id: string;
+  original_verification?: "verified" | "not_checked";
   coverage: {total: number; pages: {page: number; engine: string; status: string; warnings: string[]}[]};
   layout: {complete: boolean; warning: string | null; pages: {page: number; regions: PdfRegion[]}[]} | null;
   segments: {page: number; kind: string; asset_ids: string[]; text: string}[]};

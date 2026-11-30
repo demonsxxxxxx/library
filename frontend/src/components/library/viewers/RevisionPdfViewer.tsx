@@ -51,6 +51,9 @@ export function RevisionPdfViewer({entryId,url,page}: {entryId:string;url:string
     {error && <p role="alert" className="p-2 text-danger">{error}</p>}
     {mode==="original" ? <PdfView url={url} page={page ?? num}/> : data && data.revision_id === rid && <>
       <div className="flex items-center gap-3 border-b border-border px-3 py-2 text-sm"><label>{zh?"物理页":"Physical page"} <select value={num} onChange={e=>{setNum(Number(e.target.value));select(-1);}}>{data.coverage.pages.map(p=><option key={p.page}>{p.page}</option>)}</select> / {data.coverage.total}</label></div>
+      {data.original_verification !== "verified" && <p className="border-b border-border px-3 py-2 text-xs text-fg-muted">
+        {zh ? "此处显示已存档的解析结果。右侧原页仅在当前文件通过校验后显示。" : "These results are from the archive. The original-page panel displays the page only after verifying the current file."}
+      </p>}
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto md:grid-cols-2"><section className="min-w-0 overflow-auto p-4 select-text" aria-label={mode}>
         {mode==="text" ? <><p className="mb-3 text-xs text-fg-muted">{coverage?.engine} · {coverage?.status}{coverage?.warnings.map(v=>" · "+v)}</p>
           {data.segments.filter(s=>s.page===num).map((s,i)=>s.kind==="image"?<Asset key={i} url={base+"/assets/"+s.asset_ids[0]} alt={zh?"存档图件":"Archived image"}/>:<p key={i} className="my-3 whitespace-pre-wrap break-words text-sm">{s.text}</p>)}</>:

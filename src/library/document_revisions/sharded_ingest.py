@@ -92,6 +92,9 @@ def _checkpoint_settings(source: DocumentRef, total: int, settings: Settings) ->
         "source_max_bytes": settings.pdf_ingest_source_max_bytes,
         "source_max_pages": settings.pdf_ingest_source_max_pages,
         "ocr_backend": BACKEND if settings.pdf_revision_paddle_ocr_enabled else None,
+        # Compare the server destination between attempts without storing the URL.
+        "ocr_endpoint_fingerprint": sha256(settings.pdf_revision_paddle_ocr_endpoint.strip().encode("utf-8"))
+        if settings.pdf_revision_paddle_ocr_enabled else None,
     }
 
 
@@ -112,7 +115,7 @@ def clear_checkpoint(root: Path, delivery_id: str) -> None:
 
 
 def _validated_checkpoint(config: dict, proposed: dict) -> dict:
-    for key in ("schema", "file_id", "sha256", "total_pages", "commit", "ocr_backend"):
+    for key in ("schema", "file_id", "sha256", "total_pages", "commit", "ocr_backend", "ocr_endpoint_fingerprint"):
         if config.get(key) != proposed[key]:
             raise ValueError("PDF checkpoint source or parser changed; start a new ingest task")
     for key, cap in (("shard_max_bytes", MAX_PDF_BYTES), ("shard_max_pages", MAX_PDF_PAGES),
@@ -129,6 +132,7 @@ async def prepare_shards(
     """Persist independently verified parts. Reuse only inside this delivery."""
     config_path = checkpoint / "settings.json"
     proposed = _checkpoint_settings(source, total, settings)
+    endpoint = settings.pdf_revision_paddle_ocr_endpoint.strip()
     checkpoint.mkdir(mode=0o700, parents=True, exist_ok=True)
     if config_path.exists():
         config = _validated_checkpoint(json.loads(config_path.read_text(encoding="utf-8")), proposed)
@@ -175,7 +179,7 @@ async def prepare_shards(
                         raise ValueError("docreader page count disagrees with the original shard range")
                     ocr = None
                     if config["ocr_backend"]:
-                        ocr = await recognize_pages(data, pages, before_send=before_send)
+                        ocr = await recognize_pages(data, pages, before_send=before_send, endpoint=endpoint)
                         if any(_RETRYABLE_OCR.intersection(page.warnings) for page in ocr.values()):
                             raise ValueError(f"PaddleOCR temporarily failed in PDF pages {first}–{last}")
                     await before_send()

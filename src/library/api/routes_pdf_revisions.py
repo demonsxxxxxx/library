@@ -211,12 +211,14 @@ async def _verify_archived_view(handle):
     # verifies the actual file stream separately, including out-of-band edits.
     if handle.size_bytes <= MAX_PDF_BYTES:
         await _bytes(handle)
+        return "verified"
+    return "not_checked"
 
 
 @router.get("/{rid}")
 async def view(entry_id: str, rid: UUID4):
     revision, handle, _ = await _read(entry_id, rid)
-    await _verify_archived_view(handle)
+    original_verification = await _verify_archived_view(handle)
     segments = []
     for row in revision.source_map:
         segment = {"page": row.locator.page, "kind": row.kind, "asset_ids": row.asset_ids,
@@ -225,7 +227,7 @@ async def view(entry_id: str, rid: UUID4):
             segment["figure"] = figure
         segments.append(segment)
     return {"revision_id": rid, "coverage": revision.manifest.coverage, "layout": revision.layout,
-            "segments": segments}
+            "segments": segments, "original_verification": original_verification}
 
 
 @router.get("/{rid}/assets/{asset_id}")

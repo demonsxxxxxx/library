@@ -77,6 +77,7 @@ async def test_caption_hit_and_pdf_asset_endpoint(sample, response, monkeypatch)
 
     monkeypatch.setattr(api, "_source", source)
     view = await api.view(doc.entry_id, ref.revision_id)
+    assert view["original_verification"] == "verified"
     figure_ids = []
     for caption, key, box in zip(CAPTIONS, reversed(response["markdown"]["images"]), BOXES, strict=True):
         hit, = revision.find_literal(caption).hits
@@ -130,11 +131,13 @@ async def test_large_revision_reads_archive_and_streams_verified_original_page(
     hit, = revision.find_literal(CAPTIONS[0]).hits
     result = await api.asset(doc.entry_id, ref.revision_id, hit.figure.asset_id)
     assert result.status_code == 200
+    assert (await api.view(doc.entry_id, ref.revision_id))["original_verification"] == "not_checked"
     assert not reads
     original = await api.original_page(doc.entry_id, ref.revision_id, 2)
     assert Image.open(BytesIO(original.body)).format == "JPEG"
     assert reads == [len(data)]
     raw = data[:-1] + bytes([data[-1] ^ 1])
+    assert (await api.view(doc.entry_id, ref.revision_id))["original_verification"] == "not_checked"
     with pytest.raises(HTTPException) as error:
         await api.original_page(doc.entry_id, ref.revision_id, 2)
     assert error.value.status_code == 409

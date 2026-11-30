@@ -261,8 +261,11 @@ def _page(result: dict, physical: int) -> OcrPage:
                    tuple(dict.fromkeys(warnings)), figures)
 
 
-async def _request(client: httpx.AsyncClient, data: bytes, pages: tuple[int, ...]) -> dict[int, OcrPage]:
-    endpoint = get_settings().pdf_revision_paddle_ocr_endpoint.strip()
+async def _request(
+    client: httpx.AsyncClient, data: bytes, pages: tuple[int, ...], *, endpoint: str | None = None,
+) -> dict[int, OcrPage]:
+    if endpoint is None:
+        endpoint = get_settings().pdf_revision_paddle_ocr_endpoint.strip()
     if not endpoint:
         return {n: OcrPage(warnings=("paddle_ocr_endpoint_not_configured",)) for n in pages}
     if len(data) > MAX_PDF_BYTES:
@@ -303,10 +306,15 @@ async def _request(client: httpx.AsyncClient, data: bytes, pages: tuple[int, ...
 
 async def recognize_pages(
     pdf: bytes, pages: Sequence[WPage], *, before_send: Callable[[], Awaitable[None]],
+    endpoint: str | None = None,
 ) -> dict[int, OcrPage]:
     selected = candidate_pages(pages)
     if not selected:
         return {}
+    if endpoint is None:
+        endpoint = get_settings().pdf_revision_paddle_ocr_endpoint.strip()
+    if not endpoint:
+        return {n: OcrPage(warnings=("paddle_ocr_endpoint_not_configured",)) for n in selected}
     results = {}
     # Server-configured destination; never use inherited proxies or redirects.
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0),
@@ -322,7 +330,7 @@ async def recognize_pages(
                 results[batch[0]] = OcrPage(warnings=("paddle_ocr_slice_too_large",))
                 return
             await before_send()
-            results.update(await _request(client, data, batch))
+            results.update(await _request(client, data, batch, endpoint=endpoint))
 
         for i in range(0, len(selected), _BATCH_PAGES):
             await recognize(selected[i:i + _BATCH_PAGES])
