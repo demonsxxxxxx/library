@@ -68,7 +68,7 @@ async def recall_word_questions(db: AsyncSession, args: Mapping[str, Any]) -> di
         return _recall_error("Word entry not found")
     entry, file = pairs[0]
     ref = active_ref(eid, file)
-    if not ref or file.original_ext != "docx":
+    if not ref or (file.original_ext or "").lower().lstrip(".") != "docx":
         return _recall_error("No active Word revision for this entry")
     rid = str(ref.revision_id)
     if "revision_id" in args and args["revision_id"] != rid:

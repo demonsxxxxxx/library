@@ -140,6 +140,47 @@ async def pilot(tmp_path, monkeypatch, request):
 CTX = ToolContext(session_id='test', conversation_id='test')
 
 
+async def test_pdf_archive_passage_uses_physical_page_without_reading_original(pilot, monkeypatch):
+    from library.document_revisions.models import Coverage, PageCoverage, PdfLocator
+    from library.document_revisions.native import ParsedDocument
+
+    db, _, _, _, archive, _ = pilot
+    monkeypatch.setenv('PDF_REVISION_RECALL_ENABLED', 'true')
+    get_settings.cache_clear()
+    source = DocumentRef(entry_id=str(uuid4()), file_id=str(uuid4()), sha256='a' * 64)
+    parsed = ParsedDocument(source, 'archive-fixture.pdf', 100, 'pdf')
+    parsed.add('A unique archived clue PDF-TEST-016', PdfLocator(page=2))
+    parsed.coverage = Coverage(total=2, processed=1, failed=(1,), partial=(2,), image_count=0, pages=(
+        PageCoverage(page=1, engine='none', status='failed', warnings=('fixture_missing_text',)),
+        PageCoverage(page=2, engine='text_layer', status='partial', warnings=('fixture_partial_layout',)),
+    ))
+    ref = parsed.publish(archive)
+    file = File(id=source.file_id, sha256=source.sha256, size_bytes=100, storage_key='not-present',
+                original_ext='.pdf', ingest_status='processing')
+    entry = FileEntry(id=source.entry_id, file_id=file.id, display_name='archive-fixture.pdf')
+    db.add(file)
+    await db.flush()
+    db.add(entry)
+    await db.commit()
+    result = PipelineResult(summary='fixture', kind='text', extra=None, entry_extra=None,
+                            entry_catalog_path=None, description={'coverage': {'revision_id': str(ref.revision_id)}})
+    await _persist(db, file_id=file.id, entry_id=entry.id, result=result, revision_ref=ref)
+    await db.commit()
+
+    hit, = await _recall(db, ['PDF-TEST-016'])
+    result = await _read(db, entry, [hit['revision_read']])
+    read, = result['results'][0]['reads']
+    ev = read['extras']['revision_evidence']
+    assert ev['locator']['page'] == 2 and ev['revision_id'] == str(ref.revision_id)
+    manifest, err = _manifest(entry, result, [dict(quote='PDF-TEST-016', revision_id=ev['revision_id'],
+                                                    source_map_id=ev['source_map_id'])])
+    assert not err and manifest[0]['page'] == 2
+    file.description = {'coverage': {'revision_id': str(uuid4())}}
+    await db.commit()
+    assert not await _recall(db, ['PDF-TEST-016'])
+    assert not (await _read(db, entry, [hit['revision_read']]))['ok']
+
+
 async def _recall(db, terms):
     result = await recall_knowledge(db, CTX, {'text': terms, 'limit': 4})
     return [x for x in result['entries'] if 'revision_read' in x]

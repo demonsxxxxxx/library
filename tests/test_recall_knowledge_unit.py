@@ -130,6 +130,7 @@ async def test_recall_backfills_only_confident_lexical_sections(
 
     settings = SimpleNamespace(
         word_revision_recall_enabled=False,
+        pdf_revision_recall_enabled=False,
         semantic_recall_limit=100,
         section_backfill_min_score=0.45,
         rerank_top_n=80,

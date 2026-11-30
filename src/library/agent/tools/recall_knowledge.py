@@ -187,14 +187,17 @@ async def recall_knowledge(
     stages_ms["metadata"] = _elapsed_ms(started)
 
     settings = get_settings()
-    if text_terms and settings.word_revision_recall_enabled:
+    revision_formats = tuple(ext for ext, enabled in (
+        ("docx", settings.word_revision_recall_enabled), ("pdf", settings.pdf_revision_recall_enabled),
+    ) if enabled)
+    if text_terms and revision_formats:
         started = time.monotonic()
         from library.document_revisions.passages import search_passages
         # Preserve explicit short phrases. Expanding "Sample Beta" to an OR on
         # "Sample" hides the distinction between the row label and the column.
         revision_terms = [term for phrase in text_terms for term in
                           (_score_terms([phrase]) if len(phrase.split()) > 4 else [phrase])]
-        passages = await search_passages(db, revision_terms, fetch_limit)
+        passages = await search_passages(db, revision_terms, fetch_limit, formats=revision_formats)
         stages_ms["revision_text"] = _elapsed_ms(started)
         trace["revision_text"] = len(passages)
         _merge_entries(entry_map, passages, "revision_text")

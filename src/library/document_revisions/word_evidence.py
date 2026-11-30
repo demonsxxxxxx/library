@@ -4,14 +4,14 @@ from dataclasses import dataclass
 
 from .archive import Revision
 from .evidence_ids import CELL_ID_PATTERN
-from .models import DocxInput, DocxLocator, OfficeLocator, SourceMapRow
+from .models import DocxInput, DocxLocator, OfficeLocator, PdfLocator, SourceMapRow
 _CELL_ID = re.compile(CELL_ID_PATTERN)
 
 
 @dataclass(frozen=True)
 class WordEvidence:
     evidence_id: str
-    locator: OfficeLocator | DocxLocator
+    locator: OfficeLocator | DocxLocator | PdfLocator
     text: str
     offset: int = 0
     row: SourceMapRow | None = None

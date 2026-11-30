@@ -317,7 +317,11 @@ async def _persist(
         file_row.ingested_at = now
     file_row.ingest_status = "done"
     file_row.updated_at = now
-    if revision_ref is not None and get_settings().word_revision_recall_enabled:
+    settings = get_settings()
+    extension = (file_row.original_ext or "").lower().lstrip(".")
+    index_revision = ((extension == "docx" and settings.word_revision_recall_enabled)
+                      or (extension == "pdf" and settings.pdf_revision_recall_enabled))
+    if revision_ref is not None and index_revision:
         from library.document_revisions.passages import active_ref, index_passages
 
         owner = await session.get(FileEntry, revision_ref.document.entry_id)

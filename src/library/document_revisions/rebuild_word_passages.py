@@ -38,7 +38,7 @@ async def _run(entry_ids: list[str]) -> int:
                     print(f"{entry_id}: archive unavailable or not owned by this entry ({type(exc).__name__})")
                     failed = True
                 else:
-                    print(f"{entry_id}: {'rebuilt' if rebuilt else 'no active Word revision'}")
+                    print(f"{entry_id}: {'rebuilt' if rebuilt else 'no active revision'}")
                     failed |= not rebuilt
     finally:
         await dispose_engine()
@@ -49,8 +49,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("entry_id", type=UUID, nargs="+")
     args = parser.parse_args()
-    if not get_settings().word_revision_recall_enabled:
-        parser.error("WORD_REVISION_RECALL_ENABLED must be true")
+    settings = get_settings()
+    if not (settings.word_revision_recall_enabled or settings.pdf_revision_recall_enabled):
+        parser.error("Enable Word or PDF revision recall before rebuilding passages")
     return asyncio.run(_run(list(dict.fromkeys(str(value) for value in args.entry_id))))
 
 

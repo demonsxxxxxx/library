@@ -14,7 +14,7 @@ from library.pipelines.base import SegmentResult
 from library.repositories.entries import ACTIVE_LIFECYCLES
 
 from .archive import RevisionArchive
-from .models import DocumentRef, DocxInput, FigureLink, OfficeLocator, RevisionRef
+from .models import DocumentRef, DocxInput, FigureLink, OfficeLocator, PdfInput, RevisionRef
 from .word_evidence import WordEvidence, grid_cell, verified_word_tables
 
 _TEXT = {"native", "ocr", "vision"}
@@ -118,14 +118,25 @@ def _projection(rev):
             yield evidence, column, "\n".join(filter(None, (table_sections.get(key[0]), labels)))
 
 
+def _revision_projection(rev):
+    if isinstance(rev.manifest.input, DocxInput):
+        yield from _projection(rev)
+    elif isinstance(rev.manifest.input, PdfInput):
+        for row in rev.source_map:
+            if row.kind in _TEXT:
+                body = rev.content[row.content_start:row.content_end]
+                if body.strip():
+                    yield WordEvidence(row.source_map_id, row.locator, body, row.content_start, row), "", ""
+
+
 def _load_projection(ref):
     rev = _archive().read(ref, allowed={ref})
-    if not isinstance(rev.manifest.input, DocxInput):
+    if not isinstance(rev.manifest.input, (DocxInput, PdfInput)):
         return None
     return [dict(entry_id=ref.document.entry_id, file_id=ref.document.file_id,
                  source_sha=ref.document.sha256, revision_id=str(ref.revision_id),
                  map_id=item.evidence_id, body=item.text, column_context=column, context=context)
-            for item, column, context in _projection(rev)]
+            for item, column, context in _revision_projection(rev)]
 
 
 async def index_passages(db, entry, file):
@@ -145,7 +156,7 @@ async def index_passages(db, entry, file):
     return True
 
 
-async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None):
+async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None, formats=("docx",)):
     c = passages.c
     terms = list(dict.fromkeys(t.lower() for t in terms if 0 < len(t) <= 256))[:24]
     if not terms:
@@ -167,6 +178,7 @@ async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None):
               .join(File, and_(File.id == c.file_id, FileEntry.file_id == File.id)))
               .where(FileEntry.deleted_at.is_(None), File.deleted_at.is_(None),
                      FileEntry.lifecycle.in_(ACTIVE_LIFECYCLES),
+                     func.lower(File.original_ext).in_((*formats, *(f".{ext}" for ext in formats))),
                      File.ingest_status == "done", File.sha256 == c.source_sha,
                      File.description["coverage"]["revision_id"].as_string() == c.revision_id,
                      or_(*body_matches, *column_matches), *scope).subquery())
@@ -225,7 +237,9 @@ def _word_structure(entry, file, cache):
     ref = active_ref(entry.id, file)
     if ref is None:
         return None, {}
-    _, rows = _readable_revision(ref, cache)
+    rev, rows = _readable_revision(ref, cache)
+    if not isinstance(rev.manifest.input, DocxInput):
+        return None, {}
     groups = defaultdict(list)
     for item, _ in rows.values():
         loc = item.locator
@@ -268,10 +282,10 @@ def word_part_page(entry, file, cache, part, offset):
 def _readable_revision(ref, cache):
     if ref not in cache:
         rev = _archive().read(ref, allowed={ref})
-        if not isinstance(rev.manifest.input, DocxInput):
-            raise ValueError("revision is outside the Word pilot")
+        if not isinstance(rev.manifest.input, (DocxInput, PdfInput)):
+            raise ValueError("revision is outside the retrieval pilot")
         cache[ref] = rev, {item.evidence_id: (item, "\n".join(filter(None, (column, context))))
-                           for item, column, context in _projection(rev)}
+                           for item, column, context in _revision_projection(rev)}
     return cache[ref]
 
 

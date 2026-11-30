@@ -2036,6 +2036,8 @@ async def _rewrite_footnotes_for_display(
             # printed labels or relocated by a damaged text-layer quote.
             continue
         if _is_pdf_file(file):
+            if footnote.revision_id:
+                continue  # Archived PDF evidence already pins a physical page.
             located = None
             if locate_pdf_quotes and quote:
                 located = await _locate_pdf_quote_page(
@@ -2102,6 +2104,13 @@ async def _rewrite_footnotes_for_display(
                 qs = _citation_query_string([("revision_id", footnote.revision_id),
                                              ("source_map_id", footnote.source_map_id),
                                              ("source_range", footnote.source_range)])
+            elif _is_pdf_file(file) and footnote.revision_id:
+                from library.document_revisions.passages import active_ref
+
+                ref = active_ref(full_eid, file)
+                if ref is None or str(ref.revision_id) != footnote.revision_id or not page:
+                    return f"[^{marker}]: (archived PDF version unavailable)"
+                qs = _citation_query_string([("page", page)])
             else:
                 qs = _pick_query_string(
                     file,

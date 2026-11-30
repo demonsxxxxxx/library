@@ -367,7 +367,7 @@ async def read_files(
             continue
 
         reads_args = list(req.get("reads") or [{}])  # default: full chunk-read
-        if (settings.word_revision_recall_enabled and file_row.original_ext == "docx"
+        if (settings.word_revision_recall_enabled and (file_row.original_ext or "").lower().lstrip(".") == "docx"
                 and reads_args == [{}]):
             from library.document_revisions.passages import word_overview
 
@@ -409,8 +409,10 @@ async def read_files(
                 any_failed = True
                 continue
             pinned = "revision_id" in read_args or "source_map_id" in read_args
-            if pinned and not settings.word_revision_recall_enabled:
-                seg = SegmentResult(error="Word revision recall is not enabled")
+            revision_enabled = ((pipeline.name == "docx" and settings.word_revision_recall_enabled)
+                                or (pipeline.name == "pdf" and settings.pdf_revision_recall_enabled))
+            if pinned and not revision_enabled:
+                seg = SegmentResult(error="Revision recall is not enabled for this format")
             elif pinned:
                 from library.document_revisions.passages import read_passage
                 try:

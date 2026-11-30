@@ -67,3 +67,9 @@ source address it never recorded. Disable the flag to hide pinned recall/read
 without deleting originals, archives, or the index. Keep this lexical pilot
 limited to a sample until its scan and ranking cost have been measured; the
 tool regression uses SQLite and replayed parser/OCR output.
+
+`PDF_REVISION_RECALL_ENABLED=true` independently enables the same passage
+index for PDF archives. Use the selectors from `recall_knowledge` to read only
+the matching archived PDF ranges; citations use verified physical pages.
+The existing rebuild command also accepts PDF entry IDs. This does not parse
+the original again or change the PDF pixel-verification path.
