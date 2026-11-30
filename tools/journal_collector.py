@@ -221,9 +221,11 @@ def normalize_doi(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     doi = value.strip()
-    doi = re.sub(r"^https?://doi\.org/", "", doi, flags=re.IGNORECASE)
-    doi = doi.rstrip(".,;)")
-    return doi.lower() if DOI_RE.match(doi) else None
+    doi, was_link = re.subn(r"^https?://doi\.org/", "", doi, flags=re.IGNORECASE)
+    if was_link:
+        doi = doi.rstrip(".,;)")
+    # Preserve punctuation on the bare DOI supplied by the metadata API.
+    return doi.lower() if DOI_RE.fullmatch(doi) else None
 
 
 def normalize_license(value: Any) -> str | None:
@@ -344,10 +346,20 @@ def _preferred_source_url(article: Article) -> str | None:
     return None
 
 
+def _doi_stem(doi: Any) -> str:
+    normalized = normalize_doi(doi)
+    if normalized is None:
+        raise ValueError("staged article has no valid DOI")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _card_name(doi: Any) -> str:
+    return f"{_doi_stem(doi)}.json"
+
+
 def article_path(article: Article, suffix: str) -> Path:
     year = (article.published_date or "unknown")[:4]
-    doi_slug = safe_part(article.doi.lower(), max_length=120)
-    return Path("fulltext") / safe_part(article.journal) / year / f"{doi_slug}{suffix}"
+    return Path("fulltext") / safe_part(article.journal) / year / f"{_doi_stem(article.doi)}{suffix}"
 
 
 def metadata_card(article: Article) -> dict[str, Any]:
@@ -433,31 +445,34 @@ async def _prepare_article(
     resolver: OpenAlexResolver | None,
     semaphore: asyncio.Semaphore,
 ) -> dict[str, Any] | None:
-    """Resolve OA metadata without letting one slow article block the batch."""
-    crossref_license_allowed = normalized_license_allowed(article.license)
-    article.open_access_status = "open" if crossref_license_allowed else "unknown"
-    article.source_url = _preferred_source_url(article)
-    if resolver and not crossref_license_allowed:
+    """Authorize only a URL paired with an allowed license from the same source."""
+    article.open_access_status = "unknown"
+    article.source_url = None
+    if normalized_license_allowed(article.license):
+        article.source_url = _preferred_source_url(article)
+        if article.source_url:
+            article.open_access_status = "open"
+            return None
+    if resolver:
         try:
             async with semaphore:
                 status, source_url, resolver_license = await resolver.resolve(article)
-            if resolver_license:
-                article.license = normalize_license(resolver_license) or resolver_license
-            if source_url and status == "open":
-                article.open_access_status = "open"
-                article.source_url = source_url
-            else:
+            if status != "open":
                 article.open_access_status = status
+                return None
+            license_value = normalize_license(resolver_license)
+            if not source_url or not normalized_license_allowed(license_value):
+                article.open_access_status = "license_unclear" if source_url else "unknown"
+                return None
+            article.open_access_status = "open"
+            article.source_url = source_url
+            article.license = license_value
         except HttpError as exc:
-            article.open_access_status = "unknown"
             return {
                 "doi": article.doi,
                 "error_code": exc.code,
                 "error_message": str(exc),
             }
-    if article.open_access_status == "open" and not normalized_license_allowed(article.license):
-        article.open_access_status = "license_unclear"
-        article.source_url = None
     return None
 
 
@@ -548,7 +563,7 @@ async def collect(
             if article.open_access_status == "open" and article.source_url
         ))
         for article in ordered_articles:
-            card_path = output / "metadata" / f"{safe_part(article.doi.lower(), max_length=120)}.json"
+            card_path = output / "metadata" / _card_name(article.doi)
             _write_json(card_path, metadata_card(article))
             if article.content_status == "fulltext_downloaded":
                 summary.fulltext_downloaded += 1
@@ -642,7 +657,7 @@ async def upload_staged(
             journal = safe_part(str(row.get("journal") or "unknown"))
             year = str(row.get("published_date") or "unknown")[:4]
             try:
-                card_name = f"{safe_part(str(doi).lower(), max_length=120)}.json"
+                card_name = _card_name(doi)
                 card = _staged_path(output, Path("metadata") / card_name, directory="metadata")
                 fulltext = (_staged_path(output, Path(row["local_path"]), directory="fulltext")
                             if row.get("local_path") else None)

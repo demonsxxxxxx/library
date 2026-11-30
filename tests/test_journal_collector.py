@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 import json
 from pathlib import Path
@@ -125,6 +126,7 @@ def test_license_and_path_policy_is_strict():
     assert not normalized_license_allowed("cc-by-nc-sa")
     assert not normalized_license_allowed("subscription")
     assert normalize_doi("10.1000/foo") == "10.1000/foo"
+    assert normalize_doi("10.1000/foo)") == "10.1000/foo)"
     assert normalize_doi("not-a-doi") is None
     assert safe_part("../Biotech /2025") == "Biotech-2025"
     assert article_path(
@@ -145,7 +147,7 @@ def test_license_and_path_policy_is_strict():
             landing_url="https://doi.org/10.1000/foo/bar",
         ),
         ".pdf",
-    ).as_posix() == "fulltext/Biotechnology-Bioengineering/2025/10.1000-foo-bar.pdf"
+    ).parent.as_posix() == "fulltext/Biotechnology-Bioengineering/2025"
 
 
 def test_preferred_source_url_accepts_publisher_pdf_paths():
@@ -208,6 +210,101 @@ async def test_openalex_resolver_returns_oa_location():
     result = await OpenAlexResolver(api).resolve(article)
 
     assert result == ("open", "https://oa.example/article.pdf", "cc-by")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("openalex_location", "expected_url"), [
+    ({"license": "cc-by"}, None),
+    ({"pdf_url": "https://oa.example/article.pdf"}, None),
+    ({"pdf_url": "https://oa.example/article.pdf", "license": "cc-by-nc"}, None),
+    ({"pdf_url": "https://oa.example/article.pdf", "license": "cc-by"}, "https://oa.example/article.pdf"),
+])
+async def test_openalex_download_requires_a_license_for_its_own_url(openalex_location, expected_url):
+    from tools.journal_collector import _prepare_article
+
+    article = normalize_work({
+        "DOI": "10.1000/example",
+        "license": [{"URL": "subscription"}],
+        "link": [{"URL": "https://publisher.example/article.pdf"}],
+    }, {"name": "Example", "publisher": "Publisher", "issn": "1234-5678"})
+    assert article is not None
+    api = FakeJsonAPI([{"open_access": {"is_oa": True}, "best_oa_location": openalex_location}])
+
+    assert await _prepare_article(article, OpenAlexResolver(api), asyncio.Semaphore(1)) is None
+
+    assert article.source_url == expected_url
+    assert (article.open_access_status == "open") == (expected_url is not None)
+    assert article.content_status == "metadata_only"
+    assert article.license == ("cc-by" if expected_url else "subscription")
+
+
+@pytest.mark.asyncio
+async def test_openalex_cannot_use_crossref_license_when_crossref_has_no_pdf():
+    from tools.journal_collector import _prepare_article
+
+    article = normalize_work({"DOI": "10.1000/example", "license": [{"URL": "cc-by"}]},
+                             {"name": "Example", "publisher": "Publisher", "issn": "1234-5678"})
+    assert article is not None
+    api = FakeJsonAPI([{"open_access": {"is_oa": True},
+                        "best_oa_location": {"pdf_url": "https://oa.example/article.pdf"}}])
+
+    await _prepare_article(article, OpenAlexResolver(api), asyncio.Semaphore(1))
+
+    assert len(api.calls) == 1
+    assert article.source_url is None
+    assert article.open_access_status == "license_unclear"
+    assert article.content_status == "metadata_only"
+
+
+@pytest.mark.asyncio
+async def test_doi_names(tmp_path, monkeypatch):
+    from tools import journal_collector as collector
+
+    dois = ["10.1000/foo/bar", "10.1000/foo-bar", "10.1000/foo-bar)",
+            "10.1000/" + "a" * 180 + "b", "10.1000/" + "a" * 180 + "c"]
+    stems = [collector._doi_stem(doi) for doi in dois]
+    assert len(set(stems)) == len(dois)
+    assert stems[0] == collector._doi_stem("https://doi.org/10.1000/FOO/BAR")
+    journal = {"name": "J", "publisher": "P", "issn": "1", "issns": ("1",)}
+    monkeypatch.setattr(collector, "JOURNALS", (journal,))
+
+    async def works(self, issn, start, end):
+        return [{"DOI": doi, "published": {"date-parts": [[2025, 1, 1]]},
+                 "license": [{"URL": "cc-by"}], "link": [{"URL": f"https://example.test/{number}.pdf"}]}
+                for number, doi in enumerate(dois)]
+
+    async def download(_client, article, output, *, max_bytes):
+        relative = collector.article_path(article, ".pdf")
+        assert collector.article_path(article, ".part").stem == relative.stem
+        destination = output / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(article.doi, encoding="utf-8")
+        article.local_path = relative.as_posix()
+        article.content_status = "fulltext_downloaded"
+
+    monkeypatch.setattr(collector.CrossrefSource, "works", works)
+    monkeypatch.setattr(collector, "download_article", download)
+    summary = await collector.collect(tmp_path, date(2025, 1, 1), date(2025, 12, 31), resolve_oa=False)
+    assert summary.fulltext_downloaded == len(dois)
+    cards = list((tmp_path / "metadata").glob("*.json"))
+    assert {json.loads(path.read_text(encoding="utf-8"))["doi"] for path in cards} == set(dois)
+    assert len({path.name.casefold() for path in cards}) == len(dois)
+
+    rows = [json.loads(line) for line in (tmp_path / "manifest.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len({row["local_path"].casefold() for row in rows}) == len(dois)
+    assert all((tmp_path / row["local_path"]).read_text(encoding="utf-8") == row["doi"] for row in rows)
+    uploaded = []
+
+    async def upload(_client, path, *, display_name, **_kwargs):
+        assert path.is_file()
+        assert display_name == path.name
+        uploaded.append(path)
+        return {}
+
+    monkeypatch.setattr(collector, "_upload_file", upload)
+    result = await collector.upload_staged(tmp_path, base_url="https://library.example.test", api_token="")
+    assert result.upload_errors == 0
+    assert set(uploaded) == set(cards) | {tmp_path / row["local_path"] for row in rows}
 
 
 @pytest.mark.asyncio

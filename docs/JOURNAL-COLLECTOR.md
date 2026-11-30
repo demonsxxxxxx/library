@@ -12,6 +12,11 @@ It does not contact a Library server. Add `--from-date` and `--until-date` to
 set the inclusive date range, or `--no-oa-resolver` to skip OpenAlex.
 
 Review the manifest and licence information before using staged content.
+When resolving a download through OpenAlex, the returned download URL and
+allowed licence must come from the same OpenAlex location. If either is
+missing, the collector keeps only metadata. Cards, temporary downloads, and
+full text use filenames derived from the complete normalized DOI, so distinct
+DOIs that share a shortened or sanitized spelling do not overwrite each other.
 Use `--upload` with a trusted Library `--base-url` to explicitly authorize
 uploads for that run. This option collects again, then uploads under
 `/journals/<journal>/<year>/`; existing files are skipped. If authentication is
