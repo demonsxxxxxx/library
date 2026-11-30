@@ -24,10 +24,10 @@ acknowledges that scanning is complete; Library then publishes the new index.
   approved root, ideally read-only. The broker defaults to SMB 3.1.1 and always
   requires signing, encryption, and a read-only kernel CIFS mount. An operator
   can explicitly select `--dialect 3.0` for a verified legacy target; there is no
-  negotiation fallback to an older dialect. Confirm that the
-  server permits this account to enumerate the entire approved subtree if
-  treating a missing path as deleted. Access Based Enumeration may silently
-  hide objects; a completed listing alone cannot distinguish hidden from deleted.
+  negotiation fallback to an older dialect. Access Based Enumeration may silently
+  hide objects. If a refresh does not list a previously indexed path, Library
+  leaves the last index unchanged. Confirm file and permission changes before
+  clearing the index and rebuilding.
 - Use a Linux host with Python 3.11+, systemd with `Type=exec`, `PrivateMounts`
   and per-service resource controls, and a `mount.cifs`/kernel pair that can
   show the required options and exact subtree binding in `/proc/self/mountinfo`.
@@ -118,8 +118,9 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    protocol's `done` frame is sent only after successful unmount and removal of
    the mountpoint. An incomplete stream must not publish a new generation.
 3. Test invalid credentials, an inaccessible subtree, cancellation, broker/API
-   loss, and a restarted API. Verify the last good index survives; inspect that
-   the mount-owning service and namespace are gone. Runtime and socket deadlines
+   loss, and a restarted API. Verify the last good index survives. Clearing the
+   local index is not an unmount acknowledgement; inspect that the mount-owning
+   service and namespace are gone. Runtime and socket deadlines
    bound cleanup; a kernel-blocked CIFS operation may require host remediation.
    Test same-path updates and a skipped unsupported format with synthetic files.
 4. Separately obtain authorization for a live check with one designated

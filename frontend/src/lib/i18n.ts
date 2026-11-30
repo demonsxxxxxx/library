@@ -619,7 +619,7 @@ const en = {
       starting: "Submitting…",
       clear: "Clear index",
       clearing: "Clearing…",
-      confirm: "Clear the extracted text and search index? Files on the share will not be changed.",
+      confirm: "Clear local extracted text and stop indexing? Share files will not change. If a scan is active, the broker may still be releasing the mount after the index is cleared.",
       status: "Index status",
       phase: {
         idle: "Ready to connect", connecting: "Connecting to the share…", scanning: "Connected · reading and parsing files…",
@@ -634,6 +634,7 @@ const en = {
       connection: "Could not connect to the approved share. Check the server connection and try again.",
       limit: "The run exceeded a file, folder, or processing limit. Ask the operator to narrow the approved folder.",
       sourceRead: "The folder could not be read completely. Check that it is reachable and that you have read access.",
+      sourceVisibility: "Some indexed files are no longer visible. The index was not updated. Check access; if the contents or permissions changed, clear the index before rebuilding.",
       parse: "A file could not be parsed. Check that the DOCX or PDF opens and contains text.",
       interrupted: "Start a new refresh and enter the share credentials again.",
       unavailable: "The private share index is unavailable. Check your Library connection and try again.",
@@ -1495,7 +1496,7 @@ const zh: I18nStrings = {
       starting: "正在提交…",
       clear: "清除索引",
       clearing: "正在清除…",
-      confirm: "清除解析正文和搜索索引？公盘上的原文件不会改变。",
+      confirm: "清除本地解析正文和索引，并停止当前扫描？公盘文件不变。若正在扫描，索引清除后挂载代理可能仍在卸载。",
       status: "索引状态",
       phase: {
         idle: "等待连接", connecting: "正在连接公盘…", scanning: "已连接 · 正在读取和解析文件…",
@@ -1510,6 +1511,7 @@ const zh: I18nStrings = {
       connection: "未能连接已授权的公盘，请检查服务器连接后重试。",
       limit: "超出文件、目录或处理上限，请联系管理员缩小授权目录范围。",
       sourceRead: "未能完整读取目录，请检查公盘连接和读取权限。",
+      sourceVisibility: "本次看不到部分已索引文件，索引未更新。请检查访问权限；文件或权限确认有变更时，请先清除索引再重建。",
       parse: "文件解析失败，请确认 DOCX 或 PDF 可打开且包含文本。",
       interrupted: "请重新输入公盘账号和密码，再次启动刷新。",
       unavailable: "公盘索引暂不可用，请检查 Library 连接后重试。",

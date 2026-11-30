@@ -31,6 +31,7 @@ function runError(code: string, t: Strings): string {
     case "limit": return t.limit;
     case "source_changed":
     case "source_read": return t.sourceRead;
+    case "source_visibility_changed": return t.sourceVisibility;
     case "parse": return t.parse;
     case "interrupted": return t.interrupted;
     default: return t.failed;

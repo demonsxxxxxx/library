@@ -176,6 +176,32 @@ async def test_full_refresh_read_only_after_disconnect_and_updates(candidate):
         assert not (await _search(client, "绿色档案盒")) and fake.calls == calls
 
 
+async def test_narrower_successful_listing_cannot_replace_the_last_index(candidate):
+    app, _, fake, _ = candidate
+    changed = SourceFile("案例/另一份.docx", _docx("Stable source text"), 1)
+    fake.items.append(changed)
+    async with _client(app, headers=HEADERS) as client:
+        assert (await _start(client)).status_code == 202
+        complete = await _done(client)
+        assert complete["phase"] == "succeeded" and complete["indexed"] == 2
+
+        # A complete stream can still hide an indexed path after an ACL change.
+        fake.items = [SourceFile(changed.path, _docx("New unconfirmed text"), 2)]
+        assert (await _start(client)).status_code == 202
+        narrowed = await _done(client)
+        assert (narrowed["phase"], narrowed["error"]) == ("failed", "source_visibility_changed")
+        assert narrowed["last_success"] == complete["last_success"]
+        assert await _search(client, "蓝色文件夹")
+        assert await _search(client, "Stable source text")
+        assert not await _search(client, "New unconfirmed text")
+
+        assert (await client.delete(URL + "/index")).json()["phase"] == "idle"
+        assert (await _start(client)).status_code == 202
+        assert (await _done(client))["phase"] == "succeeded"
+        assert not await _search(client, "蓝色文件夹")
+        assert await _search(client, "New unconfirmed text")
+
+
 @pytest.mark.parametrize("code", ["authentication", "mount_denied"])
 async def test_access_failure_is_redacted_and_rate_limited(candidate, caplog, code):
     app, _, fake, _ = candidate

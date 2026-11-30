@@ -93,6 +93,10 @@ class ShareIndexer:
                         if derived_bytes > MAX_DERIVED_BYTES:
                             raise RunUnavailable("limit")
                         rows.append(Derived(path, digest, item.mtime_ns, size, PARSER_REVISION, text))
+                # Broker completion confirms unmount, not that an absent path
+                # was deleted. ACLs can hide paths even for the same account.
+                if old.keys() - seen:
+                    raise RunUnavailable("source_visibility_changed")
                 # Publish only after validated enumeration and release of the session.
                 if self.store.phase(run_id, "publishing"):
                     self.store.publish(run_id, rows, skipped)
@@ -123,7 +127,8 @@ class ShareIndexer:
 
     async def clear(self) -> dict:
         # Fence publication before awaiting termination. A start during cleanup
-        # is busy until the old job has closed its mount session.
+        # is busy until the local job closes its socket. The broker owns the
+        # mount; cancelling the socket read cannot acknowledge host cleanup.
         self.store.clear()
         await self.stop()
         return self.status()
