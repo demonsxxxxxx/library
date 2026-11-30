@@ -39,7 +39,9 @@ import {
   tasks,
   webdavSync,
 } from "@/api/client";
+import { shareIndex, type ShareIndexStatus } from "@/api/shareIndex";
 import { LlmProfileEditor } from "@/components/LlmProfileEditor";
+import { ShareIndexPanel } from "@/components/ShareIndexPanel";
 import { usePrefs, type LanguagePreference } from "@/lib/prefs";
 import { useTheme } from "@/lib/theme";
 import { useI18n } from "@/lib/i18n";
@@ -95,6 +97,7 @@ export type SettingsTab =
   | "quickstart"
   | "llm"
   | "connection"
+  | "share-index"
   | "preferences"
   | "retrieval"
   | "server"
@@ -104,6 +107,8 @@ export function SettingsPage() {
   const ctx = useServerCtx();
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [shareStatus, setShareStatus] = useState<ShareIndexStatus | null>(null);
+  const [connectionRevision, setConnectionRevision] = useState(0);
   const tabParam = searchParams.get("tab") as SettingsTab | null;
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
     if (
@@ -112,6 +117,7 @@ export function SettingsPage() {
         "quickstart",
         "llm",
         "connection",
+        "share-index",
         "preferences",
         "retrieval",
         "server",
@@ -122,6 +128,18 @@ export function SettingsPage() {
     }
     return "quickstart";
   });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    shareIndex.status(controller.signal).then((status) => {
+      if (!controller.signal.aborted) setShareStatus(status);
+    }).catch(() => {
+      if (!controller.signal.aborted) setShareStatus(null);
+    });
+    return () => controller.abort();
+  }, [connectionRevision]);
+
+  const selectedTab = activeTab === "share-index" && !shareStatus ? "quickstart" : activeTab;
 
   const handleTabChange = (tab: SettingsTab) => {
     setActiveTab(tab);
@@ -142,6 +160,7 @@ export function SettingsPage() {
     { id: "quickstart", label: t.settings.tabQuickStart, icon: Sparkles },
     { id: "llm", label: t.settings.tabLlm, icon: Cpu },
     { id: "connection", label: t.settings.tabConnection, icon: Network },
+    ...(shareStatus ? [{ id: "share-index" as const, label: t.settings.shareIndex.title, icon: Database }] : []),
     { id: "preferences", label: t.settings.tabPreferences, icon: Sliders },
     { id: "retrieval", label: t.settings.tabRetrieval, icon: Database },
     { id: "server", label: t.settings.tabServer, icon: Server },
@@ -169,7 +188,7 @@ export function SettingsPage() {
         {/* Sub-Buttons / Tab Navigation Bar — Apple HIG / Linear aesthetic, >= 44px min touch height */}
         <div className="sticky top-0 z-20 flex items-center gap-1.5 overflow-x-auto rounded-2xl border border-border/80 bg-bg-card/95 p-1.5 shadow-sm backdrop-blur-md no-scrollbar">
           {tabs.map((tab) => {
-            const active = activeTab === tab.id;
+            const active = selectedTab === tab.id;
             const Icon = tab.icon;
             return (
               <button
@@ -196,7 +215,7 @@ export function SettingsPage() {
 
         {/* Tab Panels */}
         <div className="space-y-6 animate-fade-in">
-          {(activeTab === "quickstart" || activeTab === "all") && (
+          {(selectedTab === "quickstart" || selectedTab === "all") && (
             <QuickStartSection ctx={ctx} />
           )}
 
@@ -206,9 +225,18 @@ export function SettingsPage() {
 
           {(activeTab === "connection" || activeTab === "all") && (
             <>
-              <ConnectionSection />
+              <ConnectionSection onSaved={() => {
+                setShareStatus(null);
+                setConnectionRevision((value) => value + 1);
+              }} />
               <WebDavSection initial={ctx.server?.webdav ?? null} />
             </>
+          )}
+
+          {shareStatus && (activeTab === "share-index" || activeTab === "all") && (
+            <Section icon={Database} title={t.settings.shareIndex.title} subtitle={t.settings.shareIndex.subtitle}>
+              <ShareIndexPanel initial={shareStatus} />
+            </Section>
           )}
 
           {(activeTab === "preferences" || activeTab === "all") && (
@@ -448,7 +476,7 @@ function missingRequiredProfiles(llm: LlmSettings | null): string[] {
 
 // ---- Connection ------------------------------------------------------------
 
-function ConnectionSection() {
+function ConnectionSection({ onSaved }: { onSaved: () => void }) {
   const { t } = useI18n();
   const [base, setBase] = useState(() => localStorage.getItem(STORAGE_KEY) || "");
   const [token, setToken] = useState(() => getApiToken());
@@ -478,6 +506,7 @@ function ConnectionSection() {
     }
     setApiToken(token);
     setSavedAt(Date.now());
+    onSaved();
   };
 
   return (

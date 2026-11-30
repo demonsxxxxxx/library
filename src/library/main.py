@@ -26,6 +26,7 @@ from library.api.routes_folders import router as folders_router
 from library.api.routes_mcp import router as mcp_router
 from library.api.routes_semantic_index import router as semantic_index_router
 from library.api.routes_settings import router as settings_router
+from library.api.routes_share_index import router as share_index_router, stop_share_index
 from library.api.routes_stats import router as stats_router
 from library.api.routes_tasks import router as tasks_router
 from library.api.routes_tend import router as tend_router
@@ -101,6 +102,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         log.info("backend shutdown starting")
+        await stop_share_index()
         await worker_lifecycle.stop()
         if state_written:
             clear_server_state(settings.library_home, pid=os.getpid())
@@ -327,6 +329,7 @@ app.include_router(tasks_router, prefix=V1_PREFIX)
 app.include_router(tend_router, prefix=V1_PREFIX)
 app.include_router(semantic_index_router, prefix=V1_PREFIX)
 app.include_router(settings_router, prefix=V1_PREFIX)
+app.include_router(share_index_router, prefix=V1_PREFIX)
 app.include_router(stats_router, prefix=V1_PREFIX)
 app.include_router(mcp_router, prefix=V1_PREFIX)
 

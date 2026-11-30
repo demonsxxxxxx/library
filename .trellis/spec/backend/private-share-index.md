@@ -1,0 +1,7 @@
+# Private Share Index boundaries
+
+`src/library/share_index/` serves the private Share Search surface. It does not create upload rows, use the mirror vault, or publish into Agent, export, and WebDAV paths. A relative SMB path is a source reference, not a `StorageBackend` object key. A standard document pipeline may initiate external model calls or use disk-backed scratch; the share index uses an explicit local extraction allowlist instead.
+
+Reserve the index store with the API process lock before reconciling interrupted runs. Publish the next generation only after consuming the terminal broker acknowledgement, which is sent after the read-only mount has been released. Update visible text, source metadata, and the FTS index in the same transaction. A lost or incomplete stream is not a completed scan, even if all files received so far were valid. Clearing the index fences the active run before cancellation.
+
+The password crosses an owner-authenticated HTTPS route and a trusted local socket. Avoid generic request validation that reflects invalid input, request-body capture, and task-queue retries carrying credentials. Credentials and source bytes are transient; test that policy after failures as well as successful indexing. See `docs/SHARE-INDEX.md` and `docs/SHARE-INDEX-BROKER.md` for host requirements and real CIFS verification. Passing synthetic tests does not establish support for required SMB options on a target host.

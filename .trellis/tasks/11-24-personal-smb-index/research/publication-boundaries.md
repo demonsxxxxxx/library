@@ -1,0 +1,13 @@
+# Existing publication and read boundaries
+
+Reviewed at `e19519d`. These are the boundaries that a future shared-catalog integration would need to cover. The first release instead uses a dedicated Share Search store: it reuses no upload object keys, publishes no share entries into the regular catalog, and does not expose them to Agent or WebDAV. An SMB path must not masquerade as a `storage_key` for the default writable backend.
+
+| Area | Baseline behavior and implication |
+| --- | --- |
+| Publish | `src/library/tasks/handlers/ingest_file.py:266–301` locks the delivery and publishes derived results, but writes file content fields only on first ingest. A same-entry refresh needs an explicit versioned commit for those fields and its search data. |
+| User metadata and search | `src/library/services/user_files.py:92–149,182–241` reads DB entries and metadata; it does not open original bytes. Store and query actual extracted text separately from the existing metadata summaries if the latter do not cover the user's search and preview needs. |
+| Agent reads | `src/library/agent/tools/recall_knowledge.py:145–179` recalls existing lexical and optional semantic metadata; `src/library/agent/tools/read_files.py:305–395` then uses format-specific readers backed by global storage. A share entry needs a derived-text path or an explicit unavailable result for unsupported reads; it must not send private source content to an unapproved external profile. |
+| HTTP reads and archives | `src/library/services/user_files.py:263–326` handles original downloads, Range, and selected format previews. `src/library/api/routes_user_files.py:315–351` and `src/library/api/routes_exports.py:86–131` separately stream groups of original objects. Guard before opening or starting a raw stream; offer parsed text rather than an original preview for share references. |
+| Cross-instance publication | `src/library/services/webdav_sync.py:392–436` sends knowledge-pack data and blobs. `src/library/services/knowledge_pack.py:91–163,216–261,406–435` includes document metadata and conversation-derived content. Filtering SMB blob uploads alone is insufficient. Prefer disabling outbound pack publication on an owner-only instance that has share indexes, including jobs already in the queue. |
+
+Check move, rename, deletion/purge, mirror scan and migration, generic reprocessing, original downloads and files attached to conversational exports. None should read, upload, or mutate mounted originals. Private single-owner authorization must cover all entry points; the shared instance token cannot express per-user permissions.

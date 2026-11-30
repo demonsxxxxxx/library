@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     build_sha: str = "unknown"
     build_id: str = "local"
     library_api_token: str | None = None
+    # Opt in only on a dedicated, owner-only HTTPS instance. No SMB secrets here.
+    share_index_owner_only: bool = False
+    share_index_isolated_memory: bool = False
+    share_index_origin: str = ""
+    share_index_socket: str = ""
+    share_index_source_id: str = ""
+    share_index_source_label: str = ""
     library_api_host: str = "127.0.0.1"
     library_api_port: int = 8000
     readiness_timeout_seconds: float = Field(default=2.0, ge=0.1, le=30.0)
