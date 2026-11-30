@@ -25,6 +25,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from sqlalchemy import text
+
 from library.db.models import (
     Catalog,
     EntryTag,
@@ -270,6 +272,12 @@ async def _persist(
     entry_id: str,
     result: PipelineResult,
 ) -> None:
+    # This phase owns a fresh transaction. Acquire SQLite's writer before
+    # reading shared catalog/tag identities: deferred read-then-write lets
+    # concurrent ingests create duplicate catalog paths from stale snapshots.
+    # The database lock also covers other processes and lasts through commit.
+    if session.get_bind().dialect.name == "sqlite":
+        await session.execute(text("BEGIN IMMEDIATE"))
     await tasks_repo.lock_ingest_file(session, file_id)
     await check_ingest_delivery(session)
     now = _utcnow()
