@@ -14,9 +14,10 @@ import {
   ImageView,
   MdView,
   OfficeDocumentView,
-  PdfView,
   TextView,
 } from "./FileViewerViews";
+
+import { RevisionPdfViewer } from "./viewers/RevisionPdfViewer";
 
 export interface ViewerLocator {
   quote?: string;
@@ -182,7 +183,7 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
         {!needsHydrate && (
           <>
             {kind === "pdf" && (
-              <PdfView
+              <RevisionPdfViewer key={entryId} entryId={entryId}
                 url={contentUrl}
                 page={Number.isFinite(pageLoc as number) ? (pageLoc as number) : null}
               />

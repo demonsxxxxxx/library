@@ -311,11 +311,21 @@ async def recognize_pages(
     # Server-configured destination; never use inherited proxies or redirects.
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0),
                                  trust_env=False, follow_redirects=False) as client:
-        for i in range(0, len(selected), _BATCH_PAGES):
-            batch = selected[i:i + _BATCH_PAGES]
+        async def recognize(batch: tuple[int, ...]) -> None:
             data = await asyncio.to_thread(_slice, pdf, batch, len(pages))
+            if len(data) > MAX_PDF_BYTES and len(batch) > 1:
+                middle = len(batch) // 2
+                await recognize(batch[:middle])
+                await recognize(batch[middle:])
+                return
+            if len(data) > MAX_PDF_BYTES:
+                results[batch[0]] = OcrPage(warnings=("paddle_ocr_slice_too_large",))
+                return
             await before_send()
             results.update(await _request(client, data, batch))
+
+        for i in range(0, len(selected), _BATCH_PAGES):
+            await recognize(selected[i:i + _BATCH_PAGES])
     return results
 
 

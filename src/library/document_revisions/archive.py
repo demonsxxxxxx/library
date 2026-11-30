@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shutil
 import sys
 import time
 from collections.abc import Collection, Mapping
@@ -142,7 +143,7 @@ class RevisionArchive:
         raise KeyError("asset is not in this revision")
 
     def _publish(
-        self, manifest: Manifest, content: bytes, source_map: bytes, assets: Mapping[str, bytes],
+        self, manifest: Manifest, content: bytes, source_map: bytes, assets: Mapping[str, bytes | Path],
         layout: bytes | None = None, tables: Mapping[str, bytes] | None = None,
     ) -> None:
         # Archive directories have only one writer, via this method. A valid
@@ -171,9 +172,13 @@ class RevisionArchive:
                 raise ValueError("asset bytes do not match the manifest")
             for asset in manifest.assets:
                 data = assets[asset.asset_id]
-                if sha256(data) != asset.asset_id:
-                    raise ValueError("asset checksum mismatch before publication")
-                (stage / "assets" / asset.filename).write_bytes(data)
+                target = stage / "assets" / asset.filename
+                if isinstance(data, Path):
+                    shutil.copyfile(data, target)
+                else:
+                    if sha256(data) != asset.asset_id:
+                        raise ValueError("asset checksum mismatch before publication")
+                    target.write_bytes(data)
             self._load(stage, manifest.ref)
             # Windows can briefly hold a child file open after validation. Retry
             # only the rename; do not replace the destination or change permissions.

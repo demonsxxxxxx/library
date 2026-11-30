@@ -8,6 +8,7 @@ import logging
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from uuid import UUID
 
@@ -21,11 +22,12 @@ from library.db.session import session_scope
 from library.document_revisions import _page_image
 from library.document_revisions._layout_worker import MAX_LAYOUT_PAGES
 from library.document_revisions._weknora_worker import MAX_PDF_BYTES, MAX_PDF_PAGES
-from library.document_revisions.archive import RevisionArchive, sha256
+from library.document_revisions.archive import RevisionArchive, _archive_path, sha256
 from library.document_revisions.layout import Layout, LayoutPage, local_layout
 from library.document_revisions.models import DocumentRef, RevisionRef
 from library.document_revisions.paddle_ocr import recognize_pages
 from library.document_revisions.pdf import VisionReply, build_pdf_revision
+from library.document_revisions.sharded_ingest import verify_pdf_stream
 from library.document_revisions.weknora import WeKnoraBuiltin, project_pages
 from library.llm import ChatMessage, ChatRequest, ImageBlock, TextBlock, get_chat_client
 from library.provider_clients import provider_send_check
@@ -34,6 +36,7 @@ from library.services.user_files import EntryNotFoundError, EntryRemoteNotHydrat
 router = APIRouter(prefix="/file-entries/{entry_id}/pdf-revisions", tags=["pdf-viewer"])
 _build_lock = Lock()  # One foreground model worker per server process.
 log = logging.getLogger(__name__)
+_large_page_lock = asyncio.Lock()
 
 
 class BuildOptions(BaseModel):
@@ -197,12 +200,23 @@ async def _read(entry_id: str, rid: UUID):
         value = await to_thread.run_sync(lambda: archive.read(ref, allowed={ref}))
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "No verified revision for this entry and original")
-    return value, await _bytes(handle), archive
+    if value.manifest.source_version.size_bytes != handle.size_bytes:
+        raise HTTPException(409, "Stored original changed; cannot verify this revision")
+    return value, handle, archive
+
+
+async def _verify_archived_view(handle):
+    # For a large revision, text and assets are read from the verified archive
+    # for the live catalogue version. Reopening the physical PDF page below
+    # verifies the actual file stream separately, including out-of-band edits.
+    if handle.size_bytes <= MAX_PDF_BYTES:
+        await _bytes(handle)
 
 
 @router.get("/{rid}")
 async def view(entry_id: str, rid: UUID4):
-    revision, _, _ = await _read(entry_id, rid)
+    revision, handle, _ = await _read(entry_id, rid)
+    await _verify_archived_view(handle)
     segments = []
     for row in revision.source_map:
         segment = {"page": row.locator.page, "kind": row.kind, "asset_ids": row.asset_ids,
@@ -216,7 +230,8 @@ async def view(entry_id: str, rid: UUID4):
 
 @router.get("/{rid}/assets/{asset_id}")
 async def asset(entry_id: str, rid: UUID4, asset_id: str):
-    value, _, archive = await _read(entry_id, rid)
+    value, handle, archive = await _read(entry_id, rid)
+    await _verify_archived_view(handle)
     ref = value.manifest.ref
     try:
         data = await to_thread.run_sync(lambda: archive.read_asset(ref, asset_id, allowed={ref}))
@@ -228,11 +243,35 @@ async def asset(entry_id: str, rid: UUID4, asset_id: str):
 
 @router.get("/{rid}/pages/{page}")
 async def original_page(entry_id: str, rid: UUID4, page: int):
-    value, pdf, _ = await _read(entry_id, rid)
+    value, handle, _ = await _read(entry_id, rid)
     if not 1 <= page <= value.manifest.coverage.total:
         raise HTTPException(404, "Invalid physical page")
-    def render():
-        return subprocess.run([sys.executable, "-I", "-B", _page_image.__file__, str(page)],
-                              input=pdf, capture_output=True, timeout=15, check=True).stdout
-    return Response(await to_thread.run_sync(render), media_type="image/jpeg",
-                    headers={"Cache-Control": "private, no-store"})
+
+    def render(pdf=None, path=None):
+        command = [sys.executable, "-I", "-B", _page_image.__file__, str(page)]
+        if path is not None:
+            command.append(str(path))
+        return subprocess.run(command, input=pdf, capture_output=True, timeout=30, check=True).stdout
+
+    try:
+        if handle.size_bytes <= MAX_PDF_BYTES:
+            image = await to_thread.run_sync(render, await _bytes(handle))
+        else:
+            if _large_page_lock.locked():
+                raise HTTPException(429, "Another large PDF page is being read; retry shortly")
+            async with _large_page_lock:
+                work = _archive_path(Path(get_settings().library_home) / "pdf-ingest-work")
+                work.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with TemporaryDirectory(prefix="proof-", dir=work) as temporary:
+                    path = Path(temporary) / "source.pdf"
+                    await verify_pdf_stream(handle.stream, size=handle.size_bytes, digest=handle.sha256,
+                                            max_bytes=4 * 1024**3, path=path)
+                    current, _ = await _source(entry_id)
+                    if current != value.manifest.ref.document:
+                        raise HTTPException(409, "Original changed before rendering")
+                    image = await to_thread.run_sync(render, None, path)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Stored original changed or is unavailable") from None
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise HTTPException(422, "Could not render the verified original PDF page") from None
+    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})

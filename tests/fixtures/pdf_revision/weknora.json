@@ -1,0 +1,156 @@
+{
+  "source_sha256": "442a8dce1a56bdddad7de294b1b57648d0b73be1507361e9e10d14478c20ba5e",
+  "parser_commit": "7d064bc3a259f87634840199f565ec4dd644ba1e",
+  "runtime_versions": {
+    "pypdfium2": "5.15.2",
+    "Pillow": "13.0.0",
+    "pydantic": "2.14.4"
+  },
+  "has_native_text": [
+    true,
+    false,
+    true
+  ],
+  "document": {
+    "content": "Mixed format calibration report\nLeft column sequence: Right column sequence:\nLEFT-ORDER-7419 appears first. RIGHT-ORDER-8102 appears second.\nThe first channel was checked twice. The second channel was checked once.\n![source_p1_fig1.jpg](images/source_p1_fig1.jpg)\n\nFigure 1. Sensor response over time.\nTable 1. Reference measurements\nChannel Identifier Reading\nNorth GRID-REF-5281 19.625\nSouth GRID-REF-3174 22.125\n\n![source_p1_img1.jpg](images/source_p1_img1.jpg)\n\n![source_page_2.jpg](images/source_page_2.jpg)\n\nIndependent closeout for the calibration\nRETENTION-KEY-6304 remains in the closeout.",
+    "images": {
+      "images/source_p1_fig1.jpg": "source_p1_fig1.jpg",
+      "images/source_page_2.jpg": "source_page_2.jpg",
+      "images/source_p1_img1.jpg": "source_p1_img1.jpg"
+    },
+    "source_blocks": [
+      {
+        "start": 0,
+        "end": 32,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.089,
+            0.0428,
+            0.5277,
+            0.071
+          ],
+          "source_id": "pdf:1:0:32"
+        }
+      },
+      {
+        "start": 32,
+        "end": 77,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.088,
+            0.1214,
+            0.7315,
+            0.1383
+          ],
+          "source_id": "pdf:1:32:77"
+        }
+      },
+      {
+        "start": 77,
+        "end": 215,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.087,
+            0.1466,
+            0.8601,
+            0.1911
+          ],
+          "source_id": "pdf:1:77:215"
+        }
+      },
+      {
+        "start": 215,
+        "end": 265,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact"
+        }
+      },
+      {
+        "start": 265,
+        "end": 302,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.0882,
+            0.5898,
+            0.4075,
+            0.6067
+          ],
+          "source_id": "pdf:1:265:302"
+        }
+      },
+      {
+        "start": 302,
+        "end": 414,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.087,
+            0.7223,
+            0.6572,
+            0.8678
+          ],
+          "source_id": "pdf:1:302:414"
+        }
+      },
+      {
+        "start": 416,
+        "end": 464,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact"
+        }
+      },
+      {
+        "start": 466,
+        "end": 512,
+        "locator": {
+          "type": "pdf",
+          "page": 2,
+          "mapping": "exact"
+        }
+      },
+      {
+        "start": 514,
+        "end": 598,
+        "locator": {
+          "type": "pdf",
+          "page": 3,
+          "mapping": "exact",
+          "bbox": [
+            0.0882,
+            0.051,
+            0.5141,
+            0.1219
+          ],
+          "source_id": "pdf:3:0:84"
+        }
+      }
+    ],
+    "metadata": {
+      "page_count": 3,
+      "scanned_page_count": 1,
+      "text_page_count": 2,
+      "embedded_image_count": 1,
+      "vector_figure_count": 1,
+      "image_source_type": "scanned_pdf",
+      "image_source_types": "{\"images/source_p1_fig1.jpg\": \"pdf_text_layer\", \"images/source_p1_img1.jpg\": \"pdf_text_layer\", \"images/source_page_2.jpg\": \"scanned_pdf\"}"
+    }
+  }
+}
