@@ -2521,8 +2521,13 @@ async def _run_execute_phase(
             last_text = resp.text or last_text
             if dispatch_stats.finish_research_requested:
                 if dispatch_stats.word_delivery is not None:
-                    outcome.answer = render_word_delivery(*dispatch_stats.word_delivery, user_message=user_message)
-                    yield AgentEvent(event_type="answer", data=await _rewrite_footnotes_for_display(outcome.answer))
+                    outcome.answer = attach_numeric_claims(
+                        render_word_delivery(*dispatch_stats.word_delivery, user_message=user_message),
+                        dispatch_stats.numeric_results or [],
+                    )
+                    yield AgentEvent(event_type="answer", data=await _rewrite_footnotes_for_display(
+                        outcome.answer, numeric_results=dispatch_stats.numeric_results or [],
+                    ))
                     return
                 enter_finalizing(
                     manifest=dispatch_stats.citation_manifest,

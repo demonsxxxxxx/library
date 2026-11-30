@@ -125,6 +125,11 @@ def prepare_word_delivery(tool_call: ToolCall, calls: Sequence[Mapping[str, Any]
         return None, None
     labels = scope["questions"]
     answers = args.get("word_answers")
+    declared = args.get("citations") or []
+    if answers is None and isinstance(declared, list) and any(
+        isinstance(raw, Mapping) and raw.get("entry_id") != scope["entry_id"] for raw in declared
+    ):
+        return None, None  # Multiple sources use the ordinary citation manifest.
     required = set(range(1, len(labels) + 1))
     if not isinstance(answers, list) or len(answers) != len(labels):
         return _delivery_error(f"Submit word_answers for every question 1–{len(labels)}")
@@ -138,7 +143,6 @@ def prepare_word_delivery(tool_call: ToolCall, calls: Sequence[Mapping[str, Any]
             return _delivery_error(f"Write a short answer without manual citations for question {number}")
         rows[number] = " ".join(answer.split())
 
-    declared = args.get("citations") or []
     if not isinstance(declared, list) or len(declared) > 20:
         return _delivery_error("Submit no more than 20 exact Word citations")
     visible = [dict(call, output=call["visible_result"]) if "visible_result" in call else call for call in calls]
@@ -147,7 +151,8 @@ def prepare_word_delivery(tool_call: ToolCall, calls: Sequence[Mapping[str, Any]
     for raw in declared:
         number = raw.get("word_question") if isinstance(raw, Mapping) else None
         if type(number) is not int or number not in required or not rows[number]:
-            return _delivery_error("Label each citation with the question number it supports")
+            return _delivery_error("Label each Word citation with its question number. For a multi-source "
+                                   "answer with other text citations, omit word_answers and use ordinary citations.")
         if (raw.get("entry_id") != scope["entry_id"] or raw.get("revision_id") != scope["revision_id"]
                 or not isinstance(raw.get("source_map_id"), str) or not raw["source_map_id"]):
             return _delivery_error(f"Question {number}: cite a pinned read from the original Word revision")
