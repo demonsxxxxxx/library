@@ -202,6 +202,7 @@ async def test_crossref_download_requires_an_unambiguous_matching_version(
     ({"date-parts": [[2099, 1, 1]]}, False),
     ({"date-parts": [[2020, 1, 1]]}, True),
     ({"date-parts": [[2020, 2, 30]]}, False),
+    ({"date-parts": [[10**30, 1, 1]]}, False),
     ({"date-parts": [[2020]]}, False),
     (None, False),
 ])

@@ -319,7 +319,7 @@ def _crossref_download(item: Mapping[str, Any]) -> tuple[str, str] | None:
                 continue
             try:
                 starts_on = date(*parts[0])
-            except ValueError:
+            except (ValueError, OverflowError):
                 values.add(None)
                 continue
             if starts_on > today:
