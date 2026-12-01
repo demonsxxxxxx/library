@@ -197,6 +197,27 @@ async def test_crossref_download_requires_an_unambiguous_matching_version(
     assert article.content_status == "metadata_only"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start", "allowed"), [
+    ({"date-parts": [[2099, 1, 1]]}, False),
+    ({"date-parts": [[2020, 1, 1]]}, True),
+    ({"date-parts": [[2020, 2, 30]]}, False),
+    ({"date-parts": [[2020]]}, False),
+    (None, False),
+])
+async def test_crossref_download_respects_declared_license_effective_date(start, allowed):
+    from tools.journal_collector import _prepare_article
+
+    url = "https://publisher.example/fixture.pdf"
+    article = normalize_work({"DOI": "10.1000/example", "license": [
+        {"URL": "cc-by", "content-version": "vor", "start": start},
+    ], "link": [{"URL": url, "content-version": "vor"}]},
+        {"name": "Example", "publisher": "Publisher", "issn": "1234-5678"})
+    assert article is not None
+    await _prepare_article(article, None, asyncio.Semaphore(1))
+    assert article.source_url == (url if allowed else None)
+
+
 def test_default_date_window_is_two_years():
     start, end = default_dates(date(2026, 11, 12))
     assert end == date(2026, 11, 12)

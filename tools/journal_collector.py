@@ -305,9 +305,26 @@ def _crossref_download(item: Mapping[str, Any]) -> tuple[str, str] | None:
         return value if value in {"am", "vor"} else None
 
     by_version: dict[str, set[str | None]] = {}
+    today = datetime.now(timezone.utc).date()
     for license_item in item.get("license") or []:
-        if isinstance(license_item, dict) and (key := version(license_item)):
-            by_version.setdefault(key, set()).add(normalize_license(license_item.get("URL")))
+        if not isinstance(license_item, dict) or not (key := version(license_item)):
+            continue
+        values = by_version.setdefault(key, set())
+        if "start" in license_item:
+            start = license_item["start"]
+            parts = start.get("date-parts") if isinstance(start, dict) else None
+            if (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], list)
+                    or len(parts[0]) != 3 or any(type(value) is not int for value in parts[0])):
+                values.add(None)  # A declared but unverified effective date is ambiguous.
+                continue
+            try:
+                starts_on = date(*parts[0])
+            except ValueError:
+                values.add(None)
+                continue
+            if starts_on > today:
+                continue
+        values.add(normalize_license(license_item.get("URL")))
 
     versions: dict[str, set[str | None]] = {}
     pdf_urls: set[str] = set()
