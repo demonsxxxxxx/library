@@ -68,7 +68,7 @@ async def test_caption_hit_and_pdf_asset_endpoint(sample, response, monkeypatch)
 
     data, doc, archive = sample
     ref, revision = _build(sample, response)
-    monkeypatch.setattr(api, "_archive", lambda: archive)
+    monkeypatch.setattr(api, "_archive", lambda **_: archive)
 
     async def source(_):
         async def stream():
@@ -113,7 +113,7 @@ async def test_large_revision_reads_archive_and_streams_verified_original_page(
 
     data, doc, archive = sample
     ref, revision = _build(sample, response)
-    monkeypatch.setattr(api, "_archive", lambda: archive)
+    monkeypatch.setattr(api, "_archive", lambda **_: archive)
     monkeypatch.setattr(api, "get_settings", lambda: SimpleNamespace(library_home=str(tmp_path)))
     monkeypatch.setattr(api, "MAX_PDF_BYTES", 1)  # exercise the large branch with the existing PDF
     raw = data
