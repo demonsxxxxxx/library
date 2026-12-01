@@ -1,6 +1,7 @@
 """Local, append-only PDF revision storage and scoped evidence reads."""
 
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -93,6 +94,34 @@ class RevisionArchive:
             raise PermissionError("revision is outside the allowed scope")
         return self._load(self._root / str(ref.revision_id), ref)
 
+    def read_manifest(self, ref: RevisionRef, *, allowed: Collection[RevisionRef]) -> Manifest:
+        if ref not in allowed:
+            raise PermissionError("revision is outside the allowed scope")
+        return self._manifest(self._root / str(ref.revision_id), ref)
+
+    def read_pdf_page(self, ref: RevisionRef, page: int, *, allowed: Collection[RevisionRef]) -> dict:
+        manifest = self.read_manifest(ref, allowed=allowed)
+        coverage = manifest.coverage
+        if not isinstance(coverage, Coverage) or not 1 <= page <= coverage.total:
+            raise ValueError("invalid physical page")
+        directory = self._root / str(ref.revision_id)
+        preview = directory / "preview-pages"
+        try:
+            index = json.loads((preview / "index.json").read_bytes())
+        except FileNotFoundError:
+            revision = self._load(directory, ref, verify_assets=False)
+            rows = (r for r in revision.source_map if r.locator.page == page)
+            return _pdf_page(revision, page, rows)
+        if not isinstance(index, dict) or index.get("source") != _preview_source(manifest):
+            raise ValueError("preview index belongs to another archive")
+        digests = index.get("pages")
+        if not isinstance(digests, list) or len(digests) != coverage.total:
+            raise ValueError("invalid preview page inventory")
+        data = (preview / f"{page}.json").read_bytes()
+        if sha256(data) != digests[page - 1]:
+            raise ValueError("preview page checksum mismatch")
+        return json.loads(data)
+
     def versions(self, document: DocumentRef, *, delivery_id: str | None = None) -> list[RevisionRef]:
         """List matching manifests; use read() to verify any revision before reuse."""
         if not self._root.exists():
@@ -131,13 +160,14 @@ class RevisionArchive:
         raise ValueError("hit does not match the archived evidence")
 
     def read_asset(
-        self, ref: RevisionRef, asset_id: str, *, allowed: Collection[RevisionRef],
+        self, ref: RevisionRef, asset_id: str, *, allowed: Collection[RevisionRef], verify_revision: bool = True,
     ) -> bytes:
-        revision = self.read(ref, allowed=allowed)
-        for asset in revision.manifest.assets:
+        manifest = (self.read(ref, allowed=allowed).manifest if verify_revision
+                    else self.read_manifest(ref, allowed=allowed))
+        for asset in manifest.assets:
             if asset.asset_id == asset_id:
                 data = (self._root / str(ref.revision_id) / "assets" / asset.filename).read_bytes()
-                if sha256(data) != asset_id:
+                if len(data) != asset.size_bytes or sha256(data) != asset_id:
                     raise ValueError("archived asset checksum mismatch")
                 return data
         raise KeyError("asset is not in this revision")
@@ -179,7 +209,9 @@ class RevisionArchive:
                     if sha256(data) != asset.asset_id:
                         raise ValueError("asset checksum mismatch before publication")
                     target.write_bytes(data)
-            self._load(stage, manifest.ref)
+            revision = self._load(stage, manifest.ref)
+            if isinstance(manifest.coverage, Coverage):
+                _write_pdf_preview(stage, revision)
             # Windows can briefly hold a child file open after validation. Retry
             # only the rename; do not replace the destination or change permissions.
             for delay in (0.05, 0.15, 0.35, None):
@@ -192,10 +224,15 @@ class RevisionArchive:
                     time.sleep(delay)
 
     @staticmethod
-    def _load(directory: Path, ref: RevisionRef) -> Revision:
+    def _manifest(directory: Path, ref: RevisionRef) -> Manifest:
         manifest = Manifest.model_validate_json((directory / "manifest.json").read_bytes())
         if manifest.ref != ref:
             raise ValueError("archive does not belong to the requested revision and original")
+        return manifest
+
+    @staticmethod
+    def _load(directory: Path, ref: RevisionRef, *, verify_assets: bool = True) -> Revision:
+        manifest = RevisionArchive._manifest(directory, ref)
         content = (directory / "content.md").read_bytes()
         mapping = (directory / "source-map.jsonl").read_bytes()
         if sha256(content) != manifest.content_sha256 or sha256(mapping) != manifest.source_map_sha256:
@@ -219,6 +256,8 @@ class RevisionArchive:
             tables.append(table)
         revision = Revision(manifest, content.decode("utf-8"), rows, layout, tuple(tables))
         _validate_projection(revision)
+        if not verify_assets:
+            return revision
         for asset in manifest.assets:
             path = directory / "assets" / asset.filename
             if not path.is_file() or path.stat().st_size != asset.size_bytes:
@@ -227,6 +266,50 @@ class RevisionArchive:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != asset.asset_id:
                     raise ValueError("archived asset checksum mismatch")
         return revision
+
+
+def _preview_source(manifest: Manifest) -> dict:
+    return {"ref": manifest.ref.model_dump(mode="json"), "content": manifest.content_sha256,
+            "map": manifest.source_map_sha256, "layout": manifest.layout_sha256}
+
+
+def _pdf_page(revision, page, rows, figures=None):
+    layout = revision.layout
+    segments = []
+    for row in rows:
+        segment = {"page": page, "kind": row.kind, "asset_ids": list(row.asset_ids),
+                   "text": revision.content[row.content_start:row.content_end] if row.kind != "image" else ""}
+        if row.figure_map_id:
+            target = figures[row.figure_map_id] if figures is not None else None
+            link = (FigureLink(source_map_id=target.source_map_id, locator=target.locator, asset_id=target.asset_ids[0])
+                    if target is not None else revision.figure_link(row))
+            segment["figure"] = link.model_dump(mode="json")
+        segments.append(segment)
+    return {"coverage": revision.manifest.coverage.pages[page - 1].model_dump(mode="json"),
+            "layout": {"complete": layout.complete, "warning": layout.warning,
+                       "regions": layout.pages[page - 1].model_dump(mode="json")["regions"]} if layout else None,
+            "segments": segments}
+
+
+def _write_pdf_preview(directory, revision):
+    # Materialize a derived projection while the canonical archive is already
+    # validated in memory. No image bytes or unrelated pages are read by the viewer.
+    preview = directory / "preview-pages"
+    preview.mkdir()
+    by_page = [[] for _ in revision.manifest.coverage.pages]
+    figures = {}
+    for row in revision.source_map:
+        by_page[row.locator.page - 1].append(row)
+        if row.kind == "image":
+            figures[row.source_map_id] = row
+    digests = []
+    for page, rows in enumerate(by_page, 1):
+        data = json.dumps(_pdf_page(revision, page, rows, figures), ensure_ascii=False).encode("utf-8")
+        (preview / f"{page}.json").write_bytes(data)
+        digests.append(sha256(data))
+    (preview / "index.json").write_text(
+        json.dumps({"source": _preview_source(revision.manifest), "pages": digests}), encoding="utf-8",
+    )
 
 
 def _validate_projection(revision: Revision) -> None:

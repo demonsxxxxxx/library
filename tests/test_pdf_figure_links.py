@@ -133,6 +133,20 @@ async def test_large_revision_reads_archive_and_streams_verified_original_page(
     assert result.status_code == 200
     assert (await api.view(doc.entry_id, ref.revision_id))["original_verification"] == "not_checked"
     assert not reads
+    async with api._large_page_lock:
+        with pytest.raises(HTTPException) as busy:
+            await api.original_page(doc.entry_id, ref.revision_id, 2)
+        assert busy.value.status_code == 429 and busy.value.headers == {"Retry-After": "1"}
+    assert not reads
+
+    async def disconnected():
+        return True
+
+    with pytest.raises(HTTPException) as cancelled:
+        await api.original_page(doc.entry_id, ref.revision_id, 2,
+                                request=SimpleNamespace(is_disconnected=disconnected))
+    assert cancelled.value.status_code == 499 and not api._large_page_lock.locked()
+    reads.clear()
     original = await api.original_page(doc.entry_id, ref.revision_id, 2)
     assert Image.open(BytesIO(original.body)).format == "JPEG"
     assert reads == [len(data)]

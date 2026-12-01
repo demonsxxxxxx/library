@@ -7,6 +7,7 @@ import json
 import logging
 import subprocess
 import sys
+from contextlib import aclosing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -14,7 +15,7 @@ from uuid import UUID
 
 import httpx
 from anyio import from_thread, to_thread
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, UUID4
 
 from library.config import get_settings, has_vision_profile, resolve_profile
@@ -24,7 +25,7 @@ from library.document_revisions._layout_worker import MAX_LAYOUT_PAGES
 from library.document_revisions._weknora_worker import MAX_PDF_BYTES, MAX_PDF_PAGES
 from library.document_revisions.archive import RevisionArchive, _archive_path, sha256
 from library.document_revisions.layout import Layout, LayoutPage, local_layout
-from library.document_revisions.models import DocumentRef, RevisionRef
+from library.document_revisions.models import Coverage, DocumentRef, RevisionRef
 from library.document_revisions.paddle_ocr import recognize_pages
 from library.document_revisions.pdf import VisionReply, build_pdf_revision
 from library.document_revisions.sharded_ingest import verify_pdf_stream
@@ -205,6 +206,21 @@ async def _read(entry_id: str, rid: UUID):
     return value, handle, archive
 
 
+async def _manifest(entry_id: str, rid: UUID):
+    archive = _archive()
+    doc, handle = await _source(entry_id)
+    ref = RevisionRef(document=doc, revision_id=rid)
+    try:
+        manifest = await to_thread.run_sync(lambda: archive.read_manifest(ref, allowed={ref}))
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "No verified revision for this entry and original") from None
+    if not isinstance(manifest.coverage, Coverage):
+        raise HTTPException(404, "Expected PDF revision")
+    if manifest.source_version.size_bytes != handle.size_bytes:
+        raise HTTPException(409, "Stored original changed; cannot verify this revision")
+    return manifest, handle, archive
+
+
 async def _verify_archived_view(handle):
     # For a large revision, text and assets are read from the verified archive
     # for the live catalogue version. Reopening the physical PDF page below
@@ -230,23 +246,45 @@ async def view(entry_id: str, rid: UUID4):
             "segments": segments, "original_verification": original_verification}
 
 
+@router.get("/{rid}/meta")
+async def metadata(entry_id: str, rid: UUID4):
+    manifest, _, _ = await _manifest(entry_id, rid)
+    return {"revision_id": rid, "total_pages": manifest.coverage.total}
+
+
+@router.get("/{rid}/view/{page}")
+async def page_view(entry_id: str, rid: UUID4, page: int):
+    manifest, handle, archive = await _manifest(entry_id, rid)
+    if not 1 <= page <= manifest.coverage.total:
+        raise HTTPException(404, "Invalid physical page")
+    original_verification = await _verify_archived_view(handle)
+    ref = manifest.ref
+    try:
+        value = await to_thread.run_sync(lambda: archive.read_pdf_page(ref, page, allowed={ref}))
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "No verified archive content for this page") from None
+    return {"revision_id": rid, **value, "original_verification": original_verification}
+
+
 @router.get("/{rid}/assets/{asset_id}")
 async def asset(entry_id: str, rid: UUID4, asset_id: str):
-    value, handle, archive = await _read(entry_id, rid)
+    manifest, handle, archive = await _manifest(entry_id, rid)
     await _verify_archived_view(handle)
-    ref = value.manifest.ref
+    ref = manifest.ref
     try:
-        data = await to_thread.run_sync(lambda: archive.read_asset(ref, asset_id, allowed={ref}))
+        data = await to_thread.run_sync(lambda: archive.read_asset(ref, asset_id, allowed={ref}, verify_revision=False))
     except KeyError:
         raise HTTPException(404, "Unknown revision asset")
-    mime = next(a.mime for a in value.manifest.assets if a.asset_id == asset_id)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "No verified revision asset") from None
+    mime = next(a.mime for a in manifest.assets if a.asset_id == asset_id)
     return Response(data, media_type=mime, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{rid}/pages/{page}")
-async def original_page(entry_id: str, rid: UUID4, page: int):
-    value, handle, _ = await _read(entry_id, rid)
-    if not 1 <= page <= value.manifest.coverage.total:
+async def original_page(entry_id: str, rid: UUID4, page: int, request: Request = None):
+    manifest, handle, _ = await _manifest(entry_id, rid)
+    if not 1 <= page <= manifest.coverage.total:
         raise HTTPException(404, "Invalid physical page")
 
     def render(pdf=None, path=None):
@@ -260,18 +298,30 @@ async def original_page(entry_id: str, rid: UUID4, page: int):
             image = await to_thread.run_sync(render, await _bytes(handle))
         else:
             if _large_page_lock.locked():
-                raise HTTPException(429, "Another large PDF page is being read; retry shortly")
+                raise HTTPException(429, "Another large PDF page is being read; retry shortly",
+                                    headers={"Retry-After": "1"})
             async with _large_page_lock:
                 work = _archive_path(Path(get_settings().library_home) / "pdf-ingest-work")
                 work.mkdir(mode=0o700, parents=True, exist_ok=True)
                 with TemporaryDirectory(prefix="proof-", dir=work) as temporary:
                     path = Path(temporary) / "source.pdf"
-                    await verify_pdf_stream(handle.stream, size=handle.size_bytes, digest=handle.sha256,
-                                            max_bytes=4 * 1024**3, path=path)
+                    async def connected_stream():
+                        async for chunk in handle.stream:
+                            if request is not None and await request.is_disconnected():
+                                raise HTTPException(499, "Original page request was cancelled")
+                            yield chunk
+                    async with aclosing(handle.stream), aclosing(connected_stream()) as stream:
+                        await verify_pdf_stream(stream, size=handle.size_bytes, digest=handle.sha256,
+                                                max_bytes=4 * 1024**3, path=path)
+                    if request is not None and await request.is_disconnected():
+                        raise HTTPException(499, "Original page request was cancelled")
                     current, _ = await _source(entry_id)
-                    if current != value.manifest.ref.document:
+                    if current != manifest.ref.document:
                         raise HTTPException(409, "Original changed before rendering")
                     image = await to_thread.run_sync(render, None, path)
+        current, _ = await _source(entry_id)
+        if current != manifest.ref.document:
+            raise HTTPException(409, "Original changed during rendering")
     except (OSError, ValueError):
         raise HTTPException(409, "Stored original changed or is unavailable") from None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
