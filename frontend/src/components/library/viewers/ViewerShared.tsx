@@ -16,7 +16,8 @@ export interface JumpProps {
  *  token-protected: fetch the bytes with the Authorization header and
  *  hand back an object URL, revoked on unmount / url change. When no
  *  token is configured the original URL passes through untouched so the
- *  direct streaming path keeps working with zero overhead.
+ *  direct streaming path keeps working with zero overhead. Page proofs opt
+ *  into fetch in either mode to recover from a busy rendering slot (429).
  *
  *  Pass `enabled: false` when the caller won't render the result (e.g.
  *  ImageView for formats it decodes itself) so token mode doesn't fetch
@@ -24,45 +25,52 @@ export interface JumpProps {
 export function useAuthObjectUrl(
   url: string,
   enabled = true,
+  retryBusy = false,
+  attempt = 0,
 ): { src: string | null; err: string | null } {
-  const [state, setState] = useState<{ src: string | null; err: string | null }>(
-    () => (!enabled || hasApiToken() ? { src: null, err: null } : { src: url, err: null }),
-  );
+  const [state, setState] = useState<{ url: string; attempt: number; src: string | null; err: string | null } | null>(null);
+  const needsFetch = retryBusy || hasApiToken();
   useEffect(() => {
-    if (!enabled) {
-      setState({ src: null, err: null });
-      return;
-    }
-    if (!hasApiToken()) {
-      setState({ src: url, err: null });
-      return;
-    }
-    let cancelled = false;
+    if (!enabled || !needsFetch) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     let objectUrl: string | null = null;
-    setState({ src: null, err: null });
-    fetch(url, { headers: authHeaders() })
-      .then(async (r) => {
-        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-        const blob = await r.blob();
-        objectUrl = URL.createObjectURL(blob);
-        if (cancelled) {
-          URL.revokeObjectURL(objectUrl);
-          objectUrl = null;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    setState(null);
+    async function load(retries: number) {
+      try {
+        const response = await fetch(url, { headers: authHeaders(), signal });
+        if (retryBusy && response.status === 429 && retries < 5) {
+          const backoff = Math.min(1000 * 2 ** retries, 4000);
+          const retryAfter = Number(response.headers.get("retry-after")) * 1000;
+          // Release the small error response, then retry only this page.
+          await response.body?.cancel();
+          if (signal.aborted) return;
+          retryTimer = setTimeout(() => void load(retries + 1),
+            Number.isFinite(retryAfter) ? Math.min(10_000, Math.max(backoff, retryAfter)) : backoff);
           return;
         }
-        setState({ src: objectUrl, err: null });
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setState({ src: null, err: e instanceof Error ? e.message : String(e) });
+        if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+        const blob = await response.blob();
+        if (signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setState({ url, attempt, src: objectUrl, err: null });
+      } catch (e) {
+        if (!signal.aborted) {
+          setState({ url, attempt, src: null, err: e instanceof Error ? e.message : String(e) });
         }
-      });
+      }
+    }
+    void load(0);
     return () => {
-      cancelled = true;
+      controller.abort();
+      clearTimeout(retryTimer);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [url, enabled]);
-  return state;
+  }, [url, enabled, needsFetch, retryBusy, attempt]);
+  if (!enabled) return { src: null, err: null };
+  if (!needsFetch) return { src: url, err: null };
+  return state?.url === url && state.attempt === attempt ? state : { src: null, err: null };
 }
 
 export function useTextResource(url: string, maxBytes = 2_000_000) {

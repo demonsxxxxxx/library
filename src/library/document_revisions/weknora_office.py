@@ -32,6 +32,7 @@ def _word_without_headers_and_footers(data):
     """Build an in-memory parser copy; keep the immutable original for citations."""
     from docx import Document
     from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.part import XmlPart
     from docx.oxml.ns import qn
     from lxml import etree
 
@@ -53,15 +54,33 @@ def _word_without_headers_and_footers(data):
         del doc.part.rels[rid]
     if side_images:
         relationship_namespace = qn("r:id").split("}", 1)[0] + "}"
+        deleted = (qn("w:del"), qn("w:moveFrom"))
         for part in list(doc.part.package.iter_parts()):
             edges = [rid for rid, rel in part.rels.items() if not rel.is_external and rel.reltype == RT.IMAGE
                      and rel.target_part.partname in side_images]
             if not edges or part.partname.ext != "xml":
                 continue
-            xml = etree.fromstring(part.blob, etree.XMLParser(resolve_entities=False, no_network=True))
-            referenced = {value for node in xml.iter() for key, value in node.attrib.items()
-                          if key.startswith(relationship_namespace)
-                          or key == "{urn:schemas-microsoft-com:office:office}relid"}
+            is_xml_part = isinstance(part, XmlPart)
+            xml = part.element if is_xml_part else etree.fromstring(
+                part.blob, etree.XMLParser(resolve_entities=False, no_network=True),
+            )
+            referenced = set()
+            hidden = []
+            for node in xml.iter():
+                ids = {value for key, value in node.attrib.items() if key.startswith(relationship_namespace)
+                       or key == "{urn:schemas-microsoft-com:office:office}relid"}.intersection(edges)
+                if not ids:
+                    continue
+                if next(node.iterancestors(*deleted), None) is not None:
+                    # Drop the hidden image reference even when a live use shares its rId.
+                    hidden.append(node)
+                else:
+                    referenced.update(ids)
+            for node in hidden:
+                node.getparent().remove(node)
+            if hidden and not is_xml_part:
+                # Generic OPC parts (e.g. footnotes) store XML in their byte payload.
+                part._blob = etree.tostring(xml, encoding="UTF-8", xml_declaration=True)
             for rid in edges:
                 if rid not in referenced:
                     del part.rels[rid]
@@ -245,7 +264,7 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
     backend = BACKEND if paddle else None
     config = [fmt, out["versions"], backend]
     if fmt == "docx":
-        config.extend(("inline-images-v1", "original-table-grids-v1", "word-footnotes-no-headers-footers-v1"))
+        config.extend(("inline-images-v1", "original-table-grids-v1", "word-footnotes-no-headers-footers-v2"))
     result.parser_stamp = ParserStamp(name=PARSER_NAME, version=WEKNORA_COMMIT, ocr_backend=backend,
         route="mixed" if native and has_ocr else "ocr" if has_ocr else "text",
         config_digest=sha256(json.dumps(config, sort_keys=True).encode()))

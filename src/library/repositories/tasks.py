@@ -4,6 +4,7 @@ Caller owns the transaction.
 """
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Sequence
 
@@ -428,21 +429,30 @@ async def delete_terminal_batch_before(
     *,
     cutoff: datetime,
     limit: int,
+    before_delete_ingest: Callable[[str], Awaitable[bool]] | None = None,
 ) -> int:
     """Delete one oldest-first batch of terminal task delivery records."""
-    ids = list((await db.execute(
-        select(Task.id)
+    terminal = (
+        Task.status.in_(("done", "dead", "cancelled")),
+        Task.finished_at.is_not(None),
+        Task.finished_at < cutoff,
+    )
+    rows = (await db.execute(
+        select(Task.id, Task.kind)
         .where(
-            Task.status.in_(("done", "dead", "cancelled")),
-            Task.finished_at.is_not(None),
-            Task.finished_at < cutoff,
+            *terminal,
         )
         .order_by(Task.finished_at.asc(), Task.id.asc())
         .limit(max(1, int(limit)))
-    )).scalars().all())
+    )).all()
+    # A terminal task cannot be requeued by Library. Do not lose its ID (the
+    # cleanup key) if deleting private staging fails; a later prune can retry.
+    ids = [task_id for task_id, kind in rows if (
+        kind != "ingest_file" or before_delete_ingest is None or await before_delete_ingest(task_id)
+    )]
     if not ids:
         return 0
-    result = await db.execute(delete(Task).where(Task.id.in_(ids)))
+    result = await db.execute(delete(Task).where(Task.id.in_(ids), *terminal))
     return max(0, int(result.rowcount or 0))
 
 

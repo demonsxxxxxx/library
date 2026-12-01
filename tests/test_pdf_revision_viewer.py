@@ -7,7 +7,7 @@ from pathlib import Path
 import json
 from library.api import routes_pdf_revisions as api
 from library.config import Settings, VisionDestination, get_settings
-from library.document_revisions.archive import sha256
+from library.document_revisions.archive import RevisionArchive, sha256
 from library.document_revisions.models import DocumentRef
 from library.document_revisions.layout import Layout
 from library.db.engine import dispose_engine
@@ -151,10 +151,26 @@ async def test_uploaded_pdf_dual_view_and_live_scope(tmp_path, monkeypatch):
             assert (table["grid"]["rows"], table["grid"]["cols"]) == (3, 3)
             assert [c["text"] for c in table["grid"]["cells"] if c["row"] == 1] == ["North", "GRID-REF-5281", "19.625"]
             assert view["coverage"]["failed"] == [2]
-            assert (await client.get(url + "/pages/4")).status_code == 404
-            page = await client.get(url + "/pages/2")
-            assert page.status_code == 200 and Image.open(BytesIO(page.content)).format == "JPEG"
             asset_id = next(s["asset_ids"][0] for s in view["segments"] if s["kind"] == "image")
+            with monkeypatch.context() as scope:
+                def forbidden(*_args, **_kwargs):
+                    pytest.fail("page viewer must not load the full archive")
+
+                scope.setattr(RevisionArchive, "_load", forbidden)
+                meta = await client.get(url + "/meta")
+                assert meta.json() == {"revision_id": rid, "total_pages": 3}
+                first = (await client.get(url + "/view/1")).json()
+                assert first["coverage"]["page"] == 1
+                assert first["layout"]["regions"] == view["layout"]["pages"][0]["regions"]
+                assert first["segments"] == [s for s in view["segments"] if s["page"] == 1]
+                blank = (await client.get(url + "/view/2")).json()
+                assert blank["coverage"]["status"] == "failed"
+                assert all(s["kind"] == "image" for s in blank["segments"])
+                assert (await client.get(url + "/view/4")).status_code == 404
+                assert (await client.get(url + "/assets/" + asset_id)).status_code == 200
+                page = await client.get(url + "/pages/2")
+                assert page.status_code == 200 and Image.open(BytesIO(page.content)).format == "JPEG"
+            assert (await client.get(url + "/pages/4")).status_code == 404
             assert (await client.get(url + "/assets/" + asset_id)).status_code == 200
             _, handle = await api._source(item.split("/")[-1])
             original_path = Path(get_settings().local_storage_root) / handle.storage_key
