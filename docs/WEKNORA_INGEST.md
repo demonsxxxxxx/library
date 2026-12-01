@@ -18,7 +18,9 @@ and `page_end` for physical pages, or search the archived text with `pattern`.
 Those reads return mapped native or OCR text without fetching the source PDF.
 To read by its printed label, pass `page_label`; Library requires an exact,
 unique match in the verified original's page-label metadata, within the 16 MiB
-whole-file limit. If there is no unique label, use `page_start` instead.
+whole-file limit. If there is no unique label, use `page_start` instead. For
+PDFs with alphabetic numbering (`/A` or `/a`) anywhere in the label metadata,
+use `page_start`: the PDF parser cannot reliably resolve those labels.
 If a selected page range has no archived text, an explicit `question` can use
 the configured vision profile within that same limit. For exact numeric
 verification, `numeric_check` still uses original pixels, not the archived OCR.
