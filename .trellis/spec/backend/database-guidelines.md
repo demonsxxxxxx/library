@@ -16,7 +16,35 @@ Questions to answer:
 - How do you handle transactions?
 -->
 
-(To be filled by the team)
+The application uses SQLAlchemy async sessions; the caller owns commit and rollback.
+
+### Ingest shared-identity writes
+
+`tasks.handlers.ingest_file._persist(session, *, file_id, entry_id, result)` is
+called on a fresh session in phase 3, after the long-running pipeline finishes.
+On SQLite it must acquire `BEGIN IMMEDIATE` before reading shared catalog/tag
+identities. The writer reservation lasts through the caller's commit, so
+concurrent ingests cannot both observe a missing catalog then create duplicates.
+Do not call it after starting a transaction or performing reads on that session.
+Other dialects retain their current transaction behavior; this is not a new
+cross-dialect uniqueness constraint.
+
+`repositories.catalogs.find_live_child_by_name(db, *, parent_id, name)` returns
+the oldest live match ordered by `(created_at, id)`, or `None`. Catalog sibling
+names are not unique in the current schema. Existing duplicates and their
+entries are preserved; name lookup must not fail with `MultipleResultsFound`.
+
+Required checks in `tests/test_ingest_file_unit.py`:
+- Twelve concurrent fresh-session `_persist` calls using one path produce one
+  live root and one child, all twelve files done, and one shared tag.
+- Duplicate root and nested matches resolve deterministically, exclude deleted
+  rows, and leave all rows intact. Missing names still return `None`.
+- Existing same-transaction tag deduplication remains valid.
+
+Wrong: deferred reads of catalog identities before obtaining SQLite's writer,
+or assuming the non-unique live-name index guarantees a single match.
+Correct: reserve the phase-3 writer first and make legacy duplicate lookup
+stable without deleting or reassigning existing data.
 
 ---
 

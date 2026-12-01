@@ -176,8 +176,12 @@ async def count_live_direct_entries(
 async def find_live_child_by_name(
     db: AsyncSession, *, parent_id: str | None, name: str,
 ) -> Catalog | None:
-    """Live catalog row matching `(parent_id, name)`. Used by ingest_file
-    when materialising an LLM-suggested catalog path one segment at a time."""
+    """Oldest live catalog matching `(parent_id, name)` for ingest routing.
+
+    Sibling names are not unique in the schema. Reuse one stable identity
+    even if legacy/concurrent writers left duplicates; keep all existing
+    rows and entry references intact.
+    """
     return (
         await db.execute(
             select(Catalog).where(
@@ -186,6 +190,8 @@ async def find_live_child_by_name(
                 Catalog.name == name,
                 Catalog.deleted_at.is_(None),
             )
+            .order_by(Catalog.created_at, Catalog.id)
+            .limit(1)
         )
     ).scalar_one_or_none()
 
