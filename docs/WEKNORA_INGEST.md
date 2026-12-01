@@ -6,14 +6,27 @@ and `PDF_REVISION_WEKNORA_SOURCE` for the pinned docreader checkout and runtime.
 If using PaddleOCR, set `PDF_REVISION_PADDLE_OCR_ENDPOINT` to the full layout
 parsing URL for the trusted internal service. With no endpoint, the adapter
 does not send document content and reports `paddle_ocr_endpoint_not_configured`.
+After setting the endpoint in the worker configuration, use **Reprocess** for
+affected files once their previous task has finished. An automatic retry of
+that same task cannot reuse an archive marked with the missing-endpoint warning.
+Reprocess starts a new task and leaves the old revision intact.
+
+## Reading an indexed PDF
+
+The default PDF read follows the revision selected at ingest. Use `page_start`
+and `page_end` for physical pages, or search the archived text with `pattern`.
+The read returns mapped native or OCR text without fetching the source PDF.
+Pages with no archived transcription are reported as such. For exact numeric
+verification, `numeric_check` still uses original pixels, not the archived OCR.
 
 ## What the Word parser keeps
 
 The WeKnora DOCX path removes section headers and footers from an in-memory
 copy before conversion. Their text and exclusive images do not enter Markdown,
 OCR, or the text sent for indexing. Body paragraphs, tables, body images, and
-referenced footnotes remain available. An image also used in the body is not
-removed with the header or footer.
+referenced footnotes remain available. An image also used in live body content
+is not removed with the header or footer. Deleted or moved-out references do not
+keep otherwise header-only images in the parser copy.
 
 The original upload remains unchanged. The archive records its identity and
 size rather than those of the parser copy. A version number or document code

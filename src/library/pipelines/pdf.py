@@ -27,8 +27,10 @@ import math
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Any
+from uuid import UUID
 
 from library.agent.compression_adapter import (
     maybe_compress_ingest_aggregate_view,
@@ -773,6 +775,12 @@ class PdfPipeline(Pipeline):
         storage: StorageBackend,
     ) -> SegmentResult:
         """Read source or stored OCR text before using bounded page vision."""
+        description = getattr(file_row, "description", None)
+        coverage = description.get("coverage") if isinstance(description, dict) else None
+        if (isinstance(coverage, dict) and coverage.get("revision_id")
+                and coverage.get("parser") == "weknora-docreader-builtin"
+                and 'pdf_text_view' not in args and 'numeric_check' not in args):
+            return await asyncio.to_thread(self._slice_revision_text, file_row, coverage, args)
         if 'pdf_text_view' in args:
             if _file_was_ocr_indexed(file_row):
                 return SegmentResult(error='Use the default view for stored PDF OCR text.')
@@ -806,6 +814,89 @@ class PdfPipeline(Pipeline):
             storage=storage,
             pdf_bytes=pdf_bytes,
         )
+
+    def _slice_revision_text(self, file_row, coverage, args) -> SegmentResult:
+        from library.document_revisions.archive import RevisionArchive
+        from library.document_revisions.models import Coverage, PdfLocator
+
+        try:
+            revision = RevisionArchive(Path(get_settings().library_home)).read_indexed_file(
+                UUID(coverage["revision_id"]), file_id=file_row.id, sha256=file_row.sha256,
+                size_bytes=file_row.size_bytes,
+            )
+            manifest = revision.manifest
+            stats = manifest.coverage
+            if not isinstance(stats, Coverage) or manifest.parser.name != coverage["parser"]:
+                raise ValueError("not the indexed PDF parser")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return SegmentResult(error="Indexed PDF revision missing or invalid; reprocess this file.")
+
+        total = stats.total
+        extras = {"total_pages": total, "source": "pdf_revision_transcription",
+                  "revision_id": str(manifest.revision_id), "parse_status": manifest.status}
+        if args.get("page_label") not in (None, ""):
+            return SegmentResult(error="Archived PDF reads require a physical page_start, not page_label.", extras=extras)
+        pattern = (args.get("pattern") or "").strip()
+        if _has_pdf_page_scope(args):
+            try:
+                if _int_arg(args.get("page_start"), default=1) > total:
+                    return SegmentResult(error="Requested physical page outside PDF", extras=extras)
+            except (TypeError, ValueError):
+                return SegmentResult(error="page_start must be an integer", extras=extras)
+            window = _resolve_pdf_page_window(args, total_pages=total, labels=[], default_all=bool(pattern),
+                                              max_pages=PDF_READ_MAX_PAGES_PER_CALL)
+            if isinstance(window, SegmentResult):
+                window.extras.update(extras)
+                return window
+        else:
+            section_id = (args.get("section_id") or "").strip()
+            heading = (args.get("heading") or "").strip()
+            if (section_id or heading) and not pattern:
+                section = _find_pdf_section(file_row, section_id=section_id, heading=heading)
+                anchor = _page_window_from_section(section, total_pages=total) if section else None
+                if anchor is None:
+                    return SegmentResult(error="Section has no usable physical PDF page anchor.", extras=extras)
+                extras.update(section_id=section.get("id"), title=section.get("title"))
+                end = min(anchor.page_end, anchor.page_start + PDF_READ_MAX_PAGES_PER_CALL - 1)
+                window = _PdfPageWindow(anchor.page_start, end, anchor.page_end, end < anchor.page_end)
+            else:
+                end = min(total, PDF_PATTERN_UNSCOPED_MAX_PAGES if pattern else PDF_DEFAULT_READ_PAGES)
+                window = _PdfPageWindow(1, end, total, end < total)
+        first, last = window.page_start, window.page_end
+        extras.update(page_start=first, page_end=last)
+        if window.truncated:
+            extras.update(window_truncated=True, requested_page_end=window.requested_page_end,
+                          next_page_start=last + 1)
+            if pattern:
+                extras["search_truncated"] = True
+        page_stats = stats.pages[first - 1:last]
+        extras["failed_pages"] = [pg.page for pg in page_stats if pg.status == "failed"]
+        extras["ocr_pages"] = [pg.page for pg in page_stats if pg.engine == "paddle_ocr"]
+        if extras["ocr_pages"]:
+            extras.update(ocr_backend=manifest.parser.ocr_backend, ocr_needs_review=True)
+
+        snippets: list[list[str]] = [[] for _ in page_stats]
+        for row in revision.source_map:
+            if (row.kind != "image" and isinstance(row.locator, PdfLocator)
+                    and first <= row.locator.page <= last):
+                snippets[row.locator.page - first].append(revision.content[row.content_start:row.content_end])
+        pages = ["\n\n".join(parts) for parts in snippets]
+        if not any(page.strip() for page in pages):
+            return SegmentResult(error="No archived transcription in this page range; inspect the original PDF pages.",
+                                 extras=extras)
+        if pattern:
+            result = _pdf_pattern_search(
+                pages=pages, pattern=pattern, page_offset=first - 1, total_pages_full=total,
+                context_lines=_int_arg(args.get("context_lines"), default=2, minimum=0),
+                max_matches=_int_arg(args.get("max_matches"), default=20, minimum=1),
+                match_offset=_int_arg(args.get("match_offset"), default=0, minimum=0),
+            )
+            result.extras.update(extras)
+            return result
+        body = "\n\n".join(f"[Page {n}]\n{text}" for n, text in enumerate(pages, first) if text.strip())
+        return _clamp_pdf(body, _int_arg(args.get("offset"), default=0, minimum=0),
+                          _int_arg(args.get("max_chars"), default=self.READ_DEFAULT_MAX_CHARS, minimum=1),
+                          extras=extras)
 
     async def _check_numeric_pixels(self, file_row, args, storage) -> SegmentResult:
         """Read one original page independently; never feed the candidate to the visual reader."""
