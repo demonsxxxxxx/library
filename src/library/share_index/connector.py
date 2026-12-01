@@ -1,0 +1,149 @@
+"""Bounded local IPC for the separately installed Linux SMB mount broker."""
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import struct
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any
+
+VERSION = 1
+MAX_HEADER = 16 * 1024
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_SCAN_BYTES = 2 * 1024**3
+MAX_ENTRIES = 5000
+SUPPORTED_SUFFIXES = frozenset({".docx", ".pdf"})
+ERROR_CODES = frozenset({
+    "authentication", "mount_denied", "unavailable", "limit", "source_changed", "source_read", "interrupted",
+})
+FRAME = struct.Struct("!I")
+PEER = struct.Struct("=iII")
+open_unix_connection = getattr(asyncio, "open_unix_connection", None)
+
+
+class ConnectorError(Exception):
+    def __init__(self, code: str) -> None:
+        self.code = code if code in ERROR_CODES else "unavailable"
+        super().__init__(self.code)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFile:
+    path: str
+    body: bytes | None = field(repr=False)
+    mtime_ns: int
+
+
+def valid_path(path: str) -> bool:
+    return bool(
+        path and len(path) <= 2048 and "\\" not in path and ":" not in path
+        and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in path)
+        and all(part not in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
+def encode_header(value: dict[str, Any]) -> bytes:
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if not 0 < len(payload) <= MAX_HEADER:
+        raise ConnectorError("limit")
+    return FRAME.pack(len(payload)) + payload
+
+
+def decode_header(payload: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ConnectorError("source_read") from None
+    if not isinstance(value, dict):
+        raise ConnectorError("source_read")
+    return value
+
+
+def peer_uid(sock: socket.socket) -> int:
+    """Linux SO_PEERCRED; never substitute caller-supplied identity."""
+    _, uid, _ = PEER.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER.size))
+    return uid
+
+
+class BrokerConnector:
+    def __init__(self, socket_path: str, source_id: str) -> None:
+        self._socket_path = socket_path
+        self._source_id = source_id
+
+    @asynccontextmanager
+    async def connect(self, username: str, password: str) -> AsyncIterator[AsyncIterator[SourceFile]]:
+        if open_unix_connection is None:
+            raise ConnectorError("unavailable")
+        writer = None
+        try:
+            try:
+                async with asyncio.timeout(85):
+                    reader, writer = await open_unix_connection(self._socket_path)
+                    # The listener belongs to the host's root systemd instance.
+                    # Check kernel peer identity before transmitting a password.
+                    if peer_uid(writer.get_extra_info("socket")) != 0:
+                        raise ConnectorError("unavailable")
+                    writer.write(encode_header({
+                        "type": "open", "version": VERSION, "source_id": self._source_id,
+                        "username": username, "password": password,
+                    }))
+                    del username, password
+                    await writer.drain()
+                    reply = await _read_header(reader, timeout=80)
+                if reply != {"type": "ready", "version": VERSION, "source_id": self._source_id}:
+                    raise ConnectorError("unavailable")
+            except (AttributeError, OSError, TimeoutError, ValueError):
+                raise ConnectorError("unavailable") from None
+            yield _files(reader)
+        finally:
+            if writer is not None:
+                writer.transport.abort()
+
+
+async def _read_exact(reader: asyncio.StreamReader, count: int, timeout: float = 60) -> bytes:
+    try:
+        async with asyncio.timeout(timeout):
+            return await reader.readexactly(count)
+    except (asyncio.IncompleteReadError, OSError, TimeoutError):
+        raise ConnectorError("unavailable") from None
+
+
+async def _read_header(reader: asyncio.StreamReader, timeout: float = 60) -> dict[str, Any]:
+    size, = FRAME.unpack(await _read_exact(reader, FRAME.size, timeout))
+    if not 0 < size <= MAX_HEADER:
+        raise ConnectorError("source_read")
+    head = decode_header(await _read_exact(reader, size))
+    if head.get("type") == "error":
+        code = head.get("code")
+        raise ConnectorError(code if isinstance(code, str) else "unavailable")
+    return head
+
+
+async def _files(reader: asyncio.StreamReader) -> AsyncIterator[SourceFile]:
+    entries = source_bytes = 0
+    while True:
+        head = await _read_header(reader)
+        if head.get("type") == "done":
+            if type(head.get("entries")) is not int or head["entries"] != entries:
+                raise ConnectorError("source_read")
+            return
+        path, size, mtime_ns = head.get("path"), head.get("size"), head.get("mtime_ns")
+        if (
+            head.get("type") != "file" or not isinstance(path, str) or not valid_path(path)
+            or type(mtime_ns) is not int or not 0 <= mtime_ns <= 2**63 - 1
+        ):
+            raise ConnectorError("source_read")
+        supported = PurePosixPath(path).suffix.lower() in SUPPORTED_SUFFIXES
+        if supported != (size is not None) or (
+            size is not None and (type(size) is not int or not 0 <= size <= MAX_FILE_BYTES)
+        ):
+            raise ConnectorError("source_read")
+        entries += 1
+        source_bytes += size or 0
+        if entries > MAX_ENTRIES or source_bytes > MAX_SCAN_BYTES:
+            raise ConnectorError("limit")
+        yield SourceFile(path, await _read_exact(reader, size) if size is not None else None, mtime_ns)

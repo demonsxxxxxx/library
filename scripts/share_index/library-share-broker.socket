@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Library SMB index broker socket
+
+[Socket]
+ListenStream=/run/library-share-broker.sock
+Accept=yes
+SocketUser=root
+# Create a dedicated group first; grant access only to the Library API account.
+SocketGroup=library-share-api
+SocketMode=0660
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

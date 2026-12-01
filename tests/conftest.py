@@ -42,6 +42,7 @@ _ENV_PREFIXES = (
     "RERANK_",
     "S3_",
     "SEMANTIC_",
+    "SHARE_INDEX_",
     "STORAGE_",
     "WEBDAV_",
     "WORKER_",
@@ -300,6 +301,7 @@ def _restore_module_test_state(module: Any) -> None:
             else:
                 os.environ.pop(key, None)
 
+    from library.api.routes_share_index import stop_share_index
     from library.config import get_settings
     from library.db.engine import dispose_engine
     from library.llm.factory import reset_clients_cache
@@ -315,6 +317,7 @@ def _restore_module_test_state(module: Any) -> None:
     # and web-toggle baselines fail. reset() also clears the lock so one
     # bound to a previous event loop can't leak across tests either.
     asyncio.run(worker_lifecycle.reset())
+    asyncio.run(stop_share_index())
     asyncio.run(dispose_engine())
 
 

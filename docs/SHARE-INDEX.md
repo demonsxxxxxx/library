@@ -1,0 +1,27 @@
+# Index a company share without importing the originals
+
+In your private Library instance, open **Settings → Share Index**. Enter the share account and password and select **Connect and index**. After Library accepts the job, your browser can close. Return to the same tab to check progress, search the extracted text, or read a preview. To refresh again, re-enter the credentials. A server restart interrupts the current job; it does not reconnect automatically.
+
+The index supports DOCX text and tables and PDF files with a text layer. It keeps relative paths, file version metadata, and extracted text in its own local SQLite store. It does not contain the source files, run OCR, call a model, or feed the regular uploads, Agent, export, or WebDAV paths. Parsed previews show up to 50,000 characters. Use the share itself to open originals.
+
+## Enable only for a single owner
+
+Use one Linux Library API process with a local data volume. It holds an exclusive filesystem lock on the private index; a second API process sharing that volume cannot open it. Route the UI and `/v1/share-index` to the same HTTPS origin. Require `LIBRARY_API_TOKEN` and give it only to the owner. The token identifies the private instance, not individual users. Do not set `SHARE_INDEX_OWNER_ONLY=true` on a shared or unauthenticated deployment.
+
+| Setting | Required value |
+| --- | --- |
+| `SHARE_INDEX_OWNER_ONLY` | `true` only on the dedicated owner-only instance. Default: `false`. |
+| `SHARE_INDEX_ORIGIN` | The public origin, e.g. `https://library.example.com`, with no path or trailing slash. |
+| `SHARE_INDEX_SOCKET` | Absolute path to the local broker's socket. |
+| `SHARE_INDEX_SOURCE_ID` | A versioned identifier matching the broker's approved root. Change the identifier when the source binding changes. |
+| `SHARE_INDEX_SOURCE_LABEL` | A short label displayed to the owner. |
+
+Block bypasses to the API listener. The reverse proxy must overwrite forwarded protocol headers, preserve the public `Host`, and be the only trusted Uvicorn forwarding peer. Do not allow arbitrary trusted proxy addresses. Disable request body logging, buffering credentials to disk, and caching for the share routes. Don't send a password over HTTP, in a URL, or in `.env`. The API refuses new runs with active swap, a piped kernel core-dump collector, or nonzero core limits; configure `LimitCORE=0` or its container equivalent before launch. Also verify process snapshots, hibernation, and telemetry capture are disabled for the entire request and parser chain.
+
+Install the restricted Linux broker as described in [the broker guide](SHARE-INDEX-BROKER.md). Library does not need mount privileges. The broker is configured with the approved share root before users can connect; the settings form cannot select another host or root. Do not enable the feature until an isolated fixture confirms direct authenticated access, effective read-only mode, cleanup after failure, and no persistent original on the candidate host.
+
+## Refresh and recover
+
+On a successful refresh, changed files replace their derived contents under the same document ID. An unchanged file is not parsed again. If a previously indexed path disappears, the scan fails without replacing the last successful index: a listing cannot distinguish deletion from a permission change. Check access first. If the files or permissions changed, clear the index before rebuilding from the approved source. Search remains available when the source is offline; the timestamp is the last successful index, not a check of current share permissions.
+
+**Clear index** cancels the API's local run and removes online search results without connecting to the share. The broker owns the mount and may still be cleaning it up. Check the broker service and private mount namespace if completion of unmount matters. Use Clear index to remove derived contents when the index is no longer authorized. Manage old copies in backups separately. To turn the feature off, set `SHARE_INDEX_OWNER_ONLY=false` and restart the API; regular uploads and their storage are unchanged.

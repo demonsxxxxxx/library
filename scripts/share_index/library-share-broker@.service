@@ -1,0 +1,24 @@
+[Unit]
+Description=One private Library SMB indexing mount
+
+[Service]
+Type=exec
+User=root
+Group=root
+# Replace example endpoint, paths, domain and UID with operator-approved values.
+ExecStart=/opt/library-broker/bin/python -I -B /opt/library-broker/share_index_broker.py --server 192.0.2.10 --share approved-share "--subtree=Approved folder/Personal tree" --domain CORP --source-id personal-share-v1 --client-uid 1001 --scratch /run/library-share-broker-%i
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+RuntimeDirectory=library-share-broker-%i
+RuntimeDirectoryMode=0700
+RuntimeMaxSec=30min
+TimeoutStopSec=5s
+KillMode=control-group
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+PrivateMounts=yes
+MemoryMax=192M
+TasksMax=8
