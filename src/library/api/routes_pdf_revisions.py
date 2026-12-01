@@ -243,8 +243,23 @@ async def asset(entry_id: str, rid: UUID4, asset_id: str):
     return Response(data, media_type=mime, headers={"Cache-Control": "private, no-store"})
 
 
+async def _require_current_citation(entry_id: str, rid: UUID, *, document: DocumentRef | None = None):
+    from library.document_revisions.passages import active_ref
+    from library.repositories.entries import ACTIVE_LIFECYCLES, get_live_with_file
+
+    async with session_scope() as session:
+        pair = await get_live_with_file(session, entry_id)
+        if pair and pair[0].lifecycle in ACTIVE_LIFECYCLES and pair[1].ingest_status == "done":
+            ref = active_ref(entry_id, pair[1])
+            if ref and ref.revision_id == rid and (document is None or ref.document == document):
+                return
+    raise HTTPException(404, "Cited PDF revision is no longer available")
+
+
 @router.get("/{rid}/pages/{page}")
-async def original_page(entry_id: str, rid: UUID4, page: int):
+async def original_page(entry_id: str, rid: UUID4, page: int, citation: bool = False):
+    if citation:
+        await _require_current_citation(entry_id, rid)
     value, handle, _ = await _read(entry_id, rid)
     if not 1 <= page <= value.manifest.coverage.total:
         raise HTTPException(404, "Invalid physical page")
@@ -276,4 +291,6 @@ async def original_page(entry_id: str, rid: UUID4, page: int):
         raise HTTPException(409, "Stored original changed or is unavailable") from None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise HTTPException(422, "Could not render the verified original PDF page") from None
+    if citation:
+        await _require_current_citation(entry_id, rid, document=value.manifest.ref.document)
     return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})

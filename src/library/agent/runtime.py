@@ -2110,7 +2110,9 @@ async def _rewrite_footnotes_for_display(
                 ref = active_ref(full_eid, file)
                 if ref is None or str(ref.revision_id) != footnote.revision_id or not page:
                     return f"[^{marker}]: (archived PDF version unavailable)"
-                qs = _citation_query_string([("page", page)])
+                qs = _citation_query_string([("page", page), ("revision_id", footnote.revision_id)])
+            elif footnote.revision_id:
+                return f"[^{marker}]: (archived source version unavailable)"
             else:
                 qs = _pick_query_string(
                     file,

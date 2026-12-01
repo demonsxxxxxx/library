@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { FileText, Download, Cloud, Loader2, FileCode, FileImage, FileSpreadsheet, Book, FileArchive, FileBox } from "lucide-react";
 
-import { fileEntries, maybeAuthDownload, webdavSync } from "@/api/client";
+import { fileEntries, maybeAuthDownload, pdfRevisions, webdavSync } from "@/api/client";
 import type { FileMetadata } from "@/types/api";
 import { formatBytes } from "@/lib/utils";
 import { useI18n } from "@/lib/i18n";
@@ -18,7 +18,7 @@ import {
 } from "./FileViewerViews";
 import { WordEvidenceView } from "./viewers/WordEvidenceViewer";
 
-import { RevisionPdfViewer } from "./viewers/RevisionPdfViewer";
+import { PageProof, RevisionPdfViewer } from "./viewers/RevisionPdfViewer";
 
 export interface ViewerLocator {
   quote?: string;
@@ -94,7 +94,7 @@ function parseLineRange(value: string): { start: number; end: number } | null {
 }
 
 export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrated }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [hydrating, setHydrating] = useState(false);
   const [hydrateError, setHydrateError] = useState<string | null>(null);
   const name = meta?.display_name || "";
@@ -106,6 +106,11 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
 
   const lineLoc = locator?.line ? parseLineRange(locator.line) : null;
   const pageLoc = locator?.page ? parseInt(locator.page, 10) : null;
+  const hasPdfPin = Boolean(locator?.revisionId && (locator.page || (kind === "pdf" && !locator.sourceMapId)));
+  const pinnedPdfPage = hasPdfPin && locator?.page && /^[1-9]\d*$/.test(locator.page) && Number.isSafeInteger(pageLoc)
+    ? pageLoc : null;
+  const pdfProofUrl = pinnedPdfPage !== null && locator?.revisionId
+    ? `${pdfRevisions.url(entryId, locator.revisionId)}/pages/${pinnedPdfPage}?citation=true` : null;
   const blockLoc = locator?.block ? parseInt(locator.block, 10) : null;
   const rowLoc = locator?.row ? parseInt(locator.row, 10) : null;
   const quoteLoc = locator?.quote || null;
@@ -115,8 +120,8 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
   const showWordEvidence = wordCitation && originalKey !== citationKey;
 
   useEffect(() => {
-    if (kind === "pdf" && locator && onLocatorConsumed) onLocatorConsumed();
-  }, [kind, locator, onLocatorConsumed]);
+    if (kind === "pdf" && locator && !hasPdfPin && onLocatorConsumed) onLocatorConsumed();
+  }, [kind, locator, hasPdfPin, onLocatorConsumed]);
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col select-none">
@@ -173,7 +178,22 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
 
       {/* Viewer Canvas Area */}
       <div className="flex-1 overflow-hidden bg-bg-base">
-        {needsHydrate && (
+        {hasPdfPin && (
+          <section className="h-full overflow-auto p-4" aria-label={locale === "zh" ? "引用的 PDF 原页" : "Cited PDF page"}>
+            {onLocatorConsumed && (
+              <button type="button" className="mb-3 text-sm text-accent hover:underline" onClick={onLocatorConsumed}>
+                {locale === "zh" ? "浏览当前文件" : "Browse current file"}
+              </button>
+            )}
+            {pdfProofUrl ? (
+              <PageProof key={pdfProofUrl} url={pdfProofUrl}
+                alt={locale === "zh" ? `引用的原件第 ${pinnedPdfPage} 页` : `Cited original page ${pinnedPdfPage}`} />
+            ) : (
+              <p role="alert">{locale === "zh" ? "引用的 PDF 版本或页码无效。" : "The cited PDF version or page is invalid."}</p>
+            )}
+          </section>
+        )}
+        {!hasPdfPin && needsHydrate && (
           <div className="flex h-full items-center justify-center p-8 text-center animate-fade-in">
             <div className="max-w-sm rounded-2xl border border-border/80 bg-bg-card p-6 shadow-card">
               <Cloud className="mx-auto h-10 w-10 text-accent mb-2" />
@@ -188,7 +208,7 @@ export function FileViewer({ entryId, meta, locator, onLocatorConsumed, onHydrat
           </div>
         )}
 
-        {!needsHydrate && (
+        {!hasPdfPin && !needsHydrate && (
           <>
             {showWordEvidence && locator && (
               <WordEvidenceView key={citationKey} entryId={entryId} locator={locator}

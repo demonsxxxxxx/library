@@ -70,6 +70,8 @@ tool regression uses SQLite and replayed parser/OCR output.
 
 `PDF_REVISION_RECALL_ENABLED=true` independently enables the same passage
 index for PDF archives. Use the selectors from `recall_knowledge` to read only
-the matching archived PDF ranges; citations use verified physical pages.
+the matching archived PDF ranges. Each archived PDF citation links to a
+physical page and its revision. It verifies that binding when opened and
+shows an unavailable state after the entry is replaced or reindexed.
 The existing rebuild command also accepts PDF entry IDs. This does not parse
 the original again or change the PDF pixel-verification path.

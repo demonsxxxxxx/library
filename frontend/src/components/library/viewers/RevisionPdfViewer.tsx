@@ -17,7 +17,7 @@ function GridView({grid, label}: {grid: NonNullable<PdfRegion["grid"]>; label: s
       return <Tag key={c.col} rowSpan={c.rowspan} colSpan={c.colspan} className="border border-border p-1.5">{c.text}</Tag>;
     })}</tr>)}</tbody></table></div>;
 }
-function PageProof({url, region, alt}: {url:string; region?:PdfRegion; alt:string}) {
+export function PageProof({url, region, alt}: {url:string; region?:PdfRegion; alt:string}) {
   const {src,err} = useAuthObjectUrl(url);
   const [failed,setFailed] = useState(false);
   const zh = useI18n().locale === "zh";
