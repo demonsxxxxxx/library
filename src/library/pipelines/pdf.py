@@ -71,6 +71,7 @@ from library.pipelines.pdf_text import (
     extract_pdf_page_labels,
     extract_pdf_text_range,
     pdf_page_count,
+    resolve_exact_page_label,
     resolve_page_label,
 )
 from library.pipelines.registry import register_pipeline
@@ -781,8 +782,7 @@ class PdfPipeline(Pipeline):
         description = getattr(file_row, "description", None)
         size = getattr(file_row, "size_bytes", None)
         coverage = description.get("coverage") if isinstance(description, dict) else None
-        if (isinstance(coverage, dict) and coverage.get("revision_id")
-                and coverage.get("parser") == "weknora-docreader-builtin"):
+        if isinstance(coverage, dict) and coverage.get("parser") == "weknora-docreader-builtin":
             if 'pdf_text_view' not in args and 'numeric_check' not in args:
                 return await self._read_revision_segment(file_row, coverage, args, storage)
             from library.document_revisions._weknora_worker import MAX_PDF_BYTES
@@ -829,8 +829,11 @@ class PdfPipeline(Pipeline):
         from library.document_revisions.archive import RevisionArchive
         from library.document_revisions.models import Coverage
 
+        revision_id = coverage.get("revision_id")
+        if not isinstance(revision_id, str) or not revision_id:
+            raise ValueError("missing indexed PDF revision ID")
         revision = RevisionArchive(Path(get_settings().library_home)).read_indexed_file(
-            UUID(coverage["revision_id"]), file_id=file_row.id, sha256=file_row.sha256,
+            UUID(revision_id), file_id=file_row.id, sha256=file_row.sha256,
             size_bytes=file_row.size_bytes,
         )
         if not isinstance(revision.manifest.coverage, Coverage) or revision.manifest.parser.name != coverage["parser"]:
@@ -846,19 +849,23 @@ class PdfPipeline(Pipeline):
         total = revision.manifest.coverage.total
         body = None
         labels = []
+        resolved_page = None
         if args.get("page_label") not in (None, ""):
             try:
                 body = await self._read_indexed_original(file_row, storage)
             except (OSError, ValueError) as exc:
                 return SegmentResult(error=str(exc))
             try:
-                labels = await asyncio.to_thread(extract_pdf_page_labels, body)
+                labels = await asyncio.to_thread(extract_pdf_page_labels, body, require_explicit=True)
             except Exception:  # noqa: BLE001 - malformed PDF may raise library-specific errors
                 return SegmentResult(error="Could not read original PDF page labels; use physical page_start.")
             if len(labels) != total:
                 return SegmentResult(error="Original PDF page count disagrees with the indexed revision.")
+            resolved_page = resolve_exact_page_label(labels, args.get("page_label"))
+            if resolved_page is None:
+                return SegmentResult(error="page_label is missing or ambiguous in the original PDF; use physical page_start.")
 
-        result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels)
+        result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels, resolved_page)
         question = (args.get("question") or "").strip()
         if (question and _has_pdf_page_scope(args) and not (args.get("pattern") or "").strip()
                 and result.extras.get("archived_transcription") == "unavailable"):
@@ -889,7 +896,9 @@ class PdfPipeline(Pipeline):
             raise ValueError("Stored PDF does not match the indexed file version.")
         return bytes(body)
 
-    def _slice_revision_text(self, file_row, revision: Revision, args, labels: list[str]) -> SegmentResult:
+    def _slice_revision_text(
+        self, file_row, revision: Revision, args, labels: list[str], resolved_page: int | None,
+    ) -> SegmentResult:
         from library.document_revisions.models import PdfLocator
 
         manifest = revision.manifest
@@ -900,21 +909,17 @@ class PdfPipeline(Pipeline):
         pattern = (args.get("pattern") or "").strip()
         if _has_pdf_page_scope(args):
             try:
-                start = _int_arg(args.get("page_start"), default=1) if not labels else 1
-                end = _int_arg(args.get("page_end"), default=total)
+                start = resolved_page or _int_arg(args.get("page_start"), default=1)
+                default_end = total if pattern and resolved_page is None else start
+                end = _int_arg(args.get("page_end"), default=default_end)
                 if not 1 <= start <= end <= total:
                     return SegmentResult(error="Requested physical page outside PDF", extras=extras)
             except (TypeError, ValueError):
                 return SegmentResult(error="page_start/page_end must identify physical PDF pages", extras=extras)
-            window = _resolve_pdf_page_window(args, total_pages=total, labels=labels, default_all=bool(pattern),
-                                              max_pages=PDF_READ_MAX_PAGES_PER_CALL)
-            if isinstance(window, SegmentResult):
-                window.extras.update(extras)
-                return window
-            if window.resolved_page is not None:
-                if window.resolved_page > end:
-                    return SegmentResult(error="page_end is before the selected PDF page", extras=extras)
-                extras.update(page_label=window.page_label, resolved_page=window.resolved_page)
+            capped_end = min(end, start + PDF_READ_MAX_PAGES_PER_CALL - 1)
+            window = _PdfPageWindow(start, capped_end, end, capped_end < end)
+            if resolved_page is not None:
+                extras.update(page_label=str(args["page_label"]), resolved_page=resolved_page)
                 extras.update(page_label_start=labels[window.page_start - 1], page_label_end=labels[window.page_end - 1])
         else:
             section_id = (args.get("section_id") or "").strip()
