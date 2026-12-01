@@ -47,11 +47,17 @@ def pdf_page_count(pdf_bytes: bytes) -> int:
     return len(PdfReader(io.BytesIO(pdf_bytes)).pages)
 
 
-def extract_pdf_page_labels(pdf_bytes: bytes) -> list[str]:
+def extract_pdf_page_labels(pdf_bytes: bytes, *, require_explicit: bool = False) -> list[str]:
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
     total = len(reader.pages)
+    if require_explicit:
+        _prepare_exact_label_tree(reader, total)
+        labels = list(reader.page_labels)
+        if len(labels) != total or any(not isinstance(label, str) for label in labels):
+            raise ValueError("Incomplete PDF page labels")
+        return labels
     try:
         labels = list(reader.page_labels or [])
     except Exception:  # noqa: BLE001
@@ -59,6 +65,58 @@ def extract_pdf_page_labels(pdf_bytes: bytes) -> list[str]:
     if len(labels) < total:
         labels.extend(str(i) for i in range(len(labels) + 1, total + 1))
     return [str(label) if label is not None else str(i) for i, label in enumerate(labels[:total], start=1)]
+
+
+def _prepare_exact_label_tree(reader: Any, total: int) -> None:
+    """Validate/flatten label rules on a disposable reader, before pypdf formats them.
+
+    A malformed rule can otherwise make pypdf synthesize physical labels, which
+    are indistinguishable from real decimal labels in its public result.
+    """
+    from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject
+
+    catalog = reader.root_object
+    nums = ArrayObject()
+    stack = [(catalog.get("/PageLabels"), 0)]
+    visited: set[int] = set()
+    while stack:
+        ref, depth = stack.pop()
+        node = ref.get_object() if ref is not None else None
+        if (depth >= 100 or not isinstance(node, DictionaryObject) or id(node) in visited
+                or ("/Nums" in node) == ("/Kids" in node)):
+            raise ValueError("Invalid PDF page label tree")
+        visited.add(id(node))
+        if "/Kids" in node:
+            children = node["/Kids"]
+            if not isinstance(children, ArrayObject) or not children:
+                raise ValueError("Invalid PDF page label children")
+            stack.extend((child, depth + 1) for child in reversed(children))
+            continue
+        entries = node["/Nums"]
+        if not isinstance(entries, ArrayObject) or not entries or len(entries) % 2:
+            raise ValueError("Invalid PDF page label rules")
+        for raw_index, raw_rule in zip(entries[::2], entries[1::2], strict=True):
+            index, rule = raw_index.get_object(), raw_rule.get_object()
+            if (not isinstance(index, NumberObject) or index <= (nums[-2] if nums else -1) or index >= total
+                    or not isinstance(rule, DictionaryObject)):
+                raise ValueError("Invalid PDF page label range")
+            style = rule["/S"] if "/S" in rule else None
+            start = rule["/St"] if "/St" in rule else 1
+            prefix = rule["/P"] if "/P" in rule else ""
+            if (("/S" in rule and (not isinstance(style, NameObject) or style not in {"/D", "/R", "/r", "/A", "/a"}))
+                    or not isinstance(start, int) or start < 1
+                    or not isinstance(prefix, str)):
+                raise ValueError("Invalid PDF page label specification")
+            nums.extend((index, DictionaryObject({key: rule[key] for key in rule if str(key) in {"/S", "/St", "/P"}})))
+    if not nums or nums[0] != 0:
+        raise ValueError("Missing first PDF page label rule")
+    for index, rule, stop in zip(nums[::2], nums[1::2], [*nums[2::2], total], strict=True):
+        style = rule.get("/S")
+        # pypdf would substitute the physical page if its formatter overflows.
+        limit = {"/R": 3999, "/r": 3999, "/A": 26 * 512, "/a": 26 * 512}.get(style)
+        if limit is not None and rule.get("/St", 1) + stop - index - 1 > limit:
+            raise ValueError("PDF page label numbering exceeds the formatter limit")
+    catalog[NameObject("/PageLabels")] = DictionaryObject({NameObject("/Nums"): nums})
 
 
 def extract_pdf_text_range(
@@ -159,6 +217,20 @@ def resolve_page_label(labels: list[str], value: str | int | None) -> int | None
     if 1 <= first <= len(labels):
         return first
     return None
+
+
+def resolve_exact_page_label(labels: list[str], value: str | int | None) -> int | None:
+    """Resolve an archive label only when its printed value is unique.
+
+    Unlike the legacy resolver, this deliberately does not treat a numeric
+    value as a physical-page fallback. Archive evidence must never silently
+    read a different page when a PDF has logical labels or an ambiguous label.
+    """
+    if type(value) not in (str, int):
+        return None
+    wanted = str(value)
+    matches = [idx for idx, label in enumerate(labels, start=1) if label == wanted]
+    return matches[0] if len(matches) == 1 else None
 
 
 def first_page_number(value: str | int | None) -> int | None:

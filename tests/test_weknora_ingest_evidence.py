@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.constants import PageLabelStyle
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject
 
 from library.document_revisions import _weknora_worker, ingest, pdf_index
 from library.document_revisions.archive import RevisionArchive, sha256
@@ -85,16 +86,38 @@ async def test_default_page_read_uses_exact_archived_ocr(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def labelled_pdf(tmp_path, monkeypatch):
+def labelled_pdf(tmp_path, monkeypatch, request):
+    label_mode = getattr(request, 'param', None)
     writer = PdfWriter()
     for _ in range(6):
         writer.add_blank_page(width=120, height=90)
-    writer.set_page_label(0, 1, style=PageLabelStyle.LOWERCASE_ROMAN, start=1)
-    writer.set_page_label(2, 5, style=PageLabelStyle.DECIMAL, start=1)
+    if label_mode != 'absent':
+        writer.set_page_label(0, 1, style=PageLabelStyle.LOWERCASE_ROMAN, start=1)
+        writer.set_page_label(2, 5, style=PageLabelStyle.DECIMAL, start=1)
+    if label_mode == 'duplicate':
+        writer.set_page_label(4, 4, style=PageLabelStyle.DECIMAL, start=4)
+        writer.set_page_label(5, 5, style=PageLabelStyle.DECIMAL, start=4)
+    if label_mode == 'malformed':
+        writer.root_object[NameObject('/PageLabels')] = NumberObject(42)
+    if label_mode == 'malformed-style':
+        writer.root_object['/PageLabels']['/Nums'][3][NameObject('/S')] = NameObject('/Unknown')
+    if label_mode == 'nested':
+        # The second subtree starts a new decimal sequence after Roman front matter.
+        labels = writer.root_object['/PageLabels']
+        rules = labels['/Nums']
+        labels.clear()
+        labels[NameObject('/Kids')] = ArrayObject([
+            DictionaryObject({NameObject('/Limits'): ArrayObject([NumberObject(0), NumberObject(1)]),
+                              NameObject('/Nums'): ArrayObject(rules[:2])}),
+            DictionaryObject({NameObject('/Limits'): ArrayObject([NumberObject(2), NumberObject(5)]),
+                              NameObject('/Nums'): ArrayObject(rules[2:])}),
+        ])
     buffer = io.BytesIO()
     writer.write(buffer)
     data, doc, ctx = _source(data=buffer.getvalue())
-    ref = _build(tmp_path, data, doc, {6: OcrPage(text='Archived page six')}, total=6)
+    ref = _build(tmp_path, data, doc, {
+        2: OcrPage(text='Archived front matter'), 6: OcrPage(text='Archived page six'),
+    }, total=6)
     row = SimpleNamespace(id=doc.file_id, sha256=doc.sha256, size_bytes=len(data), storage_key=ctx.storage_key,
                           description={'coverage': {'revision_id': str(ref.revision_id),
                                                     'parser': 'weknora-docreader-builtin'}})
@@ -112,6 +135,7 @@ def labelled_pdf(tmp_path, monkeypatch):
     return (pdf.PdfPipeline(), row, Source())
 
 
+@pytest.mark.parametrize('labelled_pdf', [None, 'nested'], indirect=True)
 async def test_indexed_pdf_printed_label_resolves_original_but_reads_archived_text(labelled_pdf):
     pipeline, row, source = labelled_pdf
     direct = await pipeline.read_segment(file_row=row, args={'page_start': 6}, storage=source)
@@ -120,6 +144,50 @@ async def test_indexed_pdf_printed_label_resolves_original_but_reads_archived_te
     assert labelled.error is None and labelled.text == '[Page 6]\n[Page label: 4]\nArchived page six'
     assert labelled.extras['page_start'] == labelled.extras['resolved_page'] == 6
     assert labelled.extras['page_label'] == '4' and source.reads == 1
+    roman = await pipeline.read_segment(file_row=row, args={'page_label': 'ii'}, storage=source)
+    assert roman.text == '[Page 2]\n[Page label: ii]\nArchived front matter'
+    assert roman.extras['page_start'] == roman.extras['resolved_page'] == 2
+
+
+@pytest.mark.parametrize(('labelled_pdf', 'label'), [
+    (None, '5'), ('duplicate', '4'), ('absent', '5'), ('malformed', '5'), ('malformed-style', '5'),
+], indirect=['labelled_pdf'])
+async def test_indexed_pdf_will_not_guess_missing_or_ambiguous_printed_label(labelled_pdf, label, monkeypatch):
+    pipeline, row, source = labelled_pdf
+    ask = AsyncMock(side_effect=AssertionError('an ambiguous label must not call vision'))
+    monkeypatch.setattr(pipeline, '_answer_with_vlm', ask)
+    result = await pipeline.read_segment(file_row=row, args={'page_label': label, 'question': 'Inspect.'}, storage=source)
+    assert result.error and 'use physical page_start' in result.error and not result.text
+    assert source.reads == 1
+    ask.assert_not_awaited()
+
+
+async def test_indexed_pdf_cannot_guess_labels_when_original_label_parser_fails(labelled_pdf, monkeypatch):
+    pipeline, row, source = labelled_pdf
+
+    def broken_labels(self):
+        raise ValueError('unreadable label tree')
+
+    monkeypatch.setattr(PdfReader, 'page_labels', property(broken_labels))
+    ask = AsyncMock(side_effect=AssertionError('unreadable labels must not call vision'))
+    monkeypatch.setattr(pipeline, '_answer_with_vlm', ask)
+    result = await pipeline.read_segment(file_row=row, args={'page_label': '5', 'question': 'Inspect.'}, storage=source)
+    assert result.error and 'page labels' in result.error
+    assert source.reads == 1
+    ask.assert_not_awaited()
+
+
+@pytest.mark.parametrize('pointer', [{}, {'revision_id': None}, {'revision_id': ''}])
+async def test_weknora_marker_without_revision_pointer_never_reads_original(labelled_pdf, pointer, monkeypatch):
+    pipeline, row, source = labelled_pdf
+    row.description['coverage'] = {'parser': 'weknora-docreader-builtin', **pointer}
+    ask = AsyncMock(side_effect=AssertionError('a missing revision must not call vision'))
+    monkeypatch.setattr(pipeline, '_answer_with_vlm', ask)
+    for args in ({'page_start': 5}, {'page_label': '4', 'question': 'Inspect.'}):
+        result = await pipeline.read_segment(file_row=row, args=args, storage=source)
+        assert result.error and 'revision' in result.error and 'reprocess' in result.error
+    assert source.reads == 0
+    ask.assert_not_awaited()
 
 
 @pytest.mark.parametrize('selector', [{'page_start': 5}, {'page_label': '3'}])
