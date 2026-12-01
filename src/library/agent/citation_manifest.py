@@ -46,14 +46,19 @@ def prepare_finish_citation_manifest(
         )
 
     manifest: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, int | None]] = set()
+    seen: set[tuple[str, str, int | None, str | None]] = set()
     for index, raw in enumerate(raw_citations):
         if not isinstance(raw, Mapping):
             return [], _citation_error(index, "citation must be an object")
         entry_id = str(raw.get("entry_id") or "").strip()
+        verbatim_quote = str(raw.get("quote") or "").strip()
         quote = _single_line(raw.get("quote"))
         reason = _single_line(raw.get("reason"))
         page = _positive_int(raw.get("page"))
+        selector = (raw.get("revision_id"), raw.get("source_map_id"))
+        explicit = selector != (None, None)
+        if explicit and not all(isinstance(value, str) and value for value in selector):
+            return [], _citation_error(index, "select both revision_id and source_map_id")
         if not entry_id:
             return [], _citation_error(index, "entry_id is required")
         if _CITABLE_ENTRY_ID_RE.fullmatch(entry_id) is None:
@@ -65,21 +70,51 @@ def prepare_finish_citation_manifest(
         if raw.get("page") is not None and page is None:
             return [], _citation_error(index, "page must be a positive integer")
 
-        matching_reads = [
-            item
-            for item in evidence.get(entry_id, [])
-            if _matches_read(item, quote)
-        ]
+        matching_reads = []
+        for read in evidence.get(entry_id, []):
+            ev = (read.get("extras") or {}).get("revision_evidence")
+            if ev is not None:
+                if (not explicit or selector == (ev["revision_id"], ev["source_map_id"])) and verbatim_quote in read["text"]:
+                    matching_reads.append(read)
+            elif not explicit and _matches_read(read, quote):
+                matching_reads.append(read)
         if not matching_reads:
             return [], _citation_error(
                 index,
                 "quote was not visible in a successful read_files result for entry_id",
                 guard="citation_quote_not_found",
             )
+        pinned = []
+        pinned_quote_seen = False
+        for read in matching_reads:
+            ev = (read.get("extras") or {}).get("revision_evidence")
+            if not ev:
+                continue
+            pinned_quote_seen = True
+            loc = ev["locator"]
+            if page is not None and page != (loc.get("page") or loc.get("slide")):
+                continue
+            # For immutable archives store exact offsets, not punctuation-normalized matches.
+            at = read["text"].find(verbatim_quote)
+            if at >= 0:
+                if read["text"].find(verbatim_quote, at + 1) >= 0:
+                    return [], _citation_error(index, "quote is repeated in the passage; include more context")
+                start = ev["content_range"][0] + at
+                evidence_id = dict(ev, content_range=[start, start + len(verbatim_quote)])
+                if evidence_id not in pinned:
+                    pinned.append(evidence_id)
+        if len(pinned) > 1:
+            return [], _citation_error(index, "quote matches multiple revision locations; select a read's source map ID")
+        if pinned_quote_seen and not pinned:
+            return [], _citation_error(index, "quote or page does not match the pinned revision")
+        if not pinned:
+            matching_reads = [r for r in matching_reads if not (r.get("extras") or {}).get("revision_evidence")]
+            if not matching_reads:
+                return [], _citation_error(index, "quote or page does not match the pinned revision")
         supported_pages = {
             supported
             for item in matching_reads
-            for supported in _supported_pages(item, quote)
+            for supported in _supported_pages(item, verbatim_quote if pinned else quote)
         }
         if page is not None and (not supported_pages or page not in supported_pages):
             return [], _citation_error(
@@ -88,9 +123,12 @@ def prepare_finish_citation_manifest(
                 guard="citation_page_not_verified",
             )
         resolved_page = page
-        if resolved_page is None and len(supported_pages) == 1:
+        if pinned:
+            loc = pinned[0]["locator"]
+            resolved_page = loc.get("page") or loc.get("slide")
+        elif resolved_page is None and len(supported_pages) == 1:
             resolved_page = next(iter(supported_pages))
-        key = (entry_id, quote, resolved_page)
+        key = (entry_id, quote, resolved_page, pinned[0]["source_map_id"] if pinned else None)
         if key in seen:
             continue
         seen.add(key)
@@ -103,6 +141,10 @@ def prepare_finish_citation_manifest(
         }
         if resolved_page is not None:
             item["page"] = resolved_page
+        if pinned:
+            item["revision_evidence"] = pinned[0]
+            if verbatim_quote != quote:
+                item["revision_evidence"]["verbatim_quote"] = verbatim_quote
         manifest.append(item)
     return manifest, None
 
@@ -181,6 +223,11 @@ def _matches_read(read: Mapping[str, Any], quote: str) -> bool:
 
 
 def _supported_pages(read: Mapping[str, Any], quote: str) -> set[int]:
+    ev = (read.get("extras") or {}).get("revision_evidence")
+    if ev:
+        loc = ev["locator"]
+        physical = loc.get("page") or loc.get("slide")
+        return {physical} if physical and quote in read.get("text", "") else set()
     text = str(read.get("text") or "")
     marked = _marked_pages_containing_quote(text, quote)
     if marked:
@@ -263,6 +310,10 @@ def _render_footnote(item: Mapping[str, Any]) -> str:
     fields = f'entry_id={entry_id}, quote="{quote}"'
     if page is not None:
         fields += f", page={page}"
+    if ev := item.get("revision_evidence"):
+        fields += f", revision_id={ev['revision_id']}, source_map_id={ev['source_map_id']}"
+        start, end = ev["content_range"]
+        fields += f", source_range={start}:{end}"
     return f"[^{marker}]: {fields} - {reason}"
 
 

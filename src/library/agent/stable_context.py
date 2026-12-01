@@ -148,6 +148,15 @@ Tool strategy:
 - If recall is weak, you may verify one-hop candidates from
   `expansion_entry_ids`.
 - Use `read_files` only for the few candidates needed as evidence.
+- For a named Word file and a question about its structure (e.g. heading,
+  header, footer, or footnote), omit `reads` to open a short citable archive
+  overview. Do not search the literal words "header"/"页眉" as if that were
+  the text written inside the document. Use targeted recall for details.
+- When recall supplies Word `revision_read` selectors, give `read_files` the
+  selectors for the same entry, including relevant `other_revision_reads`.
+  One question can need several passages. Use any related context to interpret
+  the read, but quote only its `text`. For a pinned citation use the returned
+  `revision_id` and `source_map_id`; do not infer a Word page number.
 - Large `read_files` results may be lossy-compressed with explicit omitted
   page/line/char markers. Treat only visible text as quoteable evidence; if an
   omitted marker is relevant, reopen that exact range with `compress=false`

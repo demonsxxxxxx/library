@@ -115,6 +115,9 @@ export function TurnView({ turn }: { turn: Turn }) {
     if (locator?.sheet) q.set("sheet", locator.sheet);
     if (locator?.cell) q.set("cell", locator.cell);
     if (locator?.row) q.set("row", locator.row);
+    if (locator?.revisionId) q.set("revision_id", locator.revisionId);
+    if (locator?.sourceMapId) q.set("source_map_id", locator.sourceMapId);
+    if (locator?.sourceRange) q.set("source_range", locator.sourceRange);
     navigate(`/library?${q.toString()}`);
   };
 

@@ -221,6 +221,26 @@ export const folders = {
 
 // ---- file entries ---------------------------------------------------------
 
+export interface WordEvidence {
+  revision_id: string;
+  source_map_id: string;
+  locator: {
+    paragraph?: number; table?: number; row?: number; column?: number;
+    textbox?: number; textbox_paragraph?: number; word_part?: string;
+    story_paragraph?: number; footnote_id?: number;
+  };
+  exact_location: boolean;
+  kind: "native" | "ocr";
+  before: string;
+  quote: string | null;
+  after: string;
+  figure: { source_map_id: string } | null;
+}
+
+function wordEvidencePath(id: string, revisionId: string, mapId: string) {
+  return `/v1/file-entries/${encodeURIComponent(id)}/word-evidence/${encodeURIComponent(revisionId)}/${encodeURIComponent(mapId)}`;
+}
+
 export type PdfRegion = {kind: string; text: string; caption: string;
   bbox: [number, number, number, number] | null;
   grid: {rows: number; cols: number; cells: {row: number; col: number; rowspan: number; colspan: number; text: string; header: boolean}[]} | null};
@@ -277,6 +297,11 @@ export const fileEntries = {
     _request<FilePreviewText>(
       `/v1/file-entries/${encodeURIComponent(id)}/preview-text?max_chars=${maxChars}`,
     ),
+  wordEvidence: (id: string, revisionId: string, mapId: string, range: string | undefined, signal: AbortSignal) =>
+    _request<WordEvidence>(wordEvidencePath(id, revisionId, mapId) +
+      (range ? `?source_range=${encodeURIComponent(range)}` : ""), { signal }),
+  wordFigureUrl: (id: string, revisionId: string, mapId: string) =>
+    `${_base}${wordEvidencePath(id, revisionId, mapId)}/figure`,
   downloadUrl: (id: string) =>
     `${_base}/v1/file-entries/${encodeURIComponent(id)}/download`,
 };

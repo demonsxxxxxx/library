@@ -44,9 +44,10 @@ class BuildOptions(BaseModel):
     allow_vision: bool = False
 
 
-def _archive():
+def _archive(*, citation: bool = False):
     settings = get_settings()
-    if not settings.pdf_revision_viewer_enabled:
+    enabled = settings.pdf_revision_recall_enabled if citation else settings.pdf_revision_viewer_enabled
+    if not enabled:
         raise HTTPException(404, "PDF revision viewer disabled")
     return RevisionArchive(Path(settings.library_home))
 
@@ -206,8 +207,8 @@ async def _read(entry_id: str, rid: UUID):
     return value, handle, archive
 
 
-async def _manifest(entry_id: str, rid: UUID):
-    archive = _archive()
+async def _manifest(entry_id: str, rid: UUID, *, citation: bool = False):
+    archive = _archive(citation=citation)
     doc, handle = await _source(entry_id)
     ref = RevisionRef(document=doc, revision_id=rid)
     try:
@@ -281,9 +282,24 @@ async def asset(entry_id: str, rid: UUID4, asset_id: str):
     return Response(data, media_type=mime, headers={"Cache-Control": "private, no-store"})
 
 
+async def _require_current_citation(entry_id: str, rid: UUID, *, document: DocumentRef | None = None):
+    from library.document_revisions.passages import active_ref
+    from library.repositories.entries import ACTIVE_LIFECYCLES, get_live_with_file
+
+    async with session_scope() as session:
+        pair = await get_live_with_file(session, entry_id)
+        if pair and pair[0].lifecycle in ACTIVE_LIFECYCLES and pair[1].ingest_status == "done":
+            ref = active_ref(entry_id, pair[1])
+            if ref and ref.revision_id == rid and (document is None or ref.document == document):
+                return
+    raise HTTPException(404, "Cited PDF revision is no longer available")
+
+
 @router.get("/{rid}/pages/{page}")
-async def original_page(entry_id: str, rid: UUID4, page: int, request: Request = None):
-    manifest, handle, _ = await _manifest(entry_id, rid)
+async def original_page(entry_id: str, rid: UUID4, page: int, request: Request = None, citation: bool = False):
+    if citation:
+        await _require_current_citation(entry_id, rid)
+    manifest, handle, _ = await _manifest(entry_id, rid, citation=citation)
     if not 1 <= page <= manifest.coverage.total:
         raise HTTPException(404, "Invalid physical page")
 
@@ -326,4 +342,6 @@ async def original_page(entry_id: str, rid: UUID4, page: int, request: Request =
         raise HTTPException(409, "Stored original changed or is unavailable") from None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise HTTPException(422, "Could not render the verified original PDF page") from None
+    if citation:
+        await _require_current_citation(entry_id, rid, document=manifest.ref.document)
     return Response(image, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})

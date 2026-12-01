@@ -36,6 +36,7 @@ multiple entries share the prefix.
 """
 from __future__ import annotations
 
+import asyncio
 from secrets import token_hex
 from typing import Any, Mapping
 
@@ -98,6 +99,10 @@ SCHEMA: dict[str, Any] = {
                             "additionalProperties": False,
                             "properties": {
                                 # generic chunking
+                                "revision_id": {"type": "string", "description": "Indexed revision from recall_knowledge.revision_read."},
+                                "source_map_id": {"type": "string", "description": "Mapped row or verified Word grid cell in that same revision."},
+                                "focus_terms": {"type": "array", "maxItems": 24,
+                                                "items": {"type": "string", "maxLength": 256}},
                                 "offset": {"type": "integer", "minimum": 0},
                                 "max_chars": {
                                     "type": "integer",
@@ -264,7 +269,10 @@ SCHEMA: dict[str, Any] = {
         "it to read stored OCR text. "
         "For scientific prose in a selected PDF, first use pdf_text_view=prose + pattern WITHOUT page numbers to find relevant passages. Read the matched physical page with the same prose view. Follow next_search for outstanding windows before claiming completeness; disclose unread pages. "
         "For critical numeric fields use numeric_check on one PDF page. Resume remaining evidence using cursor alone. "
-        "Use AFTER read_entries_metadata identified relevant sections."
+        "Use AFTER read_entries_metadata identified relevant sections. "
+        "For a named Word file, omit reads to get a bounded, citable overview including "
+        "heading, header, footer and footnote samples when available. Use exact selectors "
+        "from recall_knowledge for targeted Word evidence; do not invent IDs."
     ),
     schema=SCHEMA,
 )
@@ -318,6 +326,7 @@ async def read_files(
         max_ratio=settings.compression_max_ratio,
     )
     results: list[dict[str, Any]] = list(early_results)
+    revision_cache = {}
 
     for req, eid in resolved:
         pair = by_entry.get(eid)
@@ -358,6 +367,16 @@ async def read_files(
             continue
 
         reads_args = list(req.get("reads") or [{}])  # default: full chunk-read
+        if (settings.word_revision_recall_enabled and (file_row.original_ext or "").lower().lstrip(".") == "docx"
+                and reads_args == [{}]):
+            from library.document_revisions.passages import word_overview
+
+            try:
+                overview = await asyncio.to_thread(word_overview, entry, file_row, revision_cache)
+            except (ValueError, OSError):
+                overview = []
+            if overview:
+                reads_args = overview
         result_obj: dict[str, Any] = {
             "ok": True,
             "entry_id": eid,
@@ -389,10 +408,22 @@ async def read_files(
                 result_obj["reads"].append({"ok": False, "args": read_args, "error": "numeric_check needs a live PDF entry"})
                 any_failed = True
                 continue
-            seg = await _safe_read_segment(
-                pipeline=pipeline, file_row=file_row,
-                args=dict(read_args), storage=storage,
-            )
+            pinned = "revision_id" in read_args or "source_map_id" in read_args
+            revision_enabled = ((pipeline.name == "docx" and settings.word_revision_recall_enabled)
+                                or (pipeline.name == "pdf" and settings.pdf_revision_recall_enabled))
+            if pinned and not revision_enabled:
+                seg = SegmentResult(error="Revision recall is not enabled for this format")
+            elif pinned:
+                from library.document_revisions.passages import read_passage
+                try:
+                    seg = await asyncio.to_thread(read_passage, entry, file_row, read_args, revision_cache)
+                except (ValueError, OSError):
+                    seg = SegmentResult(error="revision could not be verified")
+            else:
+                seg = await _safe_read_segment(
+                    pipeline=pipeline, file_row=file_row,
+                    args=dict(read_args), storage=storage,
+                )
             entry_dict: dict[str, Any] = {
                 "ok": seg.error is None,
                 "args": read_args,
@@ -405,6 +436,10 @@ async def read_files(
                 if pipeline.name == 'pdf' and '/C0' in seg.text:
                     extras['numeric_warning'] = ('Ambiguous PDF glyphs. Do not infer a sign or exponent. '
                                                  'Use numeric_check on the pertinent physical page.')
+                if pinned:
+                    entry_dict.update(text=seg.text, extras=extras)
+                    result_obj["reads"].append(entry_dict)
+                    continue
                 compression = compress_read_text(
                     seg.text,
                     entry_id=eid,

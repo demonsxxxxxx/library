@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     library_api_port: int = 8000
     # Opt-in ingest archival of native PDF/DOCX, independent of the PDF viewer and LLM.
     document_revision_ingest_enabled: bool = False
+    # Independent pilot: publish and search Word passages from immutable archives.
+    word_revision_recall_enabled: bool = False
+    pdf_revision_recall_enabled: bool = False
     # Selecting an external parser replaces PDF ingest extraction, independently of the viewer.
     document_ingest_parser: Literal["configured", "weknora"] = "configured"
     pdf_ingest_parser: Literal["library", "weknora-builtin"] = "library"

@@ -45,6 +45,7 @@ _ENV_PREFIXES = (
     "SHARE_INDEX_",
     "STORAGE_",
     "WEBDAV_",
+    "WORD_REVISION_",
     "WORKER_",
 )
 

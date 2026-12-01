@@ -16,6 +16,15 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, default=str))
 
 
+def _slice_read(read: dict, body: str, offset: int, end: int, pin: dict | None) -> None:
+    read.update(text=body[offset:end], char_start=offset, char_end=end)
+    if pin:
+        start = pin['content_range'][0]
+        read['extras'] = dict(read['extras'], revision_evidence=dict(
+            pin, content_range=[start + offset, start + end],
+        ))
+
+
 @dataclass
 class _Item:
     entry: dict
@@ -74,9 +83,23 @@ class ReadDelivery:
             return {'ok': False, 'error': 'Invalid or expired evidence cursor; reopen the source.'}
         key, items, pos, offset, single = parsed
         ids = {i.entry.get('entry_id') for i in items if i.read.get('ok')}
-        live = {e.id for e, _ in await list_live_with_file_by_ids(db, list(ids))}
-        if live != ids:
+        live = {e.id: file for e, file in await list_live_with_file_by_ids(db, list(ids))}
+        if live.keys() != ids:
             return {'ok': False, 'error': 'Source is no longer live; reopen the current entry.'}
+        for item in items:
+            evidence = (item.read.get('extras') or {}).get('revision_evidence')
+            if not item.read.get('ok') or not evidence:
+                continue
+            from library.document_revisions.passages import active_ref
+
+            entry_id = item.entry['entry_id']
+            file = live[entry_id]
+            ref = active_ref(entry_id, file) if file is not None and file.ingest_status == 'done' else None
+            if (ref is None or evidence.get('entry_id') != entry_id
+                    or evidence.get('file_id') != ref.document.file_id
+                    or evidence.get('source_sha') != ref.document.sha256
+                    or evidence.get('revision_id') != str(ref.revision_id)):
+                return {'ok': False, 'error': 'Word source revision changed; reopen the current entry.'}
         return self._page(key, items, pos, offset, single)
 
     def resolve(self, cursor: str) -> tuple[str, list[_Item], int, int, bool] | None:
@@ -109,8 +132,10 @@ class ReadDelivery:
             entry = dict(item.entry, ok=read.get('ok', False), reads=[read])
             packet['results'].append(entry)
             body = read.get('text', '')
+            pin = (read.get('extras') or {}).get('revision_evidence')
+
             if offset:
-                read.update(text=body[offset:], char_start=offset, char_end=len(body))
+                _slice_read(read, body, offset, len(body), pin)
             if _size(packet) > limit:
                 if len(packet['results']) > 1:
                     packet['results'].pop()
@@ -122,6 +147,8 @@ class ReadDelivery:
                     'page_start', 'page_end', 'total_pages', 'next_match_offset', 'has_more',
                     'total_matches', 'match_offset', 'next_offset', 'truncated', 'read_compression')
                     and _size(v) <= 1000}
+                if pin:
+                    read['extras']['revision_evidence'] = pin
                 read['omitted_extra_fields'] = sorted(set(extras) - set(read['extras']))
                 read.update(text='', char_start=offset, char_end=len(body))
                 if _size(packet) > limit - 64:
@@ -130,8 +157,8 @@ class ReadDelivery:
                 lo, hi = offset, len(body)
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    read['text'] = body[offset:mid]
-                    if _size(packet) <= limit:
+                    _slice_read(read, body, offset, mid, pin)
+                    if _size(packet) <= limit - 32:
                         lo = mid
                     else:
                         hi = mid - 1
@@ -145,7 +172,7 @@ class ReadDelivery:
                         if i >= 0:
                             end = i + 1
                             break
-                read.update(text=body[offset:end], char_end=end)
+                _slice_read(read, body, offset, end, pin)
                 if end < len(body):
                     offset = end
                     break
