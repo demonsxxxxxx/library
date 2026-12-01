@@ -43,9 +43,10 @@ class BuildOptions(BaseModel):
     allow_vision: bool = False
 
 
-def _archive():
+def _archive(*, citation: bool = False):
     settings = get_settings()
-    if not settings.pdf_revision_viewer_enabled:
+    enabled = settings.pdf_revision_recall_enabled if citation else settings.pdf_revision_viewer_enabled
+    if not enabled:
         raise HTTPException(404, "PDF revision viewer disabled")
     return RevisionArchive(Path(settings.library_home))
 
@@ -192,8 +193,8 @@ async def recognize(entry_id: str, options: BuildOptions):
         _build_lock.release()
 
 
-async def _read(entry_id: str, rid: UUID):
-    archive = _archive()
+async def _read(entry_id: str, rid: UUID, *, citation: bool = False):
+    archive = _archive(citation=citation)
     doc, handle = await _source(entry_id)
     ref = RevisionRef(document=doc, revision_id=rid)
     try:
@@ -260,7 +261,7 @@ async def _require_current_citation(entry_id: str, rid: UUID, *, document: Docum
 async def original_page(entry_id: str, rid: UUID4, page: int, citation: bool = False):
     if citation:
         await _require_current_citation(entry_id, rid)
-    value, handle, _ = await _read(entry_id, rid)
+    value, handle, _ = await _read(entry_id, rid, citation=citation)
     if not 1 <= page <= value.manifest.coverage.total:
         raise HTTPException(404, "Invalid physical page")
 

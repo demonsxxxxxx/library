@@ -199,7 +199,7 @@ async def test_archived_pdf_link_rejects_replacement_instead_of_showing_new_orig
 
     db, _, _, _, archive, _ = pilot
     monkeypatch.setenv('PDF_REVISION_RECALL_ENABLED', 'true')
-    monkeypatch.setenv('PDF_REVISION_VIEWER_ENABLED', 'true')
+    monkeypatch.setenv('PDF_REVISION_VIEWER_ENABLED', 'false')
     monkeypatch.setenv('LIBRARY_API_TOKEN', 'local-test-token')
     get_settings.cache_clear()
 
@@ -259,6 +259,7 @@ async def test_archived_pdf_link_rejects_replacement_instead_of_showing_new_orig
     headers = {'Authorization': 'Bearer local-test-token'}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url='http://fixture') as client:
+        assert (await client.get(clicked_page(params['revision_id'][0]).split('?')[0], headers=headers)).status_code == 404
         original = await client.get(clicked_page(params['revision_id'][0]), headers=headers)
         assert original.status_code == 200, original.text
         assert original.headers['Cache-Control'] == 'private, no-store'
@@ -270,6 +271,9 @@ async def test_archived_pdf_link_rejects_replacement_instead_of_showing_new_orig
         assert 'no longer available' in stale.json()['detail']
         current = await client.get(clicked_page(str(new_ref.revision_id)), headers=headers)
         assert current.status_code == 200 and current.content != original.content
+        monkeypatch.setenv('PDF_REVISION_RECALL_ENABLED', 'false')
+        get_settings.cache_clear()
+        assert (await client.get(clicked_page(str(new_ref.revision_id)), headers=headers)).status_code == 404
 
 
 async def _recall(db, terms):
