@@ -16,7 +16,7 @@ from library.tasks.ingest_guard import IngestCancelled, check_ingest_delivery
 
 from ._weknora_worker import MAX_PDF_BYTES
 from .archive import RevisionArchive, _archive_path, sha256
-from .models import DocumentRef, RevisionRef
+from .models import Coverage, DocumentRef, RevisionRef
 from .native import parse_native
 from .paddle_ocr import BACKEND, recognize_pages
 from .pdf import build_pdf_revision
@@ -173,6 +173,13 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
                     raise ValueError("ingest parser changed for this delivery; start a new task")
                 if (use_weknora or weknora_office) and manifest.parser.ocr_backend != (BACKEND if paddle_enabled else None):
                     raise ValueError("OCR configuration changed for this delivery; start a new task")
+                if paddle_enabled and settings.pdf_revision_paddle_ocr_endpoint.strip():
+                    coverage = manifest.coverage
+                    warnings = (reason for pg in coverage.pages for reason in pg.warnings) if isinstance(
+                        coverage, Coverage,
+                    ) else coverage.warnings
+                    if "paddle_ocr_endpoint_not_configured" in warnings:
+                        raise ValueError("PaddleOCR endpoint is now configured; start a new task with Reprocess")
                 return ref
         return None
 

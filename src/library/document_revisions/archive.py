@@ -122,6 +122,19 @@ class RevisionArchive:
             raise ValueError("preview page checksum mismatch")
         return json.loads(data)
 
+    def read_indexed_file(self, revision_id: UUID, *, file_id: str, sha256: str, size_bytes: int) -> Revision:
+        """Follow a trusted catalogue pointer for an already-authorized physical file.
+
+        The indexed revision may have been published under a different alias of
+        that same file. Entry-scoped viewer requests must use read(), not this method.
+        """
+        directory = self._root / str(revision_id)
+        manifest = Manifest.model_validate_json((directory / "manifest.json").read_bytes())
+        if (manifest.revision_id, manifest.file_id, manifest.source_version.sha256,
+                manifest.source_version.size_bytes) != (revision_id, file_id, sha256, size_bytes):
+            raise ValueError("indexed revision does not belong to this file version")
+        return self._load(directory, manifest.ref, verify_assets=False)
+
     def versions(self, document: DocumentRef, *, delivery_id: str | None = None) -> list[RevisionRef]:
         """List matching manifests; use read() to verify any revision before reuse."""
         if not self._root.exists():
