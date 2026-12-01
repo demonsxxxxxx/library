@@ -15,9 +15,12 @@ Reprocess starts a new task and leaves the old revision intact.
 
 The default PDF read follows the revision selected at ingest. Use `page_start`
 and `page_end` for physical pages, or search the archived text with `pattern`.
-The read returns mapped native or OCR text without fetching the source PDF.
-Pages with no archived transcription are reported as such. For exact numeric
-verification, `numeric_check` still uses original pixels, not the archived OCR.
+Those reads return mapped native or OCR text without fetching the source PDF.
+To read by its printed label, pass `page_label`; Library resolves it against a
+verified original within the 16 MiB whole-file limit. If a selected page range
+has no archived text, an explicit `question` can use the configured vision
+profile within that same limit. For exact numeric verification, `numeric_check`
+still uses original pixels, not the archived OCR.
 
 ## What the Word parser keeps
 
