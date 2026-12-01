@@ -37,7 +37,8 @@ async def _parse(doc, markdown, images, monkeypatch, *, paddle=False):
                                             python='', checkout='', before_send=None, paddle=paddle)
 
 
-async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatch):
+@pytest.mark.parametrize('revision_tag', [None, 'w:del', 'w:moveFrom'])
+async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatch, revision_tag):
     from zipfile import ZipFile
 
     from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -57,7 +58,15 @@ async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatc
     # A deleted body image can leave an unused relationship in document.xml.rels.
     stale = doc.add_paragraph()
     stale.add_run().add_picture(io.BytesIO(header_only))
-    stale._p.getparent().remove(stale._p)
+    stale_run = stale.runs[0]._r
+    stale_rid = next(stale_run.iter(qn('a:blip'))).get(qn('r:embed'))
+    if revision_tag:
+        # Final-view body has neither revision, even though the relationship is live in OOXML.
+        hidden = OxmlElement(revision_tag)
+        stale._p.addnext(hidden)
+        hidden.append(stale._p)
+    else:
+        stale._p.getparent().remove(stale._p)
     section = doc.sections[0]
     section.header.paragraphs[0].text = 'Header version H-071'
     for image in (shared, header_only):
@@ -86,6 +95,8 @@ async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatc
         assert all(n.tag not in {qn('w:headerReference'), qn('w:footerReference')}
                    for s in copy.element.body.iter(qn('w:sectPr')) for n in s)
         assert [p.text for p in copy.paragraphs] == ['Body figure ']
+        assert stale_rid not in copy.part.rels
+        assert stale_rid not in {node.get(qn('r:embed')) for node in copy.element.iter(qn('a:blip'))}
         return dict(fmt=fmt, parser='Docx2Parser', commit=office.WEKNORA_COMMIT, sha256=sha256(data), versions={},
                     content='Body figure ![](images/a.png)',
                     images={'images/a.png': base64.b64encode(shared).decode()})

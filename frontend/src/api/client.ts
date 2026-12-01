@@ -159,7 +159,7 @@ async function _request<T>(
       },
     });
   } catch (e) {
-    console.error("fetch failed", { path, baseUrl: _base, error: e });
+    if (!init.signal?.aborted) console.error("fetch failed", { path, baseUrl: _base, error: e });
     throw e;
   }
   if (!res.ok) {
@@ -244,17 +244,21 @@ function wordEvidencePath(id: string, revisionId: string, mapId: string) {
 export type PdfRegion = {kind: string; text: string; caption: string;
   bbox: [number, number, number, number] | null;
   grid: {rows: number; cols: number; cells: {row: number; col: number; rowspan: number; colspan: number; text: string; header: boolean}[]} | null};
-export type PdfRevision = {revision_id: string;
+export type PdfRevisionMeta = {revision_id: string; total_pages: number};
+export type PdfRevisionPage = {revision_id: string;
   original_verification?: "verified" | "not_checked";
-  coverage: {total: number; pages: {page: number; engine: string; status: string; warnings: string[]}[]};
-  layout: {complete: boolean; warning: string | null; pages: {page: number; regions: PdfRegion[]}[]} | null;
+  coverage: {page: number; engine: string; status: string; warnings: string[]};
+  layout: {complete: boolean; warning: string | null; regions: PdfRegion[]} | null;
   segments: {page: number; kind: string; asset_ids: string[]; text: string}[]};
 const revisionsPath = (id: string) => `/v1/file-entries/${encodeURIComponent(id)}/pdf-revisions`;
 export const pdfRevisions = {
-  list: (id: string) => _request<{versions: string[]; vision_available: boolean}>(revisionsPath(id)),
+  list: (id: string, signal?: AbortSignal) => _request<{versions: string[]; vision_available: boolean}>(revisionsPath(id), {signal}),
   build: (id: string, allow: boolean) => _request<{revision_id: string}>(revisionsPath(id),
     {method: "POST", body: JSON.stringify({allow_vision: allow})}),
-  read: (id: string, rid: string) => _request<PdfRevision>(revisionsPath(id) + "/" + encodeURIComponent(rid)),
+  meta: (id: string, rid: string, signal: AbortSignal) =>
+    _request<PdfRevisionMeta>(`${revisionsPath(id)}/${encodeURIComponent(rid)}/meta`, {signal}),
+  page: (id: string, rid: string, page: number, signal: AbortSignal) =>
+    _request<PdfRevisionPage>(`${revisionsPath(id)}/${encodeURIComponent(rid)}/view/${page}`, {signal}),
   url: (id: string, rid: string) => _base + revisionsPath(id) + "/" + encodeURIComponent(rid),
 };
 

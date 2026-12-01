@@ -24,7 +24,9 @@ Payload (all optional):
 from __future__ import annotations
 
 import logging
+import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 from library.repositories import audit_events as audit_events_repo
@@ -34,6 +36,7 @@ from library.repositories import task_outcomes as task_outcomes_repo
 from library.repositories import tasks as tasks_repo
 from library.repositories import agent_events as agent_events_repo
 from library.config import get_settings
+from library.document_revisions.sharded_ingest import clear_checkpoint
 from library.repositories.task_outcomes import (
     GLOBAL_OBJECT_ID,
     GLOBAL_OBJECT_KIND,
@@ -65,6 +68,9 @@ async def handle_prune(payload: Mapping[str, Any]) -> None:
 
     per_target: dict[str, dict[str, Any]] = {}
     total_deleted = 0
+
+    async def clear_ingest_stage(task_id: str) -> bool:
+        return await asyncio.to_thread(clear_checkpoint, Path(settings.library_home), task_id)
 
     async with session_scope() as session:
         for target in targets:
@@ -100,7 +106,7 @@ async def handle_prune(payload: Mapping[str, Any]) -> None:
                 oldest = await tasks_repo.oldest_terminal_finished_at(session)
                 deleted = await _prune_in_batches(
                     lambda cutoff=cutoff: tasks_repo.delete_terminal_batch_before(
-                        session, cutoff=cutoff, limit=batch_size
+                        session, cutoff=cutoff, limit=batch_size, before_delete_ingest=clear_ingest_stage,
                     ),
                     batch_size=batch_size,
                     max_batches=max_batches,

@@ -133,9 +133,9 @@ async def test_large_weknora_revision_never_enters_whole_file_read(args):
 
 @pytest.mark.parametrize("size,coverage", [
     ((16 << 20) + 1, {}),
-    (16 << 20, {"revision_id": "archive", "parser": "weknora-docreader-builtin"}),
+    (16 << 20, {"parser": "weknora-docreader-builtin"}),
 ])
-async def test_legacy_and_small_pdf_reads_keep_existing_dispatch(size, coverage, monkeypatch):
+async def test_unversioned_pdf_reads_keep_existing_dispatch(size, coverage, monkeypatch):
     from types import SimpleNamespace
 
     from library.pipelines.base import SegmentResult

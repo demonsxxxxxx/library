@@ -181,6 +181,101 @@ async def test_pdf_archive_passage_uses_physical_page_without_reading_original(p
     assert not (await _read(db, entry, [hit['revision_read']]))['ok']
 
 
+async def test_archived_pdf_link_rejects_replacement_instead_of_showing_new_original(pilot, monkeypatch, tmp_path):
+    import re
+    from contextlib import asynccontextmanager
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+    from pypdf import PdfWriter
+
+    from library.agent import runtime
+    from library.agent.citation_manifest import attach_citation_manifest
+    from library.api import routes_pdf_revisions as api
+    from library.document_revisions.models import Coverage, PageCoverage, PdfLocator
+    from library.document_revisions.native import ParsedDocument
+    from library.main import app
+    from library.storage.local import LocalStorage
+
+    db, _, _, _, archive, _ = pilot
+    monkeypatch.setenv('PDF_REVISION_RECALL_ENABLED', 'true')
+    monkeypatch.setenv('PDF_REVISION_VIEWER_ENABLED', 'false')
+    monkeypatch.setenv('LIBRARY_API_TOKEN', 'local-test-token')
+    get_settings.cache_clear()
+
+    @asynccontextmanager
+    async def scope():
+        yield db
+
+    monkeypatch.setattr(api, 'session_scope', scope)
+    monkeypatch.setattr(runtime, 'session_scope', scope)
+    storage = LocalStorage(tmp_path / 'cited-pdf-store')
+    monkeypatch.setattr('library.services.user_files.get_storage', lambda: storage)
+
+    async def publish(entry_id, name, width):
+        out = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=width, height=36)
+        writer.write(out)
+        raw = out.getvalue()
+        doc = DocumentRef(entry_id=entry_id, file_id=str(uuid4()), sha256=sha256(raw))
+
+        async def chunks():
+            yield raw
+
+        storage_key = await storage.put(doc.file_id, chunks())
+        parsed = ParsedDocument(doc, name, len(raw), 'pdf')
+        parsed.add(f'Cited archived text {width}', PdfLocator(page=1))
+        parsed.coverage = Coverage(total=1, processed=1, failed=(), partial=(), image_count=0,
+                                   pages=(PageCoverage(page=1, engine='text_layer', status='parsed'),))
+        ref = parsed.publish(archive)
+        file = File(id=doc.file_id, sha256=doc.sha256, size_bytes=len(raw), storage_key=storage_key,
+                    original_ext='.pdf', mime_type='application/pdf', ingest_status='done',
+                    description={'coverage': {'revision_id': str(ref.revision_id)}})
+        db.add(file)
+        await db.flush()
+        return file, ref
+
+    entry_id = str(uuid4())
+    file, ref = await publish(entry_id, 'citation.pdf', 72)
+    entry = FileEntry(id=entry_id, file_id=file.id, display_name='citation.pdf')
+    db.add(entry)
+    await db.commit()
+    evidence = archive.read(ref, allowed={ref}).source_map[0]
+    reads = await _read(db, entry, [{'revision_id': str(ref.revision_id), 'source_map_id': evidence.source_map_id}])
+    manifest, err = _manifest(entry, reads, [dict(quote='Cited archived text 72', revision_id=str(ref.revision_id),
+                                                 source_map_id=evidence.source_map_id)])
+    assert not err
+    answer = attach_citation_manifest('Verified', manifest)
+    shown = await runtime._rewrite_footnotes_for_display(answer)
+    url = urlsplit(re.search(r'\]\((entry:[^)]+)\)', shown)[1])
+    assert url.path == entry_id
+    params = parse_qs(url.query)
+    assert params == {'page': ['1'], 'revision_id': [str(ref.revision_id)]}
+
+    def clicked_page(rid):
+        return f'/v1/file-entries/{url.path}/pdf-revisions/{rid}/pages/{params["page"][0]}?citation=true'
+
+    headers = {'Authorization': 'Bearer local-test-token'}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://fixture') as client:
+        assert (await client.get(clicked_page(params['revision_id'][0]).split('?')[0], headers=headers)).status_code == 404
+        original = await client.get(clicked_page(params['revision_id'][0]), headers=headers)
+        assert original.status_code == 200, original.text
+        assert original.headers['Cache-Control'] == 'private, no-store'
+        replacement, new_ref = await publish(entry_id, 'citation.pdf', 108)
+        entry.file_id = replacement.id
+        await db.commit()
+        stale = await client.get(clicked_page(params['revision_id'][0]), headers=headers)
+        assert stale.status_code == 404
+        assert 'no longer available' in stale.json()['detail']
+        current = await client.get(clicked_page(str(new_ref.revision_id)), headers=headers)
+        assert current.status_code == 200 and current.content != original.content
+        monkeypatch.setenv('PDF_REVISION_RECALL_ENABLED', 'false')
+        get_settings.cache_clear()
+        assert (await client.get(clicked_page(str(new_ref.revision_id)), headers=headers)).status_code == 404
+
+
 async def _recall(db, terms):
     result = await recall_knowledge(db, CTX, {'text': terms, 'limit': 4})
     return [x for x in result['entries'] if 'revision_read' in x]

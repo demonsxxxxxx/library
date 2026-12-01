@@ -7,14 +7,17 @@ import logging
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import aiofiles
+from anyio import to_thread
 
 from library.config import Settings
 from library.storage.base import StorageBackend
+from library.tasks.ingest_guard import ingest_publication_fence
 
 from ._weknora_worker import MAX_PDF_BYTES, MAX_PDF_PAGES, WEKNORA_COMMIT
 from .archive import RevisionArchive, _archive_path, archive_status, sha256
@@ -103,15 +106,17 @@ def checkpoint_path(root: Path, delivery_id: str) -> Path:
     return _archive_path(root / "pdf-ingest-checkpoints" / sha256(delivery_id.encode("utf-8")))
 
 
-def clear_checkpoint(root: Path, delivery_id: str) -> None:
-    """Remove private staging after official publication; not needed for summary retry."""
+def clear_checkpoint(root: Path, delivery_id: str) -> bool:
+    """Remove private staging after publication or terminal delivery retention."""
     target = checkpoint_path(root, delivery_id)
     try:
         shutil.rmtree(target)
     except FileNotFoundError:
         pass
     except OSError:
-        log.warning("Could not remove completed PDF ingest checkpoint")
+        log.warning("Could not remove PDF ingest checkpoint")
+        return False
+    return True
 
 
 def _validated_checkpoint(config: dict, proposed: dict) -> dict:
@@ -125,6 +130,17 @@ def _validated_checkpoint(config: dict, proposed: dict) -> dict:
     return config
 
 
+async def _finish_private_work(work):
+    # A cancelled delivery may not publish, but its scratch directory must stay
+    # alive until the bounded subprocess or archive write stops using it.
+    job = asyncio.create_task(to_thread.run_sync(work))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        await asyncio.gather(job, return_exceptions=True)
+        raise
+
+
 async def prepare_shards(
     source_path: Path, *, source: DocumentRef, total: int, settings: Settings,
     checkpoint: Path, before_send: Check,
@@ -133,12 +149,13 @@ async def prepare_shards(
     config_path = checkpoint / "settings.json"
     proposed = _checkpoint_settings(source, total, settings)
     endpoint = settings.pdf_revision_paddle_ocr_endpoint.strip()
-    checkpoint.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if config_path.exists():
-        config = _validated_checkpoint(json.loads(config_path.read_text(encoding="utf-8")), proposed)
-    else:
-        config = proposed
-        _save_json(config_path, config)
+    async with ingest_publication_fence():
+        checkpoint.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if config_path.exists():
+            config = _validated_checkpoint(json.loads(config_path.read_text(encoding="utf-8")), proposed)
+        else:
+            config = proposed
+            _save_json(config_path, config)
     if not 1 <= total <= config["source_max_pages"]:
         raise ValueError("PDF exceeds the configured original page limit")
     if not settings.pdf_revision_weknora_python or not settings.pdf_revision_weknora_source:
@@ -158,15 +175,13 @@ async def prepare_shards(
             ref = RevisionRef.model_validate_json(record["ref"]) if record["ref"] else None
             part = PdfPart(first, last, part_archive if ref else None, ref, record["failure"])
         else:
-            part_dir.mkdir(mode=0o700, exist_ok=True)
             wanted = min(total, first + min(_WINDOW, config["shard_max_pages"]) - 1)
-            with TemporaryDirectory(prefix=".input-", dir=part_dir) as work:
+            with TemporaryDirectory(prefix=".input-", dir=source_path.parent) as work:
                 shard = Path(work) / "slice.pdf"
                 try:
-                    last, _ = await asyncio.to_thread(
-                        make_pdf_shard, source_path, shard, first=first, last=wanted,
-                        max_bytes=config["shard_max_bytes"],
-                    )
+                    splitter = partial(make_pdf_shard, source_path, shard, first=first, last=wanted,
+                                       max_bytes=config["shard_max_bytes"])
+                    last, _ = await _finish_private_work(splitter)
                 except PdfShardTooLarge:
                     part = PdfPart(first, first, failure="pdf_shard_single_page_too_large")
                 else:
@@ -182,16 +197,25 @@ async def prepare_shards(
                         ocr = await recognize_pages(data, pages, before_send=before_send, endpoint=endpoint)
                         if any(_RETRYABLE_OCR.intersection(page.warnings) for page in ocr.values()):
                             raise ValueError(f"PaddleOCR temporarily failed in PDF pages {first}–{last}")
-                    await before_send()
-                    ref = await asyncio.to_thread(
-                        build_pdf_revision, data, document=doc, filename="slice.pdf", archive=part_archive,
+                    # Build the private revision outside the shared checkpoint. Only
+                    # moving the complete directory and writing its ready record need
+                    # the delivery fence; neither can run after terminal transition.
+                    scratch_archive = RevisionArchive(Path(work))
+                    build = partial(
+                        build_pdf_revision, data, document=doc, filename="slice.pdf", archive=scratch_archive,
                         parser=lambda _, parsed=export: parsed, enabled=True, paddle_pages=ocr,
                     )
+                    ref = await _finish_private_work(build)
                     part = PdfPart(first, last, part_archive, ref)
                     del data, export, ocr, pages
-                await before_send()
-                _save_json(ready, {"last": part.last, "ref": part.ref.model_dump_json() if part.ref else None,
-                                  "failure": part.failure})
+                async with ingest_publication_fence():
+                    part_dir.mkdir(mode=0o700, exist_ok=True)
+                    if part.ref:
+                        part_archive._root.mkdir(mode=0o700, exist_ok=True)
+                        name = str(part.ref.revision_id)
+                        (scratch_archive._root / name).rename(part_archive._root / name)
+                    _save_json(ready, {"last": part.last, "ref": part.ref.model_dump_json() if part.ref else None,
+                                      "failure": part.failure})
         if (type(part.last) is not int or not first <= part.last <= total
                 or (part.ref is None) != (part.failure == "pdf_shard_single_page_too_large")
                 or part.failure and first != part.last):

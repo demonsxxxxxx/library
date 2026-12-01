@@ -22,7 +22,45 @@ from library.pipelines import pdf as pdf_module
 from library.repositories.tasks import mark_running
 from library.storage import reset_storage_cache
 from library.tasks.handlers.ingest_file import handle_ingest_file
+from library.tasks.handlers.prune import handle_prune
 from test_pdf_document_revision import frozen_export, mixed_pdf
+
+
+async def test_prune_removes_only_expired_terminal_pdf_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIBRARY_HOME", str(tmp_path))
+    monkeypatch.setenv("DB_BACKEND", "sqlite")
+    monkeypatch.setenv("WORKER_ENABLED", "false")
+    monkeypatch.setenv("LLM_DEFAULT_API_KEY", "fixture")
+    get_settings.cache_clear()
+    await dispose_engine()
+    now = datetime.now(timezone.utc)
+    checkpoints = {
+        "cancelled-pdf": ("cancelled", now - timedelta(days=3)),
+        "dead-pdf": ("dead", now - timedelta(days=3)),
+        "recent-dead": ("dead", now),
+        "retry-pdf": ("pending", None),
+        "running-pdf": ("running", None),
+    }
+    try:
+        async with app.router.lifespan_context(app):
+            async with session_scope() as db:
+                for task_id, (status, finished) in checkpoints.items():
+                    db.add(Task(id=task_id, kind="ingest_file", payload={}, status=status,
+                                scheduled_at=now, created_at=now, finished_at=finished))
+                    dest = checkpoint_path(tmp_path, task_id)
+                    dest.mkdir(parents=True)
+                    (dest / "settings.json").write_text("{}", encoding="utf-8")
+                await db.commit()
+            await handle_prune({"targets": ["tasks"], "retention_days": {"tasks": 2}})
+            async with session_scope() as db:
+                for task_id in checkpoints:
+                    preserved = task_id not in {"dead-pdf", "cancelled-pdf"}
+                    assert checkpoint_path(tmp_path, task_id).exists() == preserved
+                    assert ((await db.get(Task, task_id)) is not None) == preserved
+    finally:
+        await dispose_engine()
+        get_settings.cache_clear()
+        reset_storage_cache()
 
 
 @pytest.mark.asyncio
