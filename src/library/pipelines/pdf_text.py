@@ -103,7 +103,11 @@ def _prepare_exact_label_tree(reader: Any, total: int) -> None:
             style = rule["/S"] if "/S" in rule else None
             start = rule["/St"] if "/St" in rule else 1
             prefix = rule["/P"] if "/P" in rule else ""
-            if (("/S" in rule and (not isinstance(style, NameObject) or style not in {"/D", "/R", "/r", "/A", "/a"}))
+            # pypdf 6.12.1 mislabels the first pages of repeated alphabetic
+            # groups. Reject the tree before it can yield an incorrect match.
+            if style in ("/A", "/a"):
+                raise ValueError("Alphabetic PDF page labels are not supported for exact reads")
+            if (("/S" in rule and (not isinstance(style, NameObject) or style not in {"/D", "/R", "/r"}))
                     or not isinstance(start, int) or start < 1
                     or not isinstance(prefix, str)):
                 raise ValueError("Invalid PDF page label specification")
@@ -113,8 +117,7 @@ def _prepare_exact_label_tree(reader: Any, total: int) -> None:
     for index, rule, stop in zip(nums[::2], nums[1::2], [*nums[2::2], total], strict=True):
         style = rule.get("/S")
         # pypdf would substitute the physical page if its formatter overflows.
-        limit = {"/R": 3999, "/r": 3999, "/A": 26 * 512, "/a": 26 * 512}.get(style)
-        if limit is not None and rule.get("/St", 1) + stop - index - 1 > limit:
+        if style in ("/R", "/r") and rule.get("/St", 1) + stop - index - 1 > 3999:
             raise ValueError("PDF page label numbering exceeds the formatter limit")
     catalog[NameObject("/PageLabels")] = DictionaryObject({NameObject("/Nums"): nums})
 

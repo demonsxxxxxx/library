@@ -101,6 +101,8 @@ def labelled_pdf(tmp_path, monkeypatch, request):
         writer.root_object[NameObject('/PageLabels')] = NumberObject(42)
     if label_mode == 'malformed-style':
         writer.root_object['/PageLabels']['/Nums'][3][NameObject('/S')] = NameObject('/Unknown')
+    if label_mode in (PageLabelStyle.UPPERCASE_LETTER, PageLabelStyle.LOWERCASE_LETTER):
+        writer.set_page_label(4, 5, style=label_mode, start=27)
     if label_mode == 'nested':
         # The second subtree starts a new decimal sequence after Roman front matter.
         labels = writer.root_object['/PageLabels']
@@ -159,6 +161,26 @@ async def test_indexed_pdf_will_not_guess_missing_or_ambiguous_printed_label(lab
     result = await pipeline.read_segment(file_row=row, args={'page_label': label, 'question': 'Inspect.'}, storage=source)
     assert result.error and 'use physical page_start' in result.error and not result.text
     assert source.reads == 1
+    ask.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('labelled_pdf', 'spec_label', 'wrong_label'), [
+    (PageLabelStyle.UPPERCASE_LETTER, 'AA', 'BB'),
+    (PageLabelStyle.LOWERCASE_LETTER, 'aa', 'bb'),
+], indirect=['labelled_pdf'])
+async def test_indexed_pdf_rejects_alphabetic_labels_without_guessing_a_page(
+    labelled_pdf, spec_label, wrong_label, monkeypatch,
+):
+    pipeline, row, source = labelled_pdf
+    ask = AsyncMock(side_effect=AssertionError('alphabetic labels must not call vision'))
+    monkeypatch.setattr(pipeline, '_answer_with_vlm', ask)
+    for label in (wrong_label, spec_label):
+        result = await pipeline.read_segment(
+            file_row=row, args={'page_label': label, 'question': 'Inspect.'}, storage=source,
+        )
+        assert result.error and 'use physical page_start' in result.error and not result.text
+    direct = await pipeline.read_segment(file_row=row, args={'page_start': 6}, storage=source)
+    assert direct.text == '[Page 6]\nArchived page six' and source.reads == 2
     ask.assert_not_awaited()
 
 
