@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from library.share_index.connector import BrokerConnector, ConnectorError, valid_path
 from library.share_index.extract import PARSER_REVISION, SUPPORTED_SUFFIXES, ExtractError, extract
-from library.share_index.store import ACTIVE, Derived, IndexStore
+from library.share_index.store import Derived, IndexStore
 
 log = logging.getLogger(__name__)
 MAX_SCAN_ENTRIES = 5000
@@ -33,19 +33,22 @@ class ShareIndexer:
         self.label = label
         self.isolated_memory = isolated_memory
         self._job: asyncio.Task | None = None
+        self._run_id: str | None = None
+        self._cleanup = asyncio.Lock()
         self._retry_after = 0.0
 
     def status(self) -> dict:
         return {"source_label": self.label, **self.store.status()}
 
     def start(self, username: str, password: str) -> dict:
-        if self._job is not None and not self._job.done():
+        if self._cleanup.locked() or (self._job is not None and not self._job.done()):
             raise RunUnavailable("busy")
         if time.monotonic() < self._retry_after:
             raise RunUnavailable("cooldown")
         run_id = uuid4().hex
         if not self.store.begin(run_id):
             raise RunUnavailable("busy")
+        self._run_id = run_id
         self._job = asyncio.create_task(self._run(run_id, username, password))
         return self.status()
 
@@ -119,16 +122,26 @@ class ShareIndexer:
             log.error("Unable to update private share index status")
 
     async def stop(self) -> None:
-        if self._job is not None and not self._job.done():
-            self._job.cancel()
-            await asyncio.gather(self._job, return_exceptions=True)
-            if self.store.status()["phase"] in ACTIVE:
-                self.store.interrupt_unfinished()
+        async with self._cleanup:
+            await self._stop_job()
+
+    async def _stop_job(self) -> None:
+        job, run_id = self._job, self._run_id
+        if job is None or run_id is None:
+            return
+        try:
+            if not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        finally:
+            if job.done():
+                self._fail(run_id, "interrupted", "interrupted")
 
     async def clear(self) -> dict:
         # Fence publication before awaiting termination. A start during cleanup
         # is busy until the local job closes its socket. The broker owns the
         # mount; cancelling the socket read cannot acknowledge host cleanup.
-        self.store.clear()
-        await self.stop()
-        return self.status()
+        async with self._cleanup:
+            self.store.clear()
+            await self._stop_job()
+            return self.status()

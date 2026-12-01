@@ -291,3 +291,39 @@ async def test_clear_cancels_active_run(candidate):
         assert (await client.delete(URL + "/index")).json()["phase"] == "idle"
         assert fake.released.is_set()
         assert not (await _search(client, "蓝色文件夹"))
+
+
+async def test_clear_rejects_refresh_until_cleanup_finishes(candidate, monkeypatch):
+    app, _, fake, _ = candidate
+    fake.wait = asyncio.Event()
+    async with _client(app, headers=HEADERS) as client, asyncio.timeout(10):
+        assert (await _start(client)).status_code == 202
+        while (await client.get(URL)).json()["phase"] != "scanning":
+            await asyncio.sleep(0.01)
+        old_job = routes._service._job
+        old_job_done = asyncio.Event()
+        finish_cleanup = asyncio.Event()
+        gather = asyncio.gather
+
+        async def pause_after_old_job(*jobs, **kwargs):
+            result = await gather(*jobs, **kwargs)
+            if jobs == (old_job,):
+                old_job_done.set()
+                await finish_cleanup.wait()
+            return result
+
+        monkeypatch.setattr(asyncio, "gather", pause_after_old_job)
+        clearing = asyncio.create_task(client.delete(URL + "/index"))
+        try:
+            await old_job_done.wait()
+            blocked = await _start(client)
+            assert (blocked.status_code, blocked.json()) == (409, {"detail": "busy"})
+            assert fake.calls == 1
+        finally:
+            finish_cleanup.set()
+            cleared = await clearing
+        assert cleared.json()["phase"] == "idle"
+        fake.wait.set()
+        assert (await _start(client)).status_code == 202
+        assert (await _done(client))["phase"] == "succeeded"
+        assert await _search(client, "蓝色文件夹")

@@ -8,9 +8,6 @@ from pathlib import Path
 from uuid import uuid4
 
 
-ACTIVE = frozenset({"connecting", "scanning", "publishing"})
-
-
 @dataclass(frozen=True)
 class Derived:
     path: str
