@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Mapping, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -23,6 +24,7 @@ import httpx
 LOG = logging.getLogger("journal_collector")
 
 CROSSREF_API = "https://api.crossref.org"
+CROSSREF_PAGE_SIZE = 200
 OPENALEX_API = "https://api.openalex.org"
 USER_AGENT = "LibraryJournalCollector/0.1 (metadata discovery; contact project owner)"
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
@@ -107,6 +109,7 @@ class Article:
     fetched_at: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    crossref_download: tuple[str, str] | None = field(default=None, repr=False)
 
     def merge(self, other: "Article") -> None:
         """Merge duplicate ISSN results without making output order unstable."""
@@ -115,6 +118,8 @@ class Article:
         if not self.license and other.license:
             self.license = other.license
         self.source_urls = sorted(set(self.source_urls + other.source_urls))
+        if self.crossref_download is None:
+            self.crossref_download = other.crossref_download
         if self.source_url is None and other.source_url:
             self.source_url = other.source_url
         if self.open_access_status == "unknown" and other.open_access_status != "unknown":
@@ -168,27 +173,39 @@ class CrossrefSource:
     async def works(self, issn: str, start: date, end: date) -> list[dict[str, Any]]:
         cursor = "*"
         rows: list[dict[str, Any]] = []
-        while cursor:
+        seen_pages: set[tuple[str, ...]] = set()
+        while True:
             payload = await self.api.get_json(
                 f"{CROSSREF_API}/journals/{issn}/works",
                 params={
                     "filter": f"from-pub-date:{start.isoformat()},until-pub-date:{end.isoformat()}",
-                    "rows": 200,
+                    "rows": CROSSREF_PAGE_SIZE,
                     "cursor": cursor,
                 },
             )
             message = payload.get("message")
             if not isinstance(message, dict):
                 raise HttpError("invalid_crossref", f"missing message for ISSN {issn}")
-            items = message.get("items", [])
+            items = message.get("items")
             if not isinstance(items, list):
                 raise HttpError("invalid_crossref", f"missing items for ISSN {issn}")
+            # Scroll APIs can reuse a cursor as they advance. Detect repeated
+            # results separately and fail rather than reporting a partial scan.
+            identity = tuple(sorted(
+                (normalize_doi(item.get("DOI")) if isinstance(item, dict) else None)
+                or json.dumps(item, sort_keys=True)
+                for item in items
+            ))
+            if identity in seen_pages:
+                raise HttpError("crossref_repeated_page", f"repeated result page for ISSN {issn}")
+            seen_pages.add(identity)
             rows.extend(item for item in items if isinstance(item, dict))
+            if len(items) < CROSSREF_PAGE_SIZE:
+                return rows
             next_cursor = message.get("next-cursor")
-            if not items or not isinstance(next_cursor, str) or next_cursor == cursor:
-                break
+            if not isinstance(next_cursor, str) or not next_cursor.strip():
+                raise HttpError("invalid_crossref", f"missing next cursor after a full page for ISSN {issn}")
             cursor = next_cursor
-        return rows
 
 
 def parse_date_parts(value: Any) -> str | None:
@@ -279,6 +296,47 @@ def _links(item: Mapping[str, Any]) -> list[str]:
     return sorted(set(urls))
 
 
+def _crossref_download(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    def version(entry: dict) -> str | None:
+        value = entry.get("content-version")
+        if not isinstance(value, str):
+            return None
+        value = value.strip().lower()
+        return value if value in {"am", "vor"} else None
+
+    by_version: dict[str, set[str | None]] = {}
+    for license_item in item.get("license") or []:
+        if isinstance(license_item, dict) and (key := version(license_item)):
+            by_version.setdefault(key, set()).add(normalize_license(license_item.get("URL")))
+
+    versions: dict[str, set[str | None]] = {}
+    pdf_urls: set[str] = set()
+    for link in item.get("link") or []:
+        if not isinstance(link, dict) or not isinstance(url := link.get("URL"), str):
+            continue
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            continue
+        versions.setdefault(url, set()).add(version(link))
+        path = parsed.path.lower().rstrip("/")
+        content_type = link.get("content-type")
+        if (isinstance(content_type, str) and content_type.split(";", 1)[0].strip().lower() == "application/pdf"
+                or path.endswith((".pdf", "/pdf")) or "/pdf/" in path):
+            pdf_urls.add(url)
+
+    for url in sorted(pdf_urls):
+        if len(versions[url]) != 1 or None in versions[url]:
+            continue
+        key = next(iter(versions[url]))
+        values = by_version.get(key, set())
+        if len(values) == 1 and normalized_license_allowed(value := next(iter(values))) and value is not None:
+            return url, value
+    return None
+
+
 def normalize_work(item: Mapping[str, Any], journal: Mapping[str, Any]) -> Article | None:
     doi = normalize_doi(item.get("DOI"))
     if not doi:
@@ -307,6 +365,7 @@ def normalize_work(item: Mapping[str, Any], journal: Mapping[str, Any]) -> Artic
         license=license_value,
         landing_url=landing,
         source_urls=links,
+        crossref_download=_crossref_download(item),
     )
 
 
@@ -338,14 +397,6 @@ def safe_part(value: str, *, fallback: str = "unknown", max_length: int = 100) -
     return (cleaned[:max_length] or fallback)
 
 
-def _preferred_source_url(article: Article) -> str | None:
-    for url in article.source_urls:
-        path = url.lower().split("?", 1)[0].rstrip("/")
-        if path.endswith(".pdf") or path.endswith("/pdf") or "/pdf/" in path:
-            return url
-    return None
-
-
 def _doi_stem(doi: Any) -> str:
     normalized = normalize_doi(doi)
     if normalized is None:
@@ -364,6 +415,7 @@ def article_path(article: Article, suffix: str) -> Path:
 
 def metadata_card(article: Article) -> dict[str, Any]:
     data = asdict(article)
+    del data["crossref_download"]
     data["record_type"] = "journal_article"
     data["schema_version"] = 1
     return data
@@ -448,11 +500,10 @@ async def _prepare_article(
     """Authorize only a URL paired with an allowed license from the same source."""
     article.open_access_status = "unknown"
     article.source_url = None
-    if normalized_license_allowed(article.license):
-        article.source_url = _preferred_source_url(article)
-        if article.source_url:
-            article.open_access_status = "open"
-            return None
+    if article.crossref_download:
+        article.source_url, article.license = article.crossref_download
+        article.open_access_status = "open"
+        return None
     if resolver:
         try:
             async with semaphore:

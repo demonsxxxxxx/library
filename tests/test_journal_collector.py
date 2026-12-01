@@ -11,10 +11,10 @@ import pytest
 from tools.journal_collector import (
     Article,
     CrossrefSource,
+    HttpError,
     OpenAlexResolver,
     article_path,
     default_dates,
-    _preferred_source_url,
     normalize_doi,
     normalize_license,
     normalize_work,
@@ -38,20 +38,38 @@ class FakeJsonAPI:
 
 @pytest.mark.asyncio
 async def test_crossref_source_follows_cursor_and_preserves_date_filters():
+    def page(start, count):
+        return [{"DOI": f"10.1000/{number}"} for number in range(start, start + count)]
+
     api = FakeJsonAPI(
         [
-            {"message": {"items": [{"DOI": "10.1000/one"}], "next-cursor": "next"}},
-            {"message": {"items": [{"DOI": "10.1000/two"}], "next-cursor": "next"}},
+            {"message": {"items": page(0, 200), "next-cursor": "next"}},
+            {"message": {"items": page(200, 200), "next-cursor": "next"}},
+            {"message": {"items": page(400, 1), "next-cursor": "next"}},
         ]
     )
     source = CrossrefSource(api)
 
     rows = await source.works("2073-4468", date(2024, 1, 1), date(2024, 12, 31))
 
-    assert [row["DOI"] for row in rows] == ["10.1000/one", "10.1000/two"]
+    assert rows == page(0, 401)
     assert api.calls[0][1]["cursor"] == "*"
     assert api.calls[1][1]["cursor"] == "next"
+    assert api.calls[2][1]["cursor"] == "next"
     assert api.calls[0][1]["filter"] == "from-pub-date:2024-01-01,until-pub-date:2024-12-31"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_cursor", ["next", "*", None])
+async def test_crossref_rejects_repeated_page_or_missing_cursor(next_cursor):
+    page = [{"DOI": f"10.1000/{number}"} for number in range(200)]
+    api = FakeJsonAPI([
+        {"message": {"items": page, "next-cursor": next_cursor}},
+        {"message": {"items": page[::-1], "next-cursor": "another"}},
+    ])
+    with pytest.raises(HttpError) as error:
+        await CrossrefSource(api).works("2073-4468", date(2024, 1, 1), date(2024, 12, 31))
+    assert error.value.code == ("crossref_repeated_page" if next_cursor else "invalid_crossref")
 
 
 def test_normalize_work_cleans_doi_abstract_and_license():
@@ -150,25 +168,33 @@ def test_license_and_path_policy_is_strict():
     ).parent.as_posix() == "fulltext/Biotechnology-Bioengineering/2025"
 
 
-def test_preferred_source_url_accepts_publisher_pdf_paths():
-    article = Article(
-        doi="10.1000/example",
-        journal="J",
-        publisher="P",
-        issn="1",
-        title="title",
-        authors=[],
-        published_date="2025-01-01",
-        article_type=None,
-        volume=None,
-        issue=None,
-        pages=None,
-        abstract=None,
-        license="cc-by",
-        landing_url="https://doi.org/10.1000/example",
-        source_urls=["https://publisher.example/article", "https://publisher.example/doi/pdf/10.1000/example"],
-    )
-    assert _preferred_source_url(article) == "https://publisher.example/doi/pdf/10.1000/example"
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("license_version", "link_version", "conflict", "allowed"), [
+    ("am", "vor", False, False),
+    ("am", "AM", False, True),
+    ("vor", "vor", False, True),
+    ("vor", "vor", True, False),
+    ("am", None, False, False),
+    (None, "am", False, False),
+    ("unspecified", "unspecified", False, False),
+])
+async def test_crossref_download_requires_an_unambiguous_matching_version(
+    license_version, link_version, conflict, allowed,
+):
+    from tools.journal_collector import _prepare_article
+
+    url = "https://publisher.example/doi/pdf/10.1000/example"
+    licenses = [{"URL": "cc-by", "content-version": license_version}]
+    if conflict or license_version != "vor":
+        licenses.append({"URL": "subscription", "content-version": "vor"})
+    article = normalize_work({"DOI": "10.1000/example", "license": licenses,
+                              "link": [{"URL": url, "content-version": link_version}]},
+                             {"name": "Example", "publisher": "Publisher", "issn": "1234-5678"})
+    assert article is not None
+    await _prepare_article(article, None, asyncio.Semaphore(1))
+    assert (article.open_access_status == "open") == allowed
+    assert article.source_url == (url if allowed else None)
+    assert article.content_status == "metadata_only"
 
 
 def test_default_date_window_is_two_years():
@@ -270,7 +296,8 @@ async def test_doi_names(tmp_path, monkeypatch):
 
     async def works(self, issn, start, end):
         return [{"DOI": doi, "published": {"date-parts": [[2025, 1, 1]]},
-                 "license": [{"URL": "cc-by"}], "link": [{"URL": f"https://example.test/{number}.pdf"}]}
+                 "license": [{"URL": "cc-by", "content-version": "vor"}],
+                 "link": [{"URL": f"https://example.test/{number}.pdf", "content-version": "vor"}]}
                 for number, doi in enumerate(dois)]
 
     async def download(_client, article, output, *, max_bytes):
