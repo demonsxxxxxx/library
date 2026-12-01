@@ -780,11 +780,16 @@ class PdfPipeline(Pipeline):
     ) -> SegmentResult:
         """Read source or stored OCR text before using bounded page vision."""
         description = getattr(file_row, "description", None)
+        size = getattr(file_row, "size_bytes", None)
         coverage = description.get("coverage") if isinstance(description, dict) else None
-        if (isinstance(coverage, dict)
-                and coverage.get("parser") == "weknora-docreader-builtin"
-                and 'pdf_text_view' not in args and 'numeric_check' not in args):
-            return await self._read_revision_segment(file_row, coverage, args, storage)
+        if isinstance(coverage, dict) and coverage.get("parser") == "weknora-docreader-builtin":
+            if 'pdf_text_view' not in args and 'numeric_check' not in args:
+                return await self._read_revision_segment(file_row, coverage, args, storage)
+            from library.document_revisions._weknora_worker import MAX_PDF_BYTES
+
+            if isinstance(size, int) and size > MAX_PDF_BYTES:
+                return SegmentResult(error="Use the archived revision or verify the physical page in the PDF viewer; "
+                                           "this source is too large for a whole-file read.")
         if 'pdf_text_view' in args:
             if _file_was_ocr_indexed(file_row):
                 return SegmentResult(error='Use the default view for stored PDF OCR text.')

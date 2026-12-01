@@ -311,6 +311,7 @@ async def test_missing_endpoint_snapshot_requires_new_delivery_after_configurati
         yield None
 
     settings = SimpleNamespace(library_home=tmp_path, office_ingest_parser='weknora-builtin',
+                               pdf_ingest_sharding_enabled=False,
                                pdf_revision_paddle_ocr_enabled=True, pdf_revision_paddle_ocr_endpoint='',
                                pdf_revision_weknora_python=Path('python'), pdf_revision_weknora_source=Path('.'))
     monkeypatch.setattr(ingest, 'get_settings', lambda: settings)

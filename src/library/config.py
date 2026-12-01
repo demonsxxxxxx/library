@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     # Server-side opt-in: sends selected pages only to the configured OCR endpoint.
     pdf_revision_paddle_ocr_enabled: bool = False
     pdf_revision_paddle_ocr_endpoint: str = ""
+    # Background WeKnora ingest only; foreground recognition stays bounded separately.
+    pdf_ingest_sharding_enabled: bool = False
+    pdf_ingest_shard_max_bytes: int = Field(default=16 * 1024**2, gt=0, le=16 * 1024**2)
+    pdf_ingest_shard_max_pages: int = Field(default=200, ge=1, le=200)
+    pdf_ingest_source_max_bytes: int = Field(default=4 * 1024**3, gt=0, le=4 * 1024**3)
+    pdf_ingest_source_max_pages: int = Field(default=2500, ge=1, le=2500)
     office_ingest_parser: Literal["library", "docling-office", "anydoc", "weknora-builtin"] = "library"
     office_docling_formats: set[Literal["docx", "xlsx", "pptx"]] = Field(default_factory=lambda: {"docx", "xlsx", "pptx"})
     office_docling_python: str = ""
