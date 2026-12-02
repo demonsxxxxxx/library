@@ -64,7 +64,8 @@ def _fixture():
     image = io.BytesIO()
     Image.new('RGB', (4, 4), 'blue').save(image, format='PNG')
     blob = image.getvalue()
-    doc.add_paragraph('Retention figure:').add_run().add_picture(io.BytesIO(blob))
+    doc.add_picture(io.BytesIO(blob))
+    doc.add_paragraph('Figure 1: Figure identifier FI-301')
     middle = 'Padding not relevant. ' * 4100
     doc.add_paragraph(middle.rstrip())
     doc.add_paragraph('Late clause LC-101 must be retained.')
@@ -77,7 +78,7 @@ def _fixture():
     )
     replay = ('# Retention\n\n1. The acceptable interval is 14 days.[[1]](#footnote-1)\n\n'
               '# Intake\n\nInspect the record.\n\n# Release\n\nInspect the record.\n\n'
-              + table_md + 'Retention figure:![](image.png)\n\n' + middle.rstrip() + '\n\n'
+              + table_md + '![](image.png)\n\nFigure 1: Figure identifier FI-301\n\n' + middle.rstrip() + '\n\n'
               'Late clause LC-101 must be retained.\n\n1. Footnote exception WN-014 [↑](#footnote-ref-1)\n')
     return output.getvalue(), blob, replay
 
@@ -85,7 +86,6 @@ def _fixture():
 @pytest.fixture
 async def pilot(tmp_path, monkeypatch, request):
     import base64
-    from types import SimpleNamespace
 
     monkeypatch.setenv('LIBRARY_HOME', str(tmp_path))
     monkeypatch.setenv('WORD_REVISION_RECALL_ENABLED', 'true')
@@ -105,10 +105,7 @@ async def pilot(tmp_path, monkeypatch, request):
         'images': {'image.png': base64.b64encode(blob).decode()},
     })
 
-    async def image_ocr(assets, **_):
-        return {key: SimpleNamespace(text='Figure identifier FI-301', warnings=()) for key in assets}
-
-    monkeypatch.setattr(weknora_office, 'recognize_images', image_ocr)
+    monkeypatch.setattr(weknora_office, 'recognize_images', lambda *_a, **_kw: pytest.fail('Word must not call OCR'))
     parsed = await weknora_office.parse_weknora_office(
         data, document=document, filename='sample.docx', fmt='docx', python='', checkout='', before_send=None,
     )
@@ -469,8 +466,8 @@ async def test_word_pilot_fails_closed_and_rebuilds_existing_archive(pilot, monk
     assert not await _recall(db, ['UX-222'])
 
     for term, quote, locs in (
-        ('LC-101', 'Late clause LC-101 must be retained.', {'paragraph': 9}),
-        ('FI-301', 'Figure identifier FI-301', {'paragraph': 7}),
+        ('LC-101', 'Late clause LC-101 must be retained.', {'paragraph': 10}),
+        ('FI-301', 'Figure identifier FI-301', {'paragraph': 8}),
     ):
         hit, = await _recall(db, [term])
         read = (await _read(db, owner, [hit['revision_read']]))['results'][0]['reads'][0]

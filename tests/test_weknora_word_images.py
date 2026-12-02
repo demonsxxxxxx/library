@@ -2,6 +2,8 @@
 
 import base64
 import io
+import struct
+from zipfile import ZipFile
 from uuid import uuid4
 
 import pytest
@@ -11,7 +13,6 @@ from PIL import Image
 from library.document_revisions import weknora_office as office
 from library.document_revisions.archive import RevisionArchive, image_markdown, sha256
 from library.document_revisions.models import DocumentRef, OfficeLocator
-from library.document_revisions.paddle_ocr import OcrPage
 
 
 def _png(color):
@@ -24,6 +25,100 @@ def _save(doc):
     buffer = io.BytesIO()
     doc.save(buffer)
     return buffer.getvalue()
+
+
+def _with_emf(raw):
+    # A minimal EMF header + EOF record for opaque storage (never rendered).
+    emf = bytearray(108)
+    struct.pack_into('<II', emf, 0, 1, 88)
+    struct.pack_into('<iiiiiiii', emf, 8, 0, 0, 24, 24, 0, 0, 635, 635)
+    struct.pack_into('<IIII', emf, 40, 0x464D4520, 0x10000, len(emf), 2)
+    struct.pack_into('<IIIII', emf, 88, 14, 20, 0, 0, 20)
+    output = io.BytesIO()
+    with ZipFile(io.BytesIO(raw)) as source, ZipFile(output, 'w') as target:
+        for entry in source.infolist():
+            path, data = entry.filename, source.read(entry)
+            if path == 'word/media/image1.png':
+                path, data = 'word/media/image1.emf', emf
+            elif path == 'word/_rels/document.xml.rels':
+                data = data.replace(b'media/image1.png', b'media/image1.emf')
+            elif path == '[Content_Types].xml':
+                data = data.replace(b'</Types>', b'<Default Extension="emf" ContentType="image/x-emf"/></Types>')
+            target.writestr(path, data)
+    return output.getvalue(), bytes(emf)
+
+
+@pytest.mark.parametrize('export_emf', [False, True])
+async def test_word_figures_roundtrip_via_native_captions_without_ocr(tmp_path, monkeypatch, export_emf):
+    raster = _png('blue')
+    word = Document()
+    word.add_picture(io.BytesIO(_png('red')))
+    word.add_paragraph('图 2.3-6 对比图')
+    word.add_picture(io.BytesIO(raster))
+    word.add_paragraph('图 2.3-7 栅格图')
+    data, emf = _with_emf(_save(word))
+
+    monkeypatch.setattr(office, 'recognize_images', lambda *_a, **_kw: pytest.fail('Word images must not reach OCR'))
+    markdown = '图 2.3-6 对比图\n\n图 2.3-7 栅格图'
+    images = {}
+    if export_emf:
+        markdown = '![](vector.emf)\n\n' + markdown.replace('图 2.3-7', '![](raster.png)\n\n图 2.3-7')
+        images = {'vector.emf': emf, 'raster.png': raster}
+    parsed = await _parse(data, markdown, images, monkeypatch, paddle=True)
+    store = RevisionArchive(tmp_path)
+    ref = parsed.publish(store)
+    rev = store.read(ref, allowed={ref})
+    image, = [x for x in rev.source_map if x.kind == 'image' and x.asset_ids == (sha256(emf),)]
+    hit, = rev.find_literal('图 2.3-6 对比图').hits
+    assert hit.figure.source_map_id == image.source_map_id
+    assert hit.locator.paragraph == 2 and hit.figure.locator.paragraph == 1
+    assert image.content_end <= hit.content_range[0]
+    assert rev.content[image.content_start:image.content_end] == image_markdown(sha256(emf), attachment=True)
+    assert store.read_asset(ref, sha256(emf), allowed={ref}) == emf
+    assert not any(r.kind == 'ocr' for r in rev.source_map)
+    assert rev.manifest.parser.ocr_backend is None
+    assert 'images_not_transcribed' not in rev.manifest.coverage.warnings
+    raster_hit, = rev.find_literal('图 2.3-7 栅格图').hits
+    assert raster_hit.locator.paragraph == 4 and raster_hit.figure.locator.paragraph == 3
+    assert raster_hit.figure.asset_id == sha256(raster)
+    assert store.read_asset(ref, raster_hit.figure.asset_id, allowed={ref}) == raster
+
+
+async def test_ambiguous_word_caption_keeps_emf_without_calling_ocr(tmp_path, monkeypatch):
+    from library.api import routes_word_evidence as api
+    from starlette.responses import Response
+
+    word = Document()
+    word.add_picture(io.BytesIO(_png('red')))
+    caption = '图 7 图件说明'
+    word.add_paragraph(caption)
+    data, emf = _with_emf(_save(word))
+    monkeypatch.setattr(office, 'recognize_images', lambda *_a, **_kw: pytest.fail('EMF must not reach OCR'))
+    parsed = await _parse(data, caption + '\n\n' + caption, {}, monkeypatch, paddle=True)
+    assert not any(row.figure_map_id for row in parsed.rows)
+    assert len(parsed.inventory) == 1 and not any(row.kind == 'ocr' for row in parsed.rows)
+    assert 'word_image_not_placed_inline' in parsed.coverage.warnings
+
+    parsed = await _parse(data, caption, {}, monkeypatch, paddle=True)
+    store = RevisionArchive(tmp_path)
+    ref = parsed.publish(store)
+    rev = store.read(ref, allowed={ref})
+    hit, = rev.find_literal(caption).hits
+
+    async def verified_source(db, entry_id, rid, map_id):
+        from library.document_revisions.word_evidence import resolve_word_evidence
+
+        assert entry_id == ref.document.entry_id and rid == ref.revision_id
+        return store, rev, resolve_word_evidence(rev, map_id)
+
+    monkeypatch.setattr(api, '_source', verified_source)
+    view = await api.view(ref.document.entry_id, ref.revision_id, hit.source_map_id, Response(), None)
+    assert view['figure']['download_name'] == f'{sha256(emf)}.emf'
+    download = await api.figure(ref.document.entry_id, ref.revision_id, hit.source_map_id, None)
+    assert download.body == emf
+    assert download.headers['content-disposition'] == f'attachment; filename="{sha256(emf)}.emf"'
+    assert download.headers['content-type'] == 'image/emf'
+    assert download.headers['x-content-type-options'] == 'nosniff'
 
 
 async def _parse(doc, markdown, images, monkeypatch, *, paddle=False):
@@ -101,12 +196,8 @@ async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatc
                     content='Body figure ![](images/a.png)',
                     images={'images/a.png': base64.b64encode(shared).decode()})
 
-    async def recognize(assets, *, before_send):
-        assert assets == {sha256(shared): shared}
-        return {sha256(shared): OcrPage(text='Body figure OCR')}
-
     monkeypatch.setattr(office, 'run_worker', worker)
-    monkeypatch.setattr(office, 'recognize_images', recognize)
+    monkeypatch.setattr(office, 'recognize_images', lambda *_a, **_kw: pytest.fail('Word images must not reach OCR'))
     parsed = await office.parse_weknora_office(original, document=ref, filename='fixture.docx', fmt='docx',
                                                python='', checkout='', before_send=None)
     archive = RevisionArchive(tmp_path)
@@ -117,8 +208,8 @@ async def test_skip_header_footer_before_conversion_and_ocr(tmp_path, monkeypatc
     assert revision.manifest.coverage.image_count == 1
     assert {r.locator.word_part for r in revision.source_map if r.locator.word_part} == {'word/footnotes.xml'}
     assert 'H-071' not in revision.content and 'F-031' not in revision.content
-    hit, = revision.find_literal('Body figure OCR').hits
-    assert hit.figure.locator.paragraph == 1
+    figure, = [row for row in revision.source_map if row.kind == 'image']
+    assert figure.locator.paragraph == 1 and figure.asset_ids == (sha256(shared),)
     note_hit, = revision.find_literal('Footnote retained').hits
     assert note_hit.locator.footnote_id == 7
     assert Document(io.BytesIO(original)).sections[0].header.paragraphs[0].text == 'Header version H-071'
@@ -213,18 +304,14 @@ async def test_word_image_in_table_keeps_structure_and_adjacent_cell_mappings(tm
     assert revision.find_literal('Right cell').hits[0].locator.column == 2
 
 
-async def test_repeated_inline_asset_keeps_two_occurrences_and_ocr_points_at_each(tmp_path, monkeypatch):
+async def test_repeated_inline_asset_keeps_two_occurrences_without_ocr(tmp_path, monkeypatch):
     image = _png('green')
     asset_id = sha256(image)
     doc = Document()
     for text in ('First figure ', 'Second figure '):
         doc.add_paragraph(text).add_run().add_picture(io.BytesIO(image))
 
-    async def recognize(assets, *, before_send):
-        assert assets == {asset_id: image}
-        return {asset_id: OcrPage(text='Text from both copies')}
-
-    monkeypatch.setattr(office, 'recognize_images', recognize)
+    monkeypatch.setattr(office, 'recognize_images', lambda *_a, **_kw: pytest.fail('Word images must not reach OCR'))
     text = 'First figure ![](images/a.png)\n\nSecond figure ![](images/b.png)'
     parsed = await _parse(_save(doc), text, {'images/a.png': image, 'images/b.png': image},
                           monkeypatch, paddle=True)
@@ -234,10 +321,24 @@ async def test_repeated_inline_asset_keeps_two_occurrences_and_ocr_points_at_eac
     assert len(revision.manifest.assets) == 1
     figures = [row for row in revision.source_map if row.kind == 'image']
     assert [figure.locator.paragraph for figure in figures] == [1, 2]
-    hits = revision.find_literal('Text from both copies').hits
-    assert len(hits) == 2
-    assert [hit.figure.source_map_id for hit in hits] == [figure.source_map_id for figure in figures]
-    assert revision.content.index('Text from both copies') > figures[-1].content_end
+    assert all(figure.asset_ids == (asset_id,) for figure in figures)
+    assert not any(row.kind == 'ocr' for row in revision.source_map)
+
+
+async def test_legacy_word_ocr_archive_still_resolves_image(tmp_path, monkeypatch):
+    image = _png('green')
+    doc = Document()
+    doc.add_paragraph('Original figure ').add_run().add_picture(io.BytesIO(image))
+    parsed = await _parse(_save(doc), 'Original figure ![](a.png)', {'a.png': image}, monkeypatch)
+    figure, = [row for row in parsed.rows if row.kind == 'image']
+    parsed.add('\n\n', figure.locator)
+    parsed.add('Archived OCR text', figure.locator, 'ocr', asset=sha256(image), figure_map_id=figure.source_map_id)
+    parsed.parser_stamp = parsed.parser_stamp.model_copy(update={'ocr_backend': 'paddle-layout-v1', 'route': 'mixed'})
+    archive = RevisionArchive(tmp_path)
+    ref = parsed.publish(archive)
+    hit, = archive.read(ref, allowed={ref}).find_literal('Archived OCR text').hits
+    assert hit.figure.source_map_id == figure.source_map_id
+    assert archive.read_asset(ref, hit.figure.asset_id, allowed={ref}) == image
 
 
 async def test_output_only_duplicate_images_do_not_claim_original_position(monkeypatch):
@@ -281,5 +382,6 @@ async def test_image_only_docx_does_not_treat_markdown_or_appendix_as_native(tex
     doc = Document()
     doc.add_picture(io.BytesIO(image))
     exports = {'images/a.png': image} if export else {}
+    monkeypatch.setattr(office, 'recognize_images', lambda *_a, **_kw: pytest.fail('Word images must not reach OCR'))
     with pytest.raises(ValueError, match='no readable Office text'):
-        await _parse(_save(doc), text, exports, monkeypatch)
+        await _parse(_save(doc), text, exports, monkeypatch, paddle=True)

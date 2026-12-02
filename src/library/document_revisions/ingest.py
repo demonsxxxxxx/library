@@ -26,7 +26,7 @@ from .sharded_ingest import (
     publish_shards, stage_original,
 )
 from .weknora import WeKnoraBuiltin, project_pages
-from .weknora_office import PARSER_NAME as W_OFFICE, parse_weknora_office
+from .weknora_office import PARSER_NAME as W_OFFICE, office_ocr_enabled, parse_weknora_office
 
 
 @asynccontextmanager
@@ -161,7 +161,8 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
     data = bytes(buffer)
     filename = ctx.display_name or format
     weknora_office = use_office and settings.office_ingest_parser == "weknora-builtin"
-    paddle_enabled = (use_weknora or weknora_office) and settings.pdf_revision_paddle_ocr_enabled
+    paddle_enabled = (settings.pdf_revision_paddle_ocr_enabled if use_weknora else
+                      office_ocr_enabled(format, settings.pdf_revision_paddle_ocr_enabled) if weknora_office else False)
     parser_name = (W_OFFICE if weknora_office else settings.office_ingest_parser if use_office else
                    "weknora-docreader-builtin" if use_weknora else "library-native")
 

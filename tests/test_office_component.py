@@ -78,8 +78,10 @@ async def test_office_upload_with_pinned_worker(tmp_path, monkeypatch, fmt, pars
         if retry and len(queries) == 1:
             raise RuntimeError("summary interrupted")
         assert "OfficeAnchor" in body and coverage["parser"]==parser
-        if weknora:
+        if weknora and fmt != "docx":
             assert coverage["ocr_backend"] == "paddle-layout-v1"
+        else:
+            assert "ocr_backend" not in coverage
         return PipelineResult("test", {"coverage":coverage}, kind, None, None, None)
     monkeypatch.setattr(_text_indexer,"index_extracted_text",index)
     for cls in (DocxPipeline, SpreadsheetPipeline, PptxPipeline):
@@ -114,8 +116,7 @@ async def test_office_upload_with_pinned_worker(tmp_path, monkeypatch, fmt, pars
                 assert archive.versions(doc) == [first] and queries[0] == queries[1]
             ref,=archive.versions(doc)
             rev=archive.read(ref,allowed={ref})
-            if weknora:
-                assert rev.manifest.parser.ocr_backend == "paddle-layout-v1"
+            assert rev.manifest.parser.ocr_backend == ("paddle-layout-v1" if weknora and fmt != "docx" else None)
             hits=rev.find_literal("OfficeAnchor").hits
             if fmt=="xlsx" and anydoc:
                 assert len(hits)==2 and all(h.locator.cell is None for h in hits)

@@ -39,3 +39,15 @@ size rather than those of the parser copy. A version number or document code
 written only in a header or footer can still be read in the original Word
 file, but it is not searchable through the new parse. Existing revisions
 remain unchanged, including revisions already published by a retrying delivery.
+
+The Word parser preserves pictures without sending them to OCR, even when
+PaddleOCR is enabled for PDF or other Office formats. When a unique native
+figure caption immediately follows a body paragraph containing a single
+supported picture, the caption links to that specific figure occurrence.
+The Word evidence viewer displays supported raster pictures and offers the
+original EMF as a download without rasterizing it. If the caption cannot be
+linked reliably, the figure is preserved without guessing a caption. Already
+published archives are not modified; a new revision requires reprocessing.
+An image-only Word document without readable text is not indexed. Once a
+revision with EMF or native caption links has been published, keep a compatible
+archive reader when rolling back.

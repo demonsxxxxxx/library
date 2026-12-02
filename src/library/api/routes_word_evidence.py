@@ -11,6 +11,7 @@ from library.config import get_settings
 from library.db.session import get_session
 from library.document_revisions.archive import RevisionArchive
 from library.document_revisions.evidence_ids import WORD_EVIDENCE_ID_PATTERN
+from library.document_revisions.models import EMF_MIME
 from library.document_revisions.passages import active_ref
 from library.document_revisions.word_evidence import resolve_word_evidence
 from library.repositories.entries import ACTIVE_LIFECYCLES, get_live_with_file
@@ -61,6 +62,13 @@ async def view(entry_id: str, rid: UUID4, map_id: MapId, response: Response, db:
         a, b = end, end
     response.headers.update(_NO_CACHE)
     locator = item.locator.model_dump(exclude_none=True)
+    figure = rev.figure_link(item.row) if item.row is not None else None
+    figure_data = None
+    if figure is not None:
+        figure_data = figure.model_dump()
+        asset = next(a for a in rev.manifest.assets if a.asset_id == figure.asset_id)
+        if asset.mime == EMF_MIME:
+            figure_data["download_name"] = asset.filename
     return {
         "revision_id": rid,
         "source_map_id": item.evidence_id,
@@ -70,7 +78,7 @@ async def view(entry_id: str, rid: UUID4, map_id: MapId, response: Response, db:
         "before": item.text[start:a],
         "quote": quote,
         "after": item.text[b:end],
-        "figure": rev.figure_link(item.row) if item.row is not None else None,
+        "figure": figure_data,
     }
 
 
@@ -85,5 +93,8 @@ async def figure(entry_id: str, rid: UUID4, map_id: MapId, db: Db):
         data = await to_thread.run_sync(lambda: archive.read_asset(ref, link.asset_id, allowed={ref}))
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(404, "Word figure cannot be verified") from exc
-    mime = next(a.mime for a in rev.manifest.assets if a.asset_id == link.asset_id)
-    return Response(data, media_type=mime, headers={**_NO_CACHE, "X-Content-Type-Options": "nosniff"})
+    asset = next(a for a in rev.manifest.assets if a.asset_id == link.asset_id)
+    headers = {**_NO_CACHE, "X-Content-Type-Options": "nosniff"}
+    if asset.mime == EMF_MIME:
+        headers["Content-Disposition"] = f'attachment; filename="{asset.filename}"'
+    return Response(data, media_type=asset.mime, headers=headers)

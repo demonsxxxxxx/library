@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import struct
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import PurePath
@@ -21,7 +22,7 @@ from library.pipelines.pdf_text import _extract_page_text
 
 from .archive import RevisionArchive, archive_status, image_markdown, sha256
 from .models import (
-    Asset, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, Manifest, PageCoverage,
+    EMF_MIME, Asset, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, Manifest, PageCoverage,
     ParserStamp, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, SourceVersion, TableData, TableRef, XlsxInput,
 )
 from .table_data import Cell, TableGrid
@@ -70,6 +71,20 @@ class ParsedDocument:
             return None
         self.assets[asset_id] = blob
         self.inventory[asset_id] = asset
+        return asset_id
+
+    def store_word_emf(self, blob):
+        """Keep linked Word EMF bytes as an opaque attachment, never as OCR input."""
+        if self.format != "docx" or len(blob) < 88 or blob[40:44] != b" EMF":
+            return None
+        kind, header_size = struct.unpack_from("<II", blob)
+        version, total, records = struct.unpack_from("<III", blob, 44)
+        if (kind != 1 or version != 0x10000 or not 88 <= header_size < total == len(blob)
+                or header_size % 4 or records < 2):
+            return None
+        asset_id = sha256(blob)
+        self.assets[asset_id] = blob
+        self.inventory[asset_id] = Asset(asset_id=asset_id, mime=EMF_MIME, size_bytes=len(blob))
         return asset_id
 
     def image(self, blob, locator):

@@ -169,9 +169,12 @@ class TableRef(_Record):
     sha256: Digest
 
 
+EMF_MIME = "image/emf"
+
+
 class Asset(_Record):
     asset_id: Digest  # SHA-256 of the archived bytes; provenance is in the source map.
-    mime: Literal["image/jpeg", "image/png", "image/gif", "image/tiff", "image/webp", "image/bmp"] = "image/jpeg"
+    mime: Literal["image/jpeg", "image/png", "image/gif", "image/tiff", "image/webp", "image/bmp", "image/emf"] = "image/jpeg"
     size_bytes: Annotated[int, Field(gt=0)]
 
     @property
@@ -244,7 +247,7 @@ class SourceMapRow(_Record):
     locator: PdfLocator | DocxLocator | OfficeLocator
     table_id: TableId | None = None
     asset_ids: tuple[Digest, ...] = ()
-    figure_map_id: MapId | None = None  # OCR caption -> image occurrence in this revision.
+    figure_map_id: MapId | None = None  # OCR or verified native Word caption -> image occurrence.
 
     def archive_json(self) -> str:
         # Keep rows without links compatible with the earlier archive reader.

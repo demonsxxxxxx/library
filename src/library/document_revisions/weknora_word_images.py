@@ -6,8 +6,9 @@ import re
 from collections import Counter, defaultdict, deque
 from zipfile import ZipFile
 
-from .anydoc import map_md
+from .anydoc import _paragraph_value, map_md
 from .archive import image_markdown, sha256
+from .models import EMF_MIME
 
 _IMAGE = re.compile(
     r'''!\[(?:\\[^\r\n]|[^\\\]\r\n])*\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))'''
@@ -17,6 +18,7 @@ _IMAGE = re.compile(
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
 _BACKTICKS = re.compile(r"`+")
 _APPENDIX = "\n\n<!-- 未定位到正文的图片 -->\n\n"
+_CAPTION = re.compile(r"\s*(?:图\s*|fig(?:ure)?\.?\s+)[0-9]+(?:[.\-–][0-9]+)*(?:\s+|[:：、]\s*)\S", re.I)
 
 
 def _escaped(line, start):
@@ -74,12 +76,21 @@ def project_word_images(result, source, data, content, exports):
                 originals[path] = (sha256(raw), raw)
     by_asset = defaultdict(Counter)
     unlocated = set(originals)
+    word_emf = set()
     for path, locator in source.images:
         if path in originals:
             unlocated.discard(path)
             by_asset[originals[path][0]][locator] += 1
+            if path.lower().endswith('.emf'):
+                word_emf.add(originals[path][0])
     for path in sorted(unlocated):
         by_asset[originals[path][0]][source.document] += 1
+
+    def store(raw, asset_id=None):
+        if raw[:4] == b"\x01\x00\x00\x00" and raw[40:44] == b" EMF":
+            asset_id = asset_id or sha256(raw)
+            return result.store_word_emf(raw) if asset_id in word_emf else None
+        return result.store_image(raw)
 
     export_ids = {}
     for path, encoded in exports.items():
@@ -88,7 +99,7 @@ def project_word_images(result, source, data, content, exports):
         except (ValueError, TypeError):
             source.warnings.add("docreader_image_invalid")
             continue
-        asset_id = result.store_image(raw)
+        asset_id = store(raw)
         if asset_id is None:
             source.warnings.add("unsupported_media_kept_in_original")
         else:
@@ -111,16 +122,25 @@ def project_word_images(result, source, data, content, exports):
         else:
             source.warnings.add("docreader_image_reference_unresolved")
     plain.append(content[cursor:])
+    plain_text = "".join(plain)
+    caption_counts = Counter()
+    if source.word_figure_captions:
+        caption_counts.update(
+            value for line in plain_text.splitlines() if _CAPTION.match(value := _paragraph_value(line))
+        )
     counts = Counter(asset_id for _, asset_id in events)
     original_counts = {asset_id: sum(locators.values()) for asset_id, locators in by_asset.items()}
     placed = defaultdict(Counter)
+    occurrence_ids = {}
     used_assets = set()
     pos = 0
     last_context = source.document
 
     def place(asset_id, locator):
-        result.add(image_markdown(asset_id), locator, "image", asset=asset_id)
+        attachment = result.inventory[asset_id].mime == EMF_MIME
+        result.add(image_markdown(asset_id, attachment=attachment), locator, "image", asset=asset_id)
         placed[asset_id][locator] += 1
+        occurrence_ids[asset_id, locator] = result.rows[-1].source_map_id
         used_assets.add(asset_id)
 
     def inline(asset_id, context):
@@ -133,6 +153,13 @@ def project_word_images(result, source, data, content, exports):
                 verified = context
         if verified is None or verified == source.document:
             source.warnings.add("image_occurrence_not_verified")
+        if result.inventory[asset_id].mime == EMF_MIME:
+            # The source-linked attachment is retained below even if the
+            # converter repeats it or has no independently verified position.
+            if verified is None or verified == source.document:
+                return
+        if verified is not None and verified != source.document and placed[asset_id][verified] >= candidates[verified]:
+            return
         place(asset_id, verified or source.document)
 
     def emit(text, locator):
@@ -146,12 +173,28 @@ def project_word_images(result, source, data, content, exports):
             context = last_context if offset == 0 and locator == source.document and text.startswith("|") else locator
             inline(asset_id, context)
             index = offset
-        result.add(text[index:], locator)
+        remaining = text[index:]
+        caption_link = None
+        # Require an independently mapped native caption and a single picture in
+        # the immediately preceding body paragraph of the original OOXML.
+        linked = source.word_figure_captions.get(locator)
+        if linked and _CAPTION.match(value := _paragraph_value(remaining)) and caption_counts[value] == 1:
+            path, figure_loc = linked
+            candidate = originals.get(path)
+            if candidate:
+                asset_id, raw = candidate
+                if by_asset[asset_id][figure_loc] == 1 and store(raw, asset_id):
+                    caption_link = occurrence_ids.get((asset_id, figure_loc))
+                    if caption_link is None:
+                        place(asset_id, figure_loc)
+                        caption_link = occurrence_ids[asset_id, figure_loc]
+                        result.add('\n\n', source.document)
+        result.add(remaining, locator, figure_map_id=caption_link)
         pos = end
         if text:
             last_context = source.document if text.endswith(("\n", "\r")) else locator
 
-    map_md(result, "".join(plain), source, emit=emit)
+    map_md(result, plain_text, source, emit=emit)
     for _, asset_id in events:
         inline(asset_id, last_context)
 
@@ -170,7 +213,7 @@ def project_word_images(result, source, data, content, exports):
         if placed[asset_id][source.document]:
             continue
         for locator, remaining in (expected - placed[asset_id]).items():
-            if result.store_image(raw) is None:
+            if store(raw, asset_id) is None:
                 source.warnings.add("unsupported_media_kept_in_original")
                 break
             source.warnings.add("word_image_not_placed_inline")
