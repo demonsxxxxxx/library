@@ -50,6 +50,7 @@ class Original:
         self.word_grids = {}
         self.word_rows = {}
         self.images = []
+        self.word_figure_captions = {}
         self.sheet_values = {} if record_sheet_values else None
         self.slide_count = 0
         self.warnings = set()
@@ -119,6 +120,8 @@ class Original:
         from library.pipelines.docx import _embedded_image_rids
 
         doc = Document(io.BytesIO(data))
+        paragraphs = doc.paragraphs
+        paragraph_ids = {para._p: i for i, para in enumerate(paragraphs, 1)}
         if self.locate_textboxes:
             self._word_textboxes(doc.element.body)
         def pictures(el, loc):
@@ -126,7 +129,7 @@ class Original:
                 part = doc.part.related_parts.get(rid)
                 if part is not None:
                     self.images.append((str(part.partname).lstrip("/"), loc))
-        for i, para in enumerate(doc.paragraphs, 1):
+        for i, para in enumerate(paragraphs, 1):
             self.budget()
             loc = self.loc(paragraph=i)
             self.unique(self.text, self.word_text(para._p, loc), loc)
@@ -135,7 +138,11 @@ class Original:
                         and para.style._element.xpath('./w:pPr/w:numPr/w:numId[@w:val!="0"]'))):
                 self.word_list_paragraphs.add(loc)
             if self.word_image_locations:
+                start = len(self.images)
                 self._word_pictures(doc.part, para._p, loc)
+                following = paragraph_ids.get(para._p.getnext())
+                if following and len(self.images) == start + 1:
+                    self.word_figure_captions[self.loc(paragraph=following)] = self.images[start]
             else:
                 pictures(para._p, loc)
         grid_budget = 500_000

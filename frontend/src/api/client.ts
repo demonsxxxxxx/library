@@ -234,7 +234,7 @@ export interface WordEvidence {
   before: string;
   quote: string | null;
   after: string;
-  figure: { source_map_id: string } | null;
+  figure: { source_map_id: string; download_name?: string | null } | null;
 }
 
 function wordEvidencePath(id: string, revisionId: string, mapId: string) {

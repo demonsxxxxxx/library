@@ -226,6 +226,11 @@ def _project(data, document, filename, fmt, out, *, original_size, input_sha):
     return result, source.warnings
 
 
+def office_ocr_enabled(fmt, paddle):
+    # Word pictures are evidence, not an input to OCR. Keep the existing policy for other Office formats.
+    return fmt != "docx" and paddle
+
+
 async def parse_weknora_office(data, *, document, filename, fmt, python, checkout, before_send, paddle=True):
     import asyncio
 
@@ -244,7 +249,8 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
         native = has_word_text(result)
     else:
         native = any(r.kind == "native" and part.strip() for r, part in zip(result.rows, result.fragments, strict=True))
-    if paddle and result.assets:
+    use_paddle = office_ocr_enabled(fmt, paddle)
+    if use_paddle and result.assets:
         reports = await recognize_images(result.assets, before_send=before_send)
         for row in list(result.rows):
             if row.kind != "image":
@@ -254,17 +260,17 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
             if report.text:
                 warnings.add("paddle_ocr_needs_review")
                 result.add("\n\n", row.locator)
-                result.add(report.text, row.locator, "ocr", asset=row.asset_ids[0],
-                           figure_map_id=row.source_map_id if fmt == "docx" else None)
-    elif result.assets:
+                result.add(report.text, row.locator, "ocr", asset=row.asset_ids[0])
+    elif fmt != "docx" and result.assets:
         warnings.add("images_not_transcribed")
     has_ocr = any(r.kind == "ocr" for r in result.rows)
     if not (native or has_ocr):
         raise ValueError("docreader produced no readable Office text")
-    backend = BACKEND if paddle else None
+    backend = BACKEND if use_paddle else None
     config = [fmt, out["versions"], backend]
     if fmt == "docx":
-        config.extend(("inline-images-v1", "original-table-grids-v1", "word-footnotes-no-headers-footers-v2"))
+        config.extend(("inline-images-v1", "original-table-grids-v1", "word-footnotes-no-headers-footers-v2",
+                       "word-original-figure-captions-no-ocr-v1"))
     result.parser_stamp = ParserStamp(name=PARSER_NAME, version=WEKNORA_COMMIT, ocr_backend=backend,
         route="mixed" if native and has_ocr else "ocr" if has_ocr else "text",
         config_digest=sha256(json.dumps(config, sort_keys=True).encode()))

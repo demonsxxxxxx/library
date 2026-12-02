@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { authHeaders, fileEntries, type WordEvidence } from "@/api/client";
+import { authHeaders, fileEntries, maybeAuthDownload, type WordEvidence } from "@/api/client";
 import { useI18n } from "@/lib/i18n";
 
 import type { ViewerLocator } from "../FileViewer";
@@ -28,7 +28,7 @@ export function WordEvidenceView({ entryId, locator, onOpenOriginal }: {
     void fileEntries.wordEvidence(entryId, revisionId, sourceMapId, sourceRange, signal).then(async (data) => {
       if (signal.aborted) return;
       setEvidence(data);
-      if (!data.figure) return;
+      if (!data.figure || data.figure.download_name) return;
       try {
         const r = await fetch(fileEntries.wordFigureUrl(entryId, revisionId, sourceMapId), {
           signal, headers: authHeaders(),
@@ -88,6 +88,14 @@ export function WordEvidenceView({ entryId, locator, onOpenOriginal }: {
               {evidence.quote !== null && <mark ref={quoteRef} className="rounded-sm bg-amber-200 text-slate-950">{evidence.quote}</mark>}
               {evidence.after}
             </blockquote>
+            {evidence.figure?.download_name && revisionId && sourceMapId && (
+              <a className="mt-4 inline-block text-sm text-accent hover:underline"
+                href={fileEntries.wordFigureUrl(entryId, revisionId, sourceMapId)}
+                download={evidence.figure.download_name}
+                onClick={(e) => maybeAuthDownload(e, e.currentTarget.href, evidence.figure?.download_name ?? undefined)}>
+                {t.viewer.wordFigureDownload}
+              </a>
+            )}
             {image && <img className="mt-4 max-h-[60vh] max-w-full object-contain" src={image} alt={t.viewer.wordEvidenceFigure} />}
             {imageFailed && <p role="status" className="mt-3 text-sm text-fg-muted">{t.viewer.wordFigureUnavailable}</p>}
           </>

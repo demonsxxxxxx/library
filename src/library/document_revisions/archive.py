@@ -15,7 +15,7 @@ from uuid import UUID
 
 from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, Layout, under_figure
 from .models import (
-    Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, EvidenceHit, FigureLink, LiteralResult,
+    EMF_MIME, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, EvidenceHit, FigureLink, LiteralResult,
     Manifest, OfficeLocator, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, Status, TableData,
 )
 
@@ -44,7 +44,9 @@ def archive_status(coverage: Coverage | DocumentCoverage) -> Status:
     return "partial" if coverage.failed or coverage.partial else "parsed"
 
 
-def image_markdown(asset_id: str) -> str:
+def image_markdown(asset_id: str, *, attachment: bool = False) -> str:
+    if attachment:
+        return f"[EMF original]({ASSET_SCHEME}{asset_id})"
     return f"![PDF image]({ASSET_SCHEME}{asset_id})"
 
 
@@ -329,6 +331,10 @@ def _validate_projection(revision: Revision) -> None:
     m, body, rows = revision.manifest, revision.content, revision.source_map
     c = m.coverage
     asset_ids = {asset.asset_id for asset in m.assets}
+    if any(asset.mime == EMF_MIME for asset in m.assets) and not (
+        isinstance(m.input, DocxInput) and m.parser.name == "weknora-office-builtin"
+    ):
+        raise ValueError("EMF attachments require a WeKnora Word revision")
     if len(asset_ids) != len(m.assets) or c.image_count != len(asset_ids):
         raise ValueError("invalid asset inventory")
     if isinstance(m.input, PdfInput) == isinstance(c, DocumentCoverage):
@@ -419,6 +425,8 @@ def _validate_word(rev: Revision, c: DocumentCoverage, asset_ids: set[str]) -> N
     ocr_sources = set()
     image_rows = {}
     bound_figures = set()
+    captioned_figures = set()
+    emf_assets = {asset.asset_id for asset in rev.manifest.assets if asset.mime == EMF_MIME}
     # Builtin Word grids describe the original physical table, not GFM slots.
     original_grids = {}
     if rev.manifest.parser.name == "weknora-office-builtin" and isinstance(rev.manifest.input, DocxInput):
@@ -445,11 +453,11 @@ def _validate_word(rev: Revision, c: DocumentCoverage, asset_ids: set[str]) -> N
         if isinstance(loc, OfficeLocator) and loc.row is not None and (grid := original_grids.get(loc.table)):
             if loc.row > grid.rows or loc.column > grid.cols:
                 raise ValueError("Word cell location outside original grid")
-        if row.figure_map_id is not None and row.kind != "ocr":
+        if row.figure_map_id is not None and row.kind not in {"native", "ocr"}:
             raise ValueError("invalid Office figure link")
         if row.kind == "image":
             if (len(row.asset_ids) != 1 or row.table_id is not None
-                    or fragment != image_markdown(row.asset_ids[0])):
+                    or fragment != image_markdown(row.asset_ids[0], attachment=row.asset_ids[0] in emf_assets)):
                 raise ValueError("invalid DOCX image reference")
             mapped_assets.update(row.asset_ids)
             occurrences.add((loc, row.asset_ids[0]))
@@ -457,7 +465,7 @@ def _validate_word(rev: Revision, c: DocumentCoverage, asset_ids: set[str]) -> N
         elif row.kind == "ocr":
             if (rev.manifest.parser.name != "weknora-office-builtin" or not rev.manifest.parser.ocr_backend
                     or rev.manifest.status != "partial" or len(row.asset_ids) != 1 or row.table_id is not None
-                    or not fragment.strip()):
+                    or row.asset_ids[0] in emf_assets or not fragment.strip()):
                 raise ValueError("invalid Office OCR source")
             ocr_sources.add((loc, row.asset_ids[0]))
             if row.figure_map_id is not None:
@@ -471,6 +479,15 @@ def _validate_word(rev: Revision, c: DocumentCoverage, asset_ids: set[str]) -> N
             mapped_tables.add(row.table_id)
         elif row.kind != "native" or row.asset_ids or row.table_id is not None:
             raise ValueError("invalid DOCX content reference")
+        elif row.figure_map_id is not None:
+            target = image_rows.get(row.figure_map_id)
+            if (rev.manifest.parser.name != "weknora-office-builtin" or not isinstance(rev.manifest.input, DocxInput)
+                    or target is None or row.figure_map_id in captioned_figures
+                    or not isinstance(loc, OfficeLocator) or loc.paragraph is None
+                    or not isinstance(target.locator, OfficeLocator) or target.locator.paragraph != loc.paragraph - 1
+                    or not fragment.strip()):
+                raise ValueError("invalid native Word figure caption link")
+            captioned_figures.add(row.figure_map_id)
         if row.kind != "image" and ASSET_SCHEME in fragment.lower():
             raise ValueError("reserved asset URI in DOCX source text")
         cursor = b

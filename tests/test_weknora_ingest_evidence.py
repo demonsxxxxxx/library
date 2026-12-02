@@ -276,24 +276,25 @@ async def test_archived_pdf_labels_and_vision_do_not_bypass_original_size_or_pro
     assert source.reads == 0
 
 
-@pytest.mark.parametrize('office', [False, True])
-async def test_missing_endpoint_snapshot_requires_new_delivery_after_configuration(tmp_path, monkeypatch, office):
-    fmt = 'docx' if office else 'pdf'
+@pytest.mark.parametrize('fmt', ['pdf', 'pptx', 'docx'])
+async def test_ocr_configuration_respects_format_on_delivery_retry(tmp_path, monkeypatch, fmt):
+    office = fmt != 'pdf'
     data, doc, ctx = _source(fmt)
     archive = RevisionArchive(tmp_path)
     if office:
         from library.document_revisions.models import DocumentCoverage, OfficeLocator, ParserStamp
 
-        def parsed(warnings):
-            result = ParsedDocument(doc, 'fixture.docx', len(data), fmt)
-            result.add('Native paragraph', OfficeLocator(format=fmt, paragraph=1))
+        def parsed(warnings, *, backend=BACKEND):
+            result = ParsedDocument(doc, f'fixture.{fmt}', len(data), fmt)
+            result.add('Native paragraph', OfficeLocator(format=fmt, **({'paragraph': 1} if fmt == 'docx' else {'slide': 1})))
             result.parser_stamp = ParserStamp(route='text', name=ingest.W_OFFICE, version=WEKNORA_COMMIT,
-                                              config_digest='0' * 64, ocr_backend=BACKEND)
+                                              config_digest='0' * 64, ocr_backend=backend)
             result.coverage = DocumentCoverage(processed=1, partial=(1,), image_count=0, warnings=warnings)
             return result
 
         stale = parsed(('paddle_ocr_endpoint_not_configured',)).publish(archive, delivery_id='stale')
-        parser = AsyncMock(side_effect=lambda *a, **k: parsed(('document_completeness_not_certified',)))
+        parser = AsyncMock(side_effect=lambda *a, **k: parsed(('document_completeness_not_certified',),
+                                                            backend=BACKEND if k['paddle'] else None))
         monkeypatch.setattr(ingest, 'parse_weknora_office', parser)
     else:
         stale = _build(tmp_path, data, doc, {1: OcrPage(warnings=('paddle_ocr_endpoint_not_configured',))},
@@ -326,7 +327,8 @@ async def test_missing_endpoint_snapshot_requires_new_delivery_after_configurati
         return await ingest.archive_delivery(ctx, doc.entry_id, fmt, Original(), task,
                                              use_weknora=not office, use_office=office)
 
-    assert await deliver('stale') == stale
+    if fmt != 'docx':
+        assert await deliver('stale') == stale
     settings.pdf_revision_paddle_ocr_endpoint = 'https://ocr.invalid/layout'
     with pytest.raises(ValueError, match='start a new task'):
         await deliver('stale')
@@ -335,3 +337,6 @@ async def test_missing_endpoint_snapshot_requires_new_delivery_after_configurati
     refreshed = await deliver('fresh')
     assert refreshed != stale and await deliver('fresh') == refreshed
     parser.assert_awaited_once()
+    if fmt == 'docx':
+        assert parser.await_args.kwargs['paddle'] is False
+        assert archive.read(refreshed, allowed={refreshed}).manifest.parser.ocr_backend is None
