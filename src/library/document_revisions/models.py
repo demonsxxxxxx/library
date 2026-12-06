@@ -124,12 +124,12 @@ class ParserStamp(_Record):
     version: Identity
     config_digest: Digest
     vision_model: Identity | None = None
-    ocr_backend: Literal["paddle-layout-v1"] | None = None
+    ocr_backend: Literal["paddle-layout-v1", "apple-vision"] | None = None
 
 
 class PageCoverage(_Record):
     page: PageNumber
-    engine: Literal["text_layer", "vision", "paddle_ocr", "none"]
+    engine: Literal["text_layer", "vision", "paddle_ocr", "apple_vision", "none"]
     status: Status
     warnings: tuple[str, ...] = ()
 

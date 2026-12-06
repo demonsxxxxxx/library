@@ -944,7 +944,7 @@ class PdfPipeline(Pipeline):
                 extras["search_truncated"] = True
         page_stats = stats.pages[first - 1:last]
         extras["failed_pages"] = [pg.page for pg in page_stats if pg.status == "failed"]
-        extras["ocr_pages"] = [pg.page for pg in page_stats if pg.engine == "paddle_ocr"]
+        extras["ocr_pages"] = [pg.page for pg in page_stats if pg.engine in {"paddle_ocr", "apple_vision"}]
         if extras["ocr_pages"]:
             extras.update(ocr_backend=manifest.parser.ocr_backend, ocr_needs_review=True)
 

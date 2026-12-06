@@ -16,6 +16,7 @@ from library.tasks.ingest_guard import IngestCancelled, check_ingest_delivery
 
 from ._weknora_worker import MAX_PDF_BYTES
 from .archive import RevisionArchive, _archive_path, sha256
+from .local_pdf_ocr import BACKEND as APPLE_VISION
 from .models import Coverage, DocumentRef, RevisionRef
 from .native import parse_native
 from .paddle_ocr import BACKEND, recognize_pages
@@ -165,6 +166,9 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
                       office_ocr_enabled(format, settings.pdf_revision_paddle_ocr_enabled) if weknora_office else False)
     parser_name = (W_OFFICE if weknora_office else settings.office_ingest_parser if use_office else
                    "weknora-docreader-builtin" if use_weknora else "library-native")
+    native_pdf = parser_name == "library-native" and format == "pdf"
+    apple_enabled = native_pdf and settings.pdf_revision_apple_vision_enabled
+    expected_backend = APPLE_VISION if apple_enabled else BACKEND if paddle_enabled else None
 
     def existing(document: DocumentRef) -> RevisionRef | None:
         if delivery_id:
@@ -172,7 +176,7 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
                 manifest = archive.read(ref, allowed={ref}).manifest
                 if manifest.parser.name != parser_name:
                     raise ValueError("ingest parser changed for this delivery; start a new task")
-                if (use_weknora or weknora_office) and manifest.parser.ocr_backend != (BACKEND if paddle_enabled else None):
+                if (native_pdf or use_weknora or weknora_office) and manifest.parser.ocr_backend != expected_backend:
                     raise ValueError("OCR configuration changed for this delivery; start a new task")
                 if paddle_enabled and settings.pdf_revision_paddle_ocr_endpoint.strip():
                     coverage = manifest.coverage
@@ -220,7 +224,11 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
                 pages = await asyncio.to_thread(project_pages, export, source_sha256=doc.sha256)
                 paddle_pages = await recognize_pages(data, pages, before_send=check_ingest_delivery)
     else:
-        parsed = await asyncio.to_thread(parse_native, data, document=doc, filename=filename, format=format)
+        if sha256(data) != doc.sha256:
+            raise ValueError("native parser original checksum mismatch")
+        if not await asyncio.to_thread(existing, doc):
+            parsed = await asyncio.to_thread(parse_native, data, document=doc, filename=filename,
+                                             format=format, pdf_ocr=apple_enabled)
     # Only this fenced caller may publish; the worker cannot publish after cancellation.
     async with session_scope() as db:
         await tasks.lock_ingest_file(db, ctx.file_id)
@@ -244,7 +252,7 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
                                       parser=lambda _: export, enabled=True, delivery_id=delivery_id,
                                       paddle_pages=paddle_pages)
         if parsed is None:
-            raise ValueError("Office revision source changed during retry")
+            raise ValueError("revision source changed during retry")
         parsed.document = doc
         parsed.filename = filename
         return parsed.publish(archive, delivery_id=delivery_id)

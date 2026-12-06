@@ -33,6 +33,8 @@ dependencies = [
     "tiktoken>=0.7",
     "pypdf>=5.0",
     "pypdfium2>=4.30",
+    "pyobjc-framework-Cocoa>=11.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Vision>=11.0; sys_platform == 'darwin'",
     "regex>=2026.7.19",
     "Pillow>=10.0",
     "duckdb>=1.0",

@@ -279,8 +279,32 @@ def _extract_page_text(page: Any) -> str:
     if layout.strip():
         cleaned = _clean_layout_text(layout)
         if cleaned:
-            return cleaned
+            return _restore_word_boundaries(page, cleaned)
     return page.extract_text() or ""
+
+
+def _restore_word_boundaries(page: Any, layout: str) -> str:
+    # Compare only runs characteristic of glued prose. Keep line and table layout.
+    lines = layout.splitlines()
+    candidates = {line for line in lines
+                  if line.isascii() and " " not in line and "|" not in line
+                  and re.search(r"[A-Za-z]{32}", line)}
+    if not candidates:
+        return layout
+    try:
+        plain = page.extract_text() or ""
+    except Exception:
+        return layout
+    alternatives: dict[str, set[str]] = {}
+    for reference in plain.splitlines():
+        words = reference.split()
+        if len(words) < 3:
+            continue
+        key = "".join(words)
+        if key in candidates:
+            alternatives.setdefault(key, set()).add(" ".join(words))
+    repairs = {key: next(iter(options)) for key, options in alternatives.items() if len(options) == 1}
+    return "\n".join(repairs.get(line, line) for line in lines)
 
 
 def _clean_layout_text(text: str) -> str:

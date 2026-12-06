@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     # Selecting an external parser replaces PDF ingest extraction, independently of the viewer.
     document_ingest_parser: Literal["configured", "weknora"] = "configured"
     pdf_ingest_parser: Literal["library", "weknora-builtin"] = "library"
+    # Local macOS OCR for native PDF upload revisions.
+    pdf_revision_apple_vision_enabled: bool = False
     # Server-side opt-in: sends selected pages only to the configured OCR endpoint.
     pdf_revision_paddle_ocr_enabled: bool = False
     pdf_revision_paddle_ocr_endpoint: str = ""

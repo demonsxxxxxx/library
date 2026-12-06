@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TEXT_BYTES = 512 * 1024
-PARSER_REVISION = 1
+PARSER_REVISION = 2
 SUPPORTED_SUFFIXES = frozenset({".docx", ".pdf"})
 
 
@@ -47,7 +47,40 @@ def _extract(body: bytes, suffix: str) -> bytes:
             raise ExtractError("parse")
         if len(reader.pages) > 500:
             raise ExtractError("limit")
-        chunks = ((f"[Page {n}]", page.extract_text() or "") for n, page in enumerate(reader.pages, 1))
+
+        def pdf_chunks():
+            pending_warnings: list[tuple[str, str]] = []
+            has_text = False
+            has_page_error = False
+            for n, page in enumerate(reader.pages, 1):
+                anchor = f"[Page {n}]"
+                warning = "[Warning: no extractable text]"
+                try:
+                    text = (page.extract_text() or "").replace("\x00", "").strip()
+                except (MemoryError, ExtractError):
+                    raise
+                except Exception:  # noqa: BLE001 — isolate a malformed page without logging its content.
+                    has_page_error = True
+                    warning = "[Warning: text extraction failed]"
+                    text = ""
+                if text:
+                    if not has_text:
+                        has_text = True
+                        yield from pending_warnings
+                        pending_warnings.clear()
+                    yield anchor, text
+                elif has_text:
+                    yield anchor, warning
+                else:
+                    pending_warnings.append((anchor, warning))
+
+            # Preserve the former parse failure if no text was salvaged and
+            # any page raised. Empty/scanned PDFs still produce no text, so
+            # the indexer keeps its skip behavior.
+            if not has_text and has_page_error:
+                raise ExtractError("parse")
+
+        chunks = pdf_chunks()
     elif suffix == ".docx":
         from docx import Document
         from docx.table import Table

@@ -119,8 +119,15 @@ def test_word_archive_round_trip_and_table_integrity(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damaged_history", [False, True])
-async def test_uploads_publish_before_summary_and_delivery_retry_reuses_revision(tmp_path, monkeypatch, damaged_history):
+@pytest.mark.parametrize(("damaged_history", "native_ocr"), [(False, False), (True, False), (False, True)])
+async def test_uploads_publish_before_summary_and_delivery_retry_reuses_revision(tmp_path, monkeypatch,
+                                                                                damaged_history, native_ocr):
+    calls = []
+    def recognize_page(data, page):
+        calls.append(page)
+        return "ocr", "SCAN-VERIFY-8127"
+    monkeypatch.setattr("library.document_revisions.local_pdf_ocr.read_page", recognize_page)
+    monkeypatch.setenv("PDF_REVISION_APPLE_VISION_ENABLED", str(native_ocr))
     for key, val in dict(LIBRARY_HOME=str(tmp_path), DB_BACKEND="sqlite", STORAGE_BACKEND="local",
             LLM_DEFAULT_API_KEY="fixture", WORKER_ENABLED="false", DOCUMENT_REVISION_INGEST_ENABLED="true").items():
         monkeypatch.setenv(key, val)
@@ -190,7 +197,11 @@ async def test_uploads_publish_before_summary_and_delivery_retry_reuses_revision
                 assert len(rev.find_literal(marker).hits) == 1 and "test summary only" not in rev.content
                 if fmt == "pdf":
                     assert rev.find_literal(marker).hits[0].locator.page == 3
-                    assert rev.manifest.coverage.failed == (2,) and rev.manifest.coverage.image_count > 0
+                    assert rev.manifest.coverage.failed == (() if native_ocr else (2,))
+                    assert rev.manifest.coverage.image_count > 0
+                    assert calls == ([2] if native_ocr else [])
+                    if native_ocr:
+                        assert rev.find_literal("SCAN-VERIFY-8127").hits[0].locator.page == 2
                 original = await client.get(f"/v1/file-entries/{doc.entry_id}/content")
                 assert original.content == data
     finally:

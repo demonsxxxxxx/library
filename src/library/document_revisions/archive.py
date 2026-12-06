@@ -20,6 +20,7 @@ from .models import (
 )
 
 ASSET_SCHEME = "kb-asset://"
+PDF_OCR_BACKENDS = {"paddle_ocr": "paddle-layout-v1", "apple_vision": "apple-vision"}
 
 
 def _archive_path(path: Path) -> Path:
@@ -342,6 +343,8 @@ def _validate_projection(revision: Revision) -> None:
     if isinstance(c, DocumentCoverage):
         _validate_word(revision, c, asset_ids)
         return
+    if m.parser.ocr_backend == "apple-vision" and m.parser.name != "library-native":
+        raise ValueError("Apple Vision PDF OCR requires the native revision parser")
     if (len(c.pages) != c.total
             or any(p.page != n for n, p in enumerate(c.pages, 1))
             or c.partial != tuple(p.page for p in c.pages if p.status == "partial")
@@ -349,6 +352,10 @@ def _validate_projection(revision: Revision) -> None:
             or c.processed != c.total - len(c.failed) or archive_status(c) != m.status
             or any(p.status != "parsed" and not p.warnings for p in c.pages)):
         raise ValueError("invalid page coverage")
+    if any(page.engine in PDF_OCR_BACKENDS and (
+            m.parser.ocr_backend != PDF_OCR_BACKENDS[page.engine] or page.status != "partial"
+    ) for page in c.pages):
+        raise ValueError("OCR page disagrees with its backend or review status")
     cursor = previous_page = 0
     ids: set[str] = set()
     image_refs: set[tuple[int, str]] = set()
@@ -356,6 +363,9 @@ def _validate_projection(revision: Revision) -> None:
     engines: dict[int, str] = {}
     image_rows: dict[str, SourceMapRow] = {}
     bound_figures: set[str] = set()
+    if (any(page.engine == "apple_vision" for page in c.pages) and revision.layout is not None
+            and "ocr_backend" in revision.layout.versions):
+        raise ValueError("Apple Vision OCR cannot claim OCR layout provenance")
     for row in rows:
         if not isinstance(row.locator, PdfLocator) or row.table_id is not None or row.kind == "table":
             raise ValueError("invalid PDF locator")
@@ -374,7 +384,12 @@ def _validate_projection(revision: Revision) -> None:
             image_refs.add((page, row.asset_ids[0]))
             image_rows[row.source_map_id] = row
         else:
-            engine = {"vision": "vision", "ocr": "paddle_ocr", "native": "text_layer"}[row.kind]
+            if row.kind == "ocr":
+                engine = c.pages[page - 1].engine
+                if engine not in PDF_OCR_BACKENDS:
+                    raise ValueError("OCR source row disagrees with page engine")
+            else:
+                engine = {"vision": "vision", "native": "text_layer"}[row.kind]
             text = body[start:end]
             if c.pages[page - 1].engine != engine or not text.strip():
                 raise ValueError("mapped text disagrees with page coverage")
@@ -387,8 +402,8 @@ def _validate_projection(revision: Revision) -> None:
                 vision_refs.add((page, row.asset_ids[0]))
             elif row.asset_ids:
                 raise ValueError("non-vision text cannot claim a vision input")
-            if engine == "paddle_ocr" and (not m.parser.ocr_backend or c.pages[page - 1].status != "partial"):
-                raise ValueError("OCR text must record its backend and review status")
+            if engine == "apple_vision" and (row.locator.bbox is not None or row.figure_map_id is not None):
+                raise ValueError("Apple Vision OCR text cannot claim layout evidence")
             if row.figure_map_id:
                 target = image_rows.get(row.figure_map_id)
                 if (engine != "paddle_ocr" or target is None or row.figure_map_id in bound_figures
@@ -414,6 +429,8 @@ def _validate_projection(revision: Revision) -> None:
 
 
 def _validate_word(rev: Revision, c: DocumentCoverage, asset_ids: set[str]) -> None:
+    if rev.manifest.parser.ocr_backend == "apple-vision":
+        raise ValueError("Apple Vision OCR is only supported for PDF revisions")
     tables = {t.table_id: t.locator for t in rev.tables}
     if (len(tables) != len(rev.tables) or rev.layout is not None or c.failed != (() if c.processed else (1,))
             or c.partial not in ((), (1,)) or (c.partial and not c.processed)

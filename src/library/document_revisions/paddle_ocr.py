@@ -22,9 +22,10 @@ from .archive import ASSET_SCHEME
 from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, LayoutPage, Region, under_figure
 from .models import NormalizedBox
 from .table_data import Cell, TableGrid
-from .weknora import WImage, WPage
+from .weknora import WPage
 
 BACKEND = "paddle-layout-v1"
+PAGE_SELECTION = "missing-text-layer-v1"
 _BATCH_PAGES = 4
 _MAX_REPLY_BYTES = 32 * 1024 * 1024
 _MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -57,9 +58,13 @@ class OcrPage:
 
 
 def candidate_pages(pages: Sequence[WPage]) -> tuple[int, ...]:
-    # Only clearly flagged pages, not all native pages with unverified layout.
-    return tuple(p.number for p in pages if not any(isinstance(x, str) for x in p.parts)
-                 or any(isinstance(x, WImage) and x.scanned for x in p.parts))
+    # The original per-page signal covers text WeKnora may fail to project.
+    # Also trust any nonblank projected text, including text on a mixed scan page.
+    return tuple(
+        p.number for p in pages
+        if not p.has_native_text
+        and not any(isinstance(part, str) and part.strip() for part in p.parts)
+    )
 
 
 def _slice(data: bytes, pages: Sequence[int], source_total: int) -> bytes:

@@ -4,6 +4,22 @@ In your private Library instance, open **Settings → Share Index**. Enter the s
 
 The index supports DOCX text and tables and PDF files with a text layer. It keeps relative paths, file version metadata, and extracted text in its own local SQLite store. It does not contain the source files, run OCR, call a model, or feed the regular uploads, Agent, export, or WebDAV paths. Parsed previews show up to 50,000 characters. Use the share itself to open originals.
 
+## Pilot a local Word and PDF sample
+
+For a small trial on a Mac, point the native revision parser at a directory of trusted test files. Give it a new output directory outside the input tree.
+
+```sh
+uv run python -m library.document_revisions.parse_sample ./test-documents --output ./pilot-results --per-format 3 --seed 20261206
+```
+
+`report.json` lists the eligible counts, selected relative paths, source checksums, outcomes and revision directories. Each readable revision contains Markdown, a source map, a manifest and any preserved assets. PDF coverage follows physical pages. Word locations follow paragraphs and tables. Inspect warnings for image text, unverified layout and Word parts outside the body. A revision can pass archive readback while its text extraction is partial or failed.
+
+On macOS the sample command enables offline Apple Vision by default. A PDF page with extractable text uses that layer, including searchable scans and pages containing both text and images. When the native reader finds no text, PDFium checks the original physical page before rendering it for OCR. A page verified empty is recorded as `blank_page_verified`. OCR text appears in `content.md` with a corresponding `kind="ocr"` row in `source-map.jsonl`. The manifest marks the page `apple_vision` and `partial` so reviewers can check text and reading order against the original. An OCR error or empty response records a failed page and parsing continues.
+
+Use `--no-pdf-ocr` for a native-only comparison. The local OCR worker accepts PDFs up to 16 MiB and 1,000 physical pages, with a 45-second timeout per candidate page. Out-of-limit pages retain a failure reason. Linux native samples use text extraction by default. Native PDF **upload revisions** on a Mac can opt into the same recognition with `DOCUMENT_REVISION_INGEST_ENABLED=true` and `PDF_REVISION_APPLE_VISION_ENABLED=true`.
+
+This command processes local inputs independently of the SMB service. The broker uses a lighter extractor. Its mixed-PDF preview includes markers for pages with missing text or extraction errors when at least one page yielded text.
+
 ## Enable only for a single owner
 
 Use one Linux Library API process with a local data volume. It holds an exclusive filesystem lock on the private index; a second API process sharing that volume cannot open it. Route the UI and `/v1/share-index` to the same HTTPS origin. Require `LIBRARY_API_TOKEN` and give it only to the owner. The token identifies the private instance, not individual users. Do not set `SHARE_INDEX_OWNER_ONLY=true` on a shared or unauthenticated deployment.

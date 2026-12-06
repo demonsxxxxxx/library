@@ -9,14 +9,34 @@ from pypdf import PdfReader
 
 from library.document_revisions.archive import sha256
 from library.config import get_settings
-from library.document_revisions.paddle_ocr import BACKEND, _page, _request, recognize_pages
+from library.document_revisions.paddle_ocr import (
+    BACKEND,
+    OcrPage,
+    _page,
+    _request,
+    candidate_pages,
+    recognize_pages,
+)
 from library.document_revisions.pdf import build_pdf_revision
-from library.document_revisions.weknora import project_pages
+from library.document_revisions.weknora import WImage, WPage, project_pages
 from test_pdf_document_revision import FIXTURES, SCAN_TEXT, frozen_export, mixed_pdf
 from test_pdf_document_revision import sample as fixture_sample
 
 ENDPOINT = "https://ocr.example.invalid/layout-parsing"
 sample = fixture_sample
+
+
+def test_automatic_candidates_exclude_native_and_mixed_text_pages():
+    pages = (
+        WPage(1, True, ("visible native text", WImage(b"jpeg", scanned=True))),
+        WPage(2, False, (WImage(b"jpeg", scanned=True),)),
+        # The original native-text signal survives even when projection is empty.
+        WPage(3, True, ()),
+        WPage(4, False, (" \t\n",)),
+        # Extractable hidden text is still a native text layer.
+        WPage(5, False, ("hidden native text", WImage(b"jpeg", scanned=True))),
+    )
+    assert candidate_pages(pages) == (2, 4)
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +91,74 @@ async def test_redirect_is_not_followed(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await recognize_pages(raw, projected, before_send=cancelled)
     assert seen == [ENDPOINT]
+
+
+async def test_automatic_ocr_keeps_original_physical_page_number(sample, monkeypatch):
+    import library.document_revisions.paddle_ocr as paddle_ocr
+
+    raw, document, archive = sample
+
+    def parser(data):
+        export = frozen_export(data)
+        # Simulate native text omitted by the projection; page 3's original
+        # has_native_text signal should prevent it from becoming an OCR candidate.
+        blocks = [block for block in export.document.source_blocks if block.locator.page < 3]
+        export.document.content = export.document.content[:blocks[-1].end]
+        export.document.source_blocks = blocks
+        return export
+
+    requests = []
+
+    async def fake_request(client, data, physical_pages, *, endpoint=None):
+        subset = PdfReader(io.BytesIO(data))
+        assert len(subset.pages) == 1
+        assert not (subset.pages[0].extract_text() or "").strip()
+        requests.append((physical_pages, endpoint))
+        return {physical_pages[0]: OcrPage(text=SCAN_TEXT)}
+
+    monkeypatch.setattr(paddle_ocr, "_request", fake_request)
+    projected = project_pages(parser(raw), source_sha256=document.sha256)
+    sent = []
+
+    async def before_send():
+        sent.append(True)
+
+    recognized = await recognize_pages(raw, projected, before_send=before_send, endpoint=ENDPOINT)
+    assert set(recognized) == {2}
+    assert requests == [((2,), ENDPOINT)] and sent == [True]
+
+    ref = build_pdf_revision(
+        raw, document=document, filename="fixture-mixed.pdf", archive=archive,
+        parser=parser, enabled=True, paddle_pages=recognized,
+    )
+    revision = archive.read(ref, allowed={ref})
+    assert revision.find_literal("SCAN-VERIFY-8127").hits[0].locator.page == 2
+    assert revision.find_literal("RETENTION-KEY-6304").hits[0].locator.page == 3
+    assert "native_text_recovered_from_original" in revision.manifest.coverage.pages[2].warnings
+
+
+def test_native_page_ocr_input_cannot_replace_projected_or_recovered_text(sample):
+    raw, document, archive = sample
+
+    def parser(data):
+        export = frozen_export(data)
+        blocks = [block for block in export.document.source_blocks if block.locator.page < 3]
+        export.document.content = export.document.content[:blocks[-1].end]
+        export.document.source_blocks = blocks
+        return export
+
+    ref = build_pdf_revision(
+        raw, document=document, filename="fixture-mixed.pdf", archive=archive,
+        parser=parser, enabled=True,
+        paddle_pages={1: OcrPage(text="INCIDENTAL OCR MUST NOT REPLACE NATIVE TEXT"),
+                      3: OcrPage(text="INCIDENTAL OCR MUST NOT REPLACE RECOVERED TEXT")},
+    )
+    revision = archive.read(ref, allowed={ref})
+    assert revision.find_literal("LEFT-ORDER-7419").hits[0].locator.page == 1
+    assert revision.find_literal("RETENTION-KEY-6304").hits[0].locator.page == 3
+    assert "INCIDENTAL OCR" not in revision.content
+    assert revision.manifest.coverage.pages[0].engine == "text_layer"
+    assert "native_text_recovered_from_original" in revision.manifest.coverage.pages[2].warnings
 
 
 def test_ocr_archive_keeps_table_layout_and_review_state(sample):

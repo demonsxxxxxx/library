@@ -29,7 +29,7 @@ from .models import (
     TableRef,
     _Record,
 )
-from .paddle_ocr import BACKEND, OcrPage
+from .paddle_ocr import BACKEND, PAGE_SELECTION, OcrPage, candidate_pages
 from .weknora import PARSER_ENV, WExport, WImage, WPage, project_pages
 
 
@@ -125,9 +125,14 @@ def build_pdf_revision(
 
     parsed = parser(pdf)
     pages = project_pages(parsed, source_sha256=document.sha256)
-    ocr = paddle_pages or {}
-    if set(ocr) - {p.number for p in pages}:
+    supplied_ocr = paddle_pages or {}
+    if set(supplied_ocr) - {p.number for p in pages}:
         raise ValueError("OCR physical page does not belong to the PDF")
+    # Ignore stale or caller-supplied OCR for any page with a native layer.
+    # WeKnora can omit its projected text, so the original per-page flag matters.
+    eligible = set(candidate_pages(pages))
+    ocr = {number: result for number, result in supplied_ocr.items()
+           if number in eligible}
     if any(ASSET_SCHEME in part.lower()
            for page in pages for part in page.parts if isinstance(part, str)):
         raise ValueError("docreader text uses the reserved Library asset URI scheme")
@@ -183,7 +188,7 @@ def build_pdf_revision(
         return rows[-1].source_map_id
 
     for page in pages:
-        has_w_text = any(isinstance(part, str) for part in page.parts)
+        has_w_text = any(isinstance(part, str) and part.strip() for part in page.parts)
         recognized = ocr.get(page.number)
         ocr_text = recognized.text if recognized else ""
         scan: WImage | None = None
@@ -192,7 +197,7 @@ def build_pdf_revision(
         warnings: list[str] = []
         for part in page.parts:
             if isinstance(part, str):
-                if not ocr_text:
+                if part.strip() and not ocr_text:
                     append(part, page.number, "native")
                 continue
             if part.scanned:
@@ -298,6 +303,7 @@ def build_pdf_revision(
     }
     if paddle_pages is not None:
         config_values["ocr_backend"] = BACKEND
+        config_values["ocr_page_selection"] = PAGE_SELECTION
         config_values["figure_projection"] = "ocr-crop-caption-v1"
     config = json.dumps(config_values, sort_keys=True).encode("utf-8")
     has_native = any(p.engine == "text_layer" for p in coverage)

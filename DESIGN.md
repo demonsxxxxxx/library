@@ -344,7 +344,13 @@ Vision is optional. If configured:
   configure an explicit OCR page cap, but the default is uncapped so stored
   OCR text does not silently lose later pages.
 
-If vision is absent, scanned PDFs fail with an actionable "needs OCR" state rather than pretending empty text is valid.
+The macOS sample parser uses local Apple Vision to transcribe PDF pages that have no extractable text layer. Native upload revisions can select the same backend with `PDF_REVISION_APPLE_VISION_ENABLED=true`. PDFium checks for embedded text before rendering a page. Image-only pages with text recovered by OCR carry a partial coverage status and an OCR source-map row pointing to the original physical page. A failed recognition keeps its page number and reason. [Local sample and output format](docs/SHARE-INDEX.md#pilot-a-local-word-and-pdf-sample)
+
+### 3.3 Private company-share parsing
+
+The private Share Index reads an approved SMB subtree through a read-only broker. Its current extractor stores relative paths and derived text from DOCX and text-layer PDFs. The upload pipeline has separate, configurable revision parsers. Enabling one for uploads does not add it to the share extractor. [Share Index](docs/SHARE-INDEX.md) · [Upload parser configuration](docs/WEKNORA_INGEST.md)
+
+The proposed full-share workflow inventories paths, parses files in bounded batches, and verifies each immutable revision against its source. The first milestone is a complete inventory with a recorded outcome per file and known gaps per format. Later, path-scoped indexes and knowledge wikis can consume those revisions independently. [Batch design and acceptance criteria](.trellis/tasks/11-19-document-revision-pipeline/design.md#74-公盘全量解析)
 
 ## 4. Agent Runtime
 

@@ -110,6 +110,9 @@ def test_checkpoint_rejects_changed_paddle_destination():
     assert _validated_checkpoint(saved, _checkpoint_settings(source, 20, one)) == saved
     with pytest.raises(ValueError, match="PDF checkpoint source or parser changed"):
         _validated_checkpoint(saved, _checkpoint_settings(source, 20, two))
+    legacy = {k: v for k, v in saved.items() if k != "ocr_page_selection"}
+    with pytest.raises(ValueError, match="PDF checkpoint source or parser changed"):
+        _validated_checkpoint(legacy, saved)
 
 
 @pytest.mark.parametrize("args", [{}, {"pdf_text_view": "prose"}, {"numeric_check": {}}])

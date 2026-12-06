@@ -20,7 +20,8 @@ from pypdf import PdfReader
 from library.pipelines.docx import _embedded_image_rids, _iter_block_items, _render_block
 from library.pipelines.pdf_text import _extract_page_text
 
-from .archive import RevisionArchive, archive_status, image_markdown, sha256
+from . import local_pdf_ocr
+from .archive import ASSET_SCHEME, RevisionArchive, archive_status, image_markdown, sha256
 from .models import (
     EMF_MIME, Asset, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, Manifest, PageCoverage,
     ParserStamp, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, SourceVersion, TableData, TableRef, XlsxInput,
@@ -102,7 +103,7 @@ class ParsedDocument:
         tables = {t.table_id: t.archive_json().encode() for t in self.tables}
         pdf = self.format == "pdf"
         stamp = self.parser_stamp or ParserStamp(name="library-native", route="text", version=version("pypdf" if pdf else "python-docx"),
-            config_digest=sha256(json.dumps([self.format, "native-archive-v1" if pdf else "native-archive-v2", "no-ocr"]).encode()))
+            config_digest=sha256(json.dumps([self.format, "native-archive-v3" if pdf else "native-archive-v2", "no-ocr"]).encode()))
         m = Manifest(revision_id=self.revision_id, entry_id=self.document.entry_id, file_id=self.document.file_id,
             input={"pdf": PdfInput, "docx": DocxInput, "xlsx": XlsxInput, "pptx": PptxInput}[self.format](filename=self.filename),
             source_version=SourceVersion(sha256=self.document.sha256, size_bytes=self.size), parser=stamp,
@@ -161,6 +162,18 @@ def _unwrap_simple_fields(body, warnings: set[str]) -> None:
         parent.remove(node)
 
 
+def _verified_blank_pdf_page(page) -> bool:
+    """Return true only when a page has no content operations or annotations."""
+    try:
+        if page.get("/Annots"):
+            return False
+        contents = page.get_contents()
+        return contents is None or not contents.operations
+    except Exception:
+        # Malformed or unreadable page structures are unknown, not blank.
+        return False
+
+
 def _word(parsed: ParsedDocument, data: bytes) -> None:
     with ZipFile(io.BytesIO(data)) as z:
         if sum(i.file_size for i in z.infolist()) > 128 * 1024**2:
@@ -213,8 +226,9 @@ def _word(parsed: ParsedDocument, data: bytes) -> None:
         partial=(1,) if processed and warnings else (), warnings=tuple(sorted(warnings)), image_count=len(parsed.assets))
 
 
-def _pdf(parsed: ParsedDocument, data: bytes) -> None:
+def _pdf(parsed: ParsedDocument, data: bytes, *, pdf_ocr: bool = False) -> None:
     reader = PdfReader(io.BytesIO(data))
+    ocr_route_used = False
     pages = []
     for n, page in enumerate(reader.pages, 1):
         loc = PdfLocator(page=n)
@@ -223,32 +237,86 @@ def _pdf(parsed: ParsedDocument, data: bytes) -> None:
             text = _extract_page_text(page).strip()
         except Exception:
             text = ""
+            warnings.append("native_text_extraction_failed")
         parsed.add(text, loc)
-        if not text:
-            warnings.append("no_reliable_native_text")
-        if text:
-            warnings.append("native_layout_not_verified")
+        if not text and _verified_blank_pdf_page(page):
+            # An empty page can inherit image resources belonging to another page.
+            warnings.extend(("no_reliable_native_text", "blank_page_verified"))
+            pages.append(PageCoverage(page=n, engine="none", status="failed", warnings=tuple(warnings)))
+            continue
+
+        image_observed = False
         try:
             for img in page.images:
-                if not parsed.image(img.data, loc):
-                    warnings.append("image_unsupported")
-                else:
+                image_observed = True
+                if parsed.image(img.data, loc):
                     warnings.append("image_preserved_not_transcribed")
+                else:
+                    warnings.append("image_unsupported")
         except Exception:
             warnings.append("image_extraction_incomplete")
-        pages.append(PageCoverage(page=n, engine="text_layer" if text else "none",
-            status="partial" if text else "failed", warnings=tuple(dict.fromkeys(warnings))))
+
+        engine = "text_layer" if text else "none"
+        if not text and pdf_ocr:
+            # PDFium checks the physical page independently before rasterizing,
+            # even when the primary text extractor raised an exception.
+            try:
+                kind, candidate = local_pdf_ocr.read_page(data, n)
+            except local_pdf_ocr.PageOcrError as exc:
+                ocr_route_used = True
+                warnings.append(f"apple_vision_ocr_failed_{exc.code}")
+            except Exception:
+                ocr_route_used = True
+                warnings.append("apple_vision_ocr_failed_backend_failed")
+            else:
+                candidate = candidate.strip()
+                ocr_route_used |= kind == "ocr"
+                if ASSET_SCHEME in candidate.lower() or "\x00" in candidate:
+                    warnings.append("apple_vision_ocr_invalid_output")
+                elif not candidate:
+                    warnings.append("apple_vision_ocr_empty_result")
+                else:
+                    parsed.add(candidate, loc, kind)
+                    engine = "apple_vision" if kind == "ocr" else "text_layer"
+
+        if engine == "apple_vision":
+            warnings = [w for w in warnings if w != "image_preserved_not_transcribed"]
+            warnings.append("apple_vision_ocr_needs_review")
+        elif engine == "text_layer":
+            warnings.append("native_layout_not_verified")
+        else:
+            warnings.extend(("no_reliable_native_text",
+                             "scan_evidence_requires_ocr" if image_observed else "blankness_unverified"))
+        pages.append(PageCoverage(page=n, engine=engine, status="failed" if engine == "none" else "partial",
+                                  warnings=tuple(dict.fromkeys(warnings))))
+
     failed = tuple(p.page for p in pages if p.status == "failed")
     parsed.coverage = Coverage(total=len(pages), pages=tuple(pages), processed=len(pages)-len(failed), failed=failed,
         partial=tuple(p.page for p in pages if p.status == "partial"), image_count=len(parsed.assets))
+    if pdf_ocr:
+        has_native = any(page.engine == "text_layer" for page in pages)
+        route = "mixed" if has_native and ocr_route_used else "ocr" if ocr_route_used else "text"
+        runtime = local_pdf_ocr.backend_version()
+        parsed.parser_stamp = ParserStamp(
+            name="library-native", route=route, version=f"pypdf-{version('pypdf')}/{runtime}",
+            config_digest=sha256(json.dumps(["pdf", "native-archive-v4", local_pdf_ocr.BACKEND, runtime]).encode()),
+            ocr_backend=local_pdf_ocr.BACKEND,
+        )
 
 
-def parse_native(data: bytes, *, document: DocumentRef, filename: str, format: str) -> ParsedDocument:
+def parse_native(
+    data: bytes, *, document: DocumentRef, filename: str, format: str, pdf_ocr: bool = False,
+) -> ParsedDocument:
     if sha256(data) != document.sha256:
         raise ValueError("native parser original checksum mismatch")
     adapters: dict[str, ParserAdapter] = {"pdf": _pdf, "docx": _word}
     if format not in adapters:
         raise ValueError("unsupported native revision format")
+    if pdf_ocr and format != "pdf":
+        raise ValueError("pdf_ocr is only supported for PDF revisions")
     result = ParsedDocument(document, PurePath(filename.replace("\\", "/")).name, len(data), format)
-    adapters[format](result, data)
+    if pdf_ocr:
+        _pdf(result, data, pdf_ocr=True)
+    else:
+        adapters[format](result, data)
     return result

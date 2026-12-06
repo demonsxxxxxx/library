@@ -19,8 +19,8 @@ When using an offline wheelhouse, installing `markitdown` alone does not install
 
 | Input | WeKnora docreader builtin | Library OCR and source mapping |
 | --- | --- | --- |
-| `.pdf` | `PDFParser` extracts native text and images by physical page. | Send at most four selected pages per request. Keep the original page numbers, OCR layout and validated table grids. |
-| `.docx` | `Docx2Parser` tries MarkItDown and then its native `DocxParser` fallback. | Skip headers and footers, OCR readable body raster assets, and assign paragraph, table, or text-box positions only when verified against the original. |
+| `.pdf` | `PDFParser` extracts native text and images by physical page. | Send at most four pages per request, and select only pages without an original native text layer or nonblank projected text. Keep the original physical page numbers, OCR layout and validated table grids. |
+| `.docx` | `Docx2Parser` tries MarkItDown and then its native `DocxParser` fallback. | Exclude headers and footers before conversion. Preserve body pictures as evidence with OCR disabled for Word. Assign paragraph, table, or text-box positions when verified against the original. |
 | `.xlsx` | `ExcelParser` retains the first row and represents percentages as display text. | Verify cell text against the original sheet; unverified results carry a coarser location. OCR raster assets without inventing a cell address. |
 | `.pptx` | `MarkitdownParser` extracts slide text and available images. | Correlate against original slide and shape positions. OCR raster assets with the best verified source location. |
 
@@ -30,8 +30,8 @@ For PDF pages processed by PaddleOCR, Library can map an exact, standalone capti
 
 ## Coverage and limits
 
-- PDF OCR selects pages without mapped text or pages with scan evidence. Complex pages with a usable text layer are not necessarily sent. A usable OCR result replaces the selected page's transcription rather than duplicating it. If OCR returns no text or fails, Library retains available native text; without text, the page is marked failed.
-- Office OCR covers up to 24 distinct raster assets per document. Vector charts are not rendered for OCR. Unmatched or skipped media are reported in revision warnings. A document with neither native nor OCR text does not pass ingest.
+- PDF OCR selects only original physical pages whose WeKnora native-text flag is false and whose projection has no nonblank text. Extractable hidden text and pages that combine native text with a scan image remain native; blank projected strings do not block OCR. If WeKnora flags a native layer but omits its projected text, Library tries to recover it from that original page. A usable OCR result replaces text only on a selected no-text page; if OCR returns no text or fails, Library retains available native text, and pages without text are marked failed.
+- Excel and PowerPoint OCR covers up to 24 distinct raster assets per document. Vector charts are not rendered for OCR. Unmatched or skipped media are reported in revision warnings. A document with neither native nor OCR text does not pass ingest. Image-only Word files with no readable text therefore fail this route. [Word parser and image policy](WEKNORA_INGEST.md#what-the-word-parser-keeps)
 - OCR text remains review-required (`paddle_ocr_needs_review`). Check signs, values, units and table layout in the source before relying on the transcription. An archive with text on every page is not evidence that every value is correct.
 - A direct parse is limited to **16 MiB** and **200 physical pages**. Legacy `.doc`, `.xls`, `.ppt` and macro formats retain their existing handling. For modern inputs rejected by this route, ingest reports failure instead of silently using the old parser.
 
