@@ -92,6 +92,7 @@ class WPage:
     number: int
     has_native_text: bool
     parts: tuple[str | WImage, ...]
+    source_locator_overlap: bool = False
 
 
 def _jpeg(encoded: str | None) -> bytes | None:
@@ -122,17 +123,25 @@ def project_pages(result: WExport, *, source_sha256: str) -> tuple[WPage, ...]:
         raise ValueError("docreader returned an untagged image")
 
     bounds: dict[int, tuple[int, int]] = {}
-    cursor = last_page = 0
+    overlap_pages: set[int] = set()
+    cursor = last_page = last_start = 0
     for block in doc.source_blocks:
         page = block.locator.page
         if not (1 <= page <= total and page >= last_page
-                and cursor <= block.start < block.end <= len(doc.content)):
+                and last_start <= block.start < block.end <= len(doc.content)):
             raise ValueError("invalid or out-of-order docreader source locator")
-        if doc.content[cursor:block.start].strip():
+        if block.start < cursor:
+            if page != last_page:
+                raise ValueError("invalid or out-of-order docreader source locator")
+            overlap_pages.add(page)
+        elif doc.content[cursor:block.start].strip():
             raise ValueError("docreader text is not covered by a source locator")
+        # Read a conflicting page once, not once per overlapping block. A nested
+        # block cannot move the page end back or hide a cross-page overlap.
         left = bounds[page][0] if page in bounds else block.start
-        bounds[page] = (left, block.end)
-        cursor, last_page = block.end, page
+        cursor = max(cursor, block.end)
+        bounds[page] = (left, cursor)
+        last_page, last_start = page, block.start
     if doc.content[cursor:].strip():
         raise ValueError("docreader text is not covered by a source locator")
 
@@ -162,7 +171,7 @@ def project_pages(result: WExport, *, source_sha256: str) -> tuple[WPage, ...]:
             cursor = link.end()
         if text := markdown[cursor:].strip():
             parts.append(text)
-        pages.append(WPage(page, has_text, tuple(parts)))
+        pages.append(WPage(page, has_text, tuple(parts), source_locator_overlap=page in overlap_pages))
     if (referenced != tags.keys() or scan_count != meta.scanned_page_count
             or meta.text_page_count != total - scan_count):
         raise ValueError("docreader image anchors disagree with PDF coverage metadata")

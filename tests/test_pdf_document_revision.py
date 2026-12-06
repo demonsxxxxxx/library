@@ -378,6 +378,59 @@ def test_duplicate_image_bytes_share_one_asset(sample):
     assert len(result.manifest.assets) == result.manifest.coverage.image_count == 2
 
 
+def test_same_page_overlap_downgrades_only_the_conflicting_page(sample):
+    pdf, document, archive = sample
+    baseline = build(sample)
+    before = archive.read(baseline, allowed={baseline})
+
+    def parser(data):
+        export = frozen_export(data)
+        first = export.document.source_blocks[0]
+        # Include a nested span: the next page must not inherit a shortened end.
+        export.document.source_blocks.insert(1, first.model_copy(update={
+            "start": first.start + 1, "end": first.start + 3,
+        }))
+        return export
+
+    pages = project_pages(parser(pdf), source_sha256=document.sha256)
+    assert [p.source_locator_overlap for p in pages] == [True, False, False]
+    ref = build(sample, parser=parser)
+    archived = archive.read(ref, allowed={ref})
+    assert archived.content == before.content
+    assert archived.manifest.content_sha256 == before.manifest.content_sha256
+    assert archived.manifest.parser.config_digest != before.manifest.parser.config_digest
+    assert archived.manifest.coverage.pages[1:] == before.manifest.coverage.pages[1:]
+    assert "docreader_source_locator_overlap_page_only" in archived.manifest.coverage.pages[0].warnings
+    for phrase, page in TRUTH.items():
+        hit, = archived.find_literal(phrase).hits
+        assert hit.locator.page == page
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("cross_page_overlap", "docreader source locator"),
+    ("reverse_page", "docreader source locator"),
+    ("reverse_start", "docreader source locator"),
+    ("unmapped_text", "not covered by a source locator"),
+])
+def test_page_overlap_does_not_hide_other_invalid_source_maps(sample, defect, message):
+    pdf, document, _ = sample
+    export = frozen_export(pdf)
+    blocks = export.document.source_blocks
+    first = blocks[0]
+    blocks.insert(1, first.model_copy(update={"start": first.start + 1, "end": first.start + 3}))
+    later = next(b for b in blocks if b.locator.page == 2)
+    if defect == "cross_page_overlap":
+        later.start = next(b.end for b in reversed(blocks) if b.locator.page == 1) - 1
+    elif defect == "reverse_page":
+        blocks[-1].locator.page = 1
+    elif defect == "reverse_start":
+        blocks.insert(2, first.model_copy())
+    else:
+        blocks[-1].end -= 5
+    with pytest.raises(ValueError, match=message):
+        project_pages(export, source_sha256=document.sha256)
+
+
 def test_invalid_source_map_is_not_published(sample, tmp_path):
     def parser(pdf):
         value = frozen_export(pdf)

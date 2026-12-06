@@ -194,7 +194,8 @@ def build_pdf_revision(
         scan: WImage | None = None
         scan_asset_id: str | None = None
         attached: set[str] = set()
-        warnings: list[str] = []
+        warnings = (["docreader_source_locator_overlap_page_only"]
+                    if page.source_locator_overlap else [])
         for part in page.parts:
             if isinstance(part, str):
                 if part.strip() and not ocr_text:
@@ -279,7 +280,9 @@ def build_pdf_revision(
             ))
         elif scan is not None:
             page_state, text = _transcribe(page, scan, document, vision_model, vision, permit_vision)
-            coverage.append(page_state)
+            coverage.append(page_state.model_copy(update={
+                "warnings": ("docreader_source_locator_overlap_page_only", *page_state.warnings),
+            }) if page.source_locator_overlap else page_state)
             if text:
                 append(text, page.number, "vision", scan_asset_id)
         else:
@@ -298,7 +301,8 @@ def build_pdf_revision(
     )
     config_values = {
         "runtime_versions": parsed.runtime_versions, "worker_env": PARSER_ENV,
-        "page_projection": "native-recovery-v1",
+        "page_projection": ("native-recovery-overlap-page-only-v2"
+                            if any(p.source_locator_overlap for p in pages) else "native-recovery-v1"),
         "vision_model": vision_model if vision is not None else None,
     }
     if paddle_pages is not None:
