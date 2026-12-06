@@ -2,7 +2,7 @@
 
 Status: proposal only. 本设计锁定模块 1 和模块 2 的架构，不授权实现、部署、迁移、发布或批量重解析。本文档自身的版本提交不属于实施授权。
 
-2026-12-06 更新。第 1 节记录最初设计时的基线。当前普通入库已按配置支持 PDF 和 Office revision，公盘入口使用独立提取器。第 7.2 和 7.4 节给出公盘批量解析的目标设计及验收条件。[普通入库实现](../../../src/library/tasks/handlers/ingest_file.py) · [公盘现行契约](../../../docs/SHARE-INDEX.md)
+2026-12-06 更新。第 1 节记录最初设计时的基线。当前普通入库已按配置支持 PDF 和 Office revision，公盘入口使用独立提取器。第 7.2 和 7.4 节给出公盘批量解析的目标设计及验收条件，第 7.5 节说明后续 Wiki 如何使用这些档案。[普通入库实现](../../../src/library/tasks/handlers/ingest_file.py) · [公盘现行契约](../../../docs/SHARE-INDEX.md)
 
 ## 1. 原始设计的基线
 
@@ -407,7 +407,17 @@ document_revision
 
 **发布与恢复。** 暂存只保留可复用的派生材料和进度，原件及凭据保持瞬时。读取前后核验文件版本，扫描完成并收到 Broker 卸载确认后才发布。完整清单可以列出损坏文件及其失败原因。同一来源中途失联、列举失败或已知路径消失时，保留带时间戳的上一次成功清单，显示本轮未完成。清空或更换来源绑定时，撤销旧任务的发布资格并使旧档案和暂存记录对新读取不可见。恢复测试应覆盖清空后旧任务回写、重连后文件变化、可见目录收窄，以及两份正常文档之间夹有损坏文档四种情形。[私有公盘约束](../../spec/backend/private-share-index.md)
 
-**与后续知识构建的接口。** Anthropic 的 Knowledge Wiki 示例按批处理带来源的材料，随后核对预期输入与实际读取记录。整理 Wiki 时保留事实出处、不同口径及被替代的值。Library 第一期采用同样的核对思路，交付路径、revision、可回读的原文位置及覆盖情况。第二期可先限定目录子树，再从同范围的证据构建索引和 Wiki，让每条综合结论保留其依据。业务生效日以原文为准，公盘修改时间只描述文件观测。[官方示例](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/README.md) · [官方运行核对实现](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/utilities.py#L1267-L1393)
+### 7.5 从解析档案到知识 Wiki
+
+Anthropic 的 Knowledge Wiki 示例先按批提取事实，再核对证据、整理冲突，查询时只读已构建的 Wiki。它会用运行记录核对每批预期输入是否被读取。Library 将这个方法用于两个阶段。[官方示例](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/README.md#L37-L42) · [运行核对实现](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/utilities.py#L1355-L1435)
+
+**第一期验收引用能否回到原件。** 从抽样清单选一段带数字的 OCR 正文，沿相对路径、固定 revision 和 `source_map_id` 找回同一段转录，打开原 PDF 的物理页核对数字，并保留该页的识别方式和复核提示。Word 用段落或表格定位。这个检查复用现有清单和 source map。Anthropic 的 Messages API 对 PDF 中提取的文字按页引用，对传入的纯文本按字符引用。后续即使传给模型的是逐页转录文字，Library 仍用自己的映射还原原页码。[本地抽样入口](../../../src/library/document_revisions/parse_sample.py) · [档案回读](../../../src/library/document_revisions/archive.py) · [Anthropic 引用规则](https://platform.claude.com/docs/en/build-with-claude/citations#how-citations-work)
+
+**第一期验收覆盖缺口能否解释。** 用同一份混合 PDF 核对有字可回读、已核实空白、OCR 失败三种页。后两者目前都可能记为 `failed`，原因分别见 `blank_page_verified` 和 OCR 错误记录。第二期要给出“该目录没有这项记录”或“已列全”的结论，先核对该目录的预期清单、实际读过的 revision 和相关页的覆盖情况。若搜索零命中且相关页识别失败，回答应说明“在已读范围内未找到”，并列出待核对的路径和页码。单文件失败仍按第 7.4 节登记，其余文件继续解析。[原生解析器](../../../src/library/document_revisions/native.py) · [官方示例对缺失批次的处理](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/prompts/lead_system.md#L5)
+
+**第二期按目录发布和更新 Wiki。** 每次构建绑定来源根、授权目录子树和输入 revision 清单，查询只读对应范围的已发布版本。每项结论保留证据定位。两份文件给出不同金额时，分别列出金额、口径、日期和出处。有明确更正依据时才标记替代关系，保留旧值和依据。业务生效日取自原文，公盘修改时间只表示文件观测。来源更新时，沿引用找到需要复核的结论。来源访问范围收窄时，包含已撤回内容的旧 Wiki 页面也应退出该范围的查询。[官方整理规则](https://github.com/anthropics/claude-quickstarts/blob/4a4224bdf/managed-agents/knowledge-wiki/prompts/organizer_system.md#L13-L19)
+
+**第二期验证 Wiki 的增益。** 在相同授权目录、相同 revision 和同一组问题上，对照“直接搜索解析正文”与“同时使用 Wiki 和正文搜索”。题集分别检查单文件精确查值、跨文件版本冲突、同名文件分属不同目录，以及扫描页缺失时的回答。核对答案和原文引用，记录越界引用、遗漏、查询耗时及成本，并单列 Wiki 构建和更新开销。Anthropic 在内部文档上的实验发现，Wiki 对跨文件综合问题帮助更明显，直接搜索仍是有价值的基线。Library 的取舍以公盘样本的结果为准。[Anthropic 的 Wiki 与搜索对照实验](https://www.anthropic.com/research/components-of-agent-memory)
 
 ## 8. 双路检索与查询（模块 3 首期范围已确认）
 
