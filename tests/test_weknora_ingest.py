@@ -26,6 +26,54 @@ from library.tasks.handlers.prune import handle_prune
 from test_pdf_document_revision import frozen_export, mixed_pdf
 
 
+async def test_encrypted_pdf_ingest_cancels_without_attempting_parse(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from pypdf import PdfWriter
+
+    from library.tasks.runner import TaskRunner
+
+    for key, value in dict(LIBRARY_HOME=str(tmp_path), STORAGE_BACKEND="local", DB_BACKEND="sqlite",
+            WORKER_ENABLED="false", LLM_DEFAULT_API_KEY="fixture", PDF_INGEST_PARSER="weknora-builtin",
+            PDF_INGEST_SHARDING_ENABLED="false").items():
+        monkeypatch.setenv(key, value)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("encrypted original sent to parser")
+
+    monkeypatch.setattr(WeKnoraBuiltin, "__call__", forbidden)
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.encrypt("fixture password")
+    output = BytesIO()
+    writer.write(output)
+    get_settings.cache_clear()
+    reset_storage_cache()
+    await dispose_engine()
+    try:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://fixture") as http:
+            r = await http.post("/v1/upload", params={"remote_path": "/encrypted.pdf"},
+                                files={"file": ("encrypted.pdf", output.getvalue(), "application/pdf")})
+            assert r.status_code == 201
+            file_id = r.json()["file_id"]
+            async with session_scope() as db:
+                task, = (await db.scalars(select(Task).where(Task.kind == "ingest_file"))).all()
+                now = datetime.now(timezone.utc)
+                await mark_running(db, ids=[task.id], now=now, lease_until=now+timedelta(minutes=5), worker_id="test")
+                await db.commit()
+            await TaskRunner()._process(task.id, "test")
+            async with session_scope() as db:
+                ended = await db.get(Task, task.id)
+                assert (ended.status, ended.last_error) == ("cancelled", "encrypted_document_skipped")
+                file = await db.get(File, file_id)
+                assert file.ingested_at is None and file.deleted_at is None
+    finally:
+        await dispose_engine()
+        get_settings.cache_clear()
+        reset_storage_cache()
+
+
 async def test_prune_removes_only_expired_terminal_pdf_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setenv("LIBRARY_HOME", str(tmp_path))
     monkeypatch.setenv("DB_BACKEND", "sqlite")

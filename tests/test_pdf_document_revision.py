@@ -442,6 +442,49 @@ def test_invalid_source_map_is_not_published(sample, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_unanchored_embedded_image_does_not_drop_located_pdf_text(sample):
+    _, _, archive = sample
+    baseline = build(sample)
+    before = archive.read(baseline, allowed={baseline})
+
+    def parser(pdf):
+        export = frozen_export(pdf)
+        doc = export.document
+        # Real DocReader failure shape: the metadata and bytes contain an
+        # extra text-layer image, but no mapped range references that image.
+        orphan = "images/source_p3_img99.jpg"
+        doc.images[orphan] = doc.images["images/source_page_2.jpg"]
+        doc.metadata.image_source_types[orphan] = "pdf_text_layer"
+        return export
+
+    ref = build(sample, parser=parser)
+    result = archive.read(ref, allowed={ref})
+    assert result.content == before.content
+    assert result.manifest.assets == before.manifest.assets
+    assert result.manifest.parser.config_digest != before.manifest.parser.config_digest
+    assert all("docreader_document_has_unanchored_images" in p.warnings
+               for p in result.manifest.coverage.pages)
+    for phrase, page in TRUTH.items():
+        hit, = result.find_literal(phrase).hits
+        assert hit.locator.page == page
+
+
+@pytest.mark.parametrize("defect", ["unanchored_scan", "unbalanced_scan_totals", "untagged_image"])
+def test_unanchored_embedded_image_does_not_hide_invalid_scan_metadata(sample, defect):
+    pdf, document, _ = sample
+    export = frozen_export(pdf)
+    doc = export.document
+    orphan = "images/source_page_3.jpg"
+    doc.images[orphan] = doc.images["images/source_page_2.jpg"]
+    if defect != "untagged_image":
+        doc.metadata.image_source_types[orphan] = "scanned_pdf" if defect == "unanchored_scan" else "pdf_text_layer"
+    if defect == "unbalanced_scan_totals":
+        doc.metadata.scanned_page_count += 1
+        doc.metadata.text_page_count -= 1
+    with pytest.raises(ValueError, match="image anchors disagree|untagged image"):
+        project_pages(export, source_sha256=document.sha256)
+
+
 def test_interrupted_publish_never_exposes_new_revision(sample, tmp_path, monkeypatch):
     _, document, archive = sample
     previous = build(sample)

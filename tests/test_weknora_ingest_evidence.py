@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.constants import PageLabelStyle
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from library.document_revisions import _weknora_worker, ingest, pdf_index
 from library.document_revisions.archive import RevisionArchive, sha256
 from library.document_revisions.models import DocumentRef
 from library.document_revisions.native import ParsedDocument
+from library.document_revisions.layout import LayoutPage, Region
 from library.document_revisions.paddle_ocr import BACKEND, OcrPage
 from library.document_revisions.pdf import build_pdf_revision
 from library.document_revisions.weknora import WEKNORA_COMMIT, WExport
@@ -43,6 +44,61 @@ def _build(home, data, doc, reports, *, delivery=None, native=True, total=None):
     return build_pdf_revision(data, document=doc, filename='fixture.pdf', archive=RevisionArchive(home),
                               parser=lambda _: _export(doc, native, total), enabled=True, delivery_id=delivery,
                               paddle_pages=reports)
+
+
+async def test_figure_only_has_original_page_but_no_indexed_text(tmp_path, monkeypatch):
+    from test_pdf_document_revision import FIXTURES
+
+    data, doc, ctx = _source()
+    page = OcrPage(layout=LayoutPage(page=1, regions=[
+        Region(kind="chart", bbox=(0.1, 0.1, 0.9, 0.9), text="", caption=""),
+    ]), images=((FIXTURES / "source_page_2.jpg").read_bytes(),), warnings=("paddle_ocr_no_text",))
+    ref = _build(tmp_path, data, doc, {1: page}, native=False)
+    pipeline = pdf.PdfPipeline()
+    home = lambda: SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(pdf_index, "get_settings", home)
+    monkeypatch.setattr(pdf, "get_settings", home)
+    monkeypatch.setattr(pdf_index, "check_ingest_delivery", AsyncMock())
+    index = AsyncMock(side_effect=AssertionError("no text summary for figure-only PDF"))
+    vision = AsyncMock(side_effect=AssertionError("no automatic visual read for an archived figure"))
+    monkeypatch.setattr(pipeline, "index_revision_pages", index)
+    monkeypatch.setattr(pipeline, "_answer_with_vlm", vision)
+    indexed = await pdf_index.index_pdf_revision(ctx, ref, pipeline)
+    coverage = indexed.description["coverage"]
+    assert coverage["archived_pages"] == 1 and coverage["indexed_pages"] == 0
+    assert coverage["figure_pages"] == [1] and coverage["failed_pages"] == []
+    assert indexed.description["sections"][0]["anchor"]["value"] == "1"
+    row = SimpleNamespace(id=doc.file_id, sha256=doc.sha256, size_bytes=len(data),
+                          storage_key=ctx.storage_key, description=indexed.description)
+    result = await pipeline.read_segment(file_row=row, args={"page_start": 1, "question": "Inspect"}, storage=None)
+    assert result.error is None and result.text == ""
+    assert result.extras["archived_transcription"] == "figure_only" and result.extras["figure_pages"] == [1]
+    index.assert_not_awaited()
+    vision.assert_not_awaited()
+
+
+async def test_failed_page_next_to_archived_figure_does_not_send_figure_to_vision(tmp_path, monkeypatch):
+    from test_pdf_document_revision import FIXTURES
+
+    data, doc, ctx = _source()
+    figure = OcrPage(layout=LayoutPage(page=1, regions=[
+        Region(kind="chart", bbox=(0.1, 0.1, 0.9, 0.9), text="", caption=""),
+    ]), images=((FIXTURES / "source_page_2.jpg").read_bytes(),), warnings=("paddle_ocr_no_text",))
+    ref = _build(tmp_path, data, doc, {1: figure, 2: OcrPage(warnings=("paddle_ocr_timeout",))},
+                 native=False, total=2)
+    home = lambda: SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(pdf_index, "get_settings", home)
+    monkeypatch.setattr(pdf, "get_settings", home)
+    pipeline = pdf.PdfPipeline()
+    vision = AsyncMock(side_effect=AssertionError("no automatic visual read for an archived figure"))
+    monkeypatch.setattr(pipeline, "_answer_with_vlm", vision)
+    indexed = await pdf_index.index_pdf_revision(ctx, ref, pipeline)
+    row = SimpleNamespace(id=doc.file_id, sha256=doc.sha256, size_bytes=len(data),
+                          storage_key=ctx.storage_key, description=indexed.description)
+    result = await pipeline.read_segment(file_row=row, args={"page_start": 1, "page_end": 2, "question": "Inspect"},
+                                         storage=None)
+    assert result.error and result.extras["figure_pages"] == [1] and result.extras["failed_pages"] == [2]
+    vision.assert_not_awaited()
 
 
 async def test_default_page_read_uses_exact_archived_ocr(tmp_path, monkeypatch):
@@ -89,8 +145,13 @@ async def test_default_page_read_uses_exact_archived_ocr(tmp_path, monkeypatch):
 def labelled_pdf(tmp_path, monkeypatch, request):
     label_mode = getattr(request, 'param', None)
     writer = PdfWriter()
-    for _ in range(6):
-        writer.add_blank_page(width=120, height=90)
+    for number in range(1, 7):
+        page = writer.add_blank_page(width=120, height=90)
+        if number in (2, 5, 6):
+            # These pages have untranscribed visible content, not verified blanks.
+            stream = DecodedStreamObject()
+            stream.set_data(b"0 g 10 10 100 60 re f")
+            page.replace_contents(stream)
     if label_mode != 'absent':
         writer.set_page_label(0, 1, style=PageLabelStyle.LOWERCASE_ROMAN, start=1)
         writer.set_page_label(2, 5, style=PageLabelStyle.DECIMAL, start=1)

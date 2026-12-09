@@ -1,4 +1,4 @@
-"""Independent, offline layout projection. It never supplies transcription text."""
+"""Shared page-layout records and the independent offline layout projection."""
 import os
 import subprocess
 from pathlib import Path
@@ -9,6 +9,7 @@ from .table_data import TableGrid
 
 FIGURE_REGION_KINDS = {"image", "chart"}
 CAPTION_REGION_KINDS = {"vision_footnote", "figure_caption", "image_caption"}
+_FIGURE_PAGE_AUXILIARY = {"aside_text", "number", "seal", "header_image", "footer_image"}
 
 
 def under_figure(figure: NormalizedBox, caption: NormalizedBox) -> bool:
@@ -28,6 +29,12 @@ class Region(BaseModel):
 class LayoutPage(BaseModel):
     page: PageNumber
     regions: list[Region]
+
+    def is_figure_only(self) -> bool:
+        """A located figure with no detected body, caption, table or unknown block."""
+        return (any(r.kind in FIGURE_REGION_KINDS and r.bbox is not None for r in self.regions)
+                and all(r.kind in FIGURE_REGION_KINDS or r.kind in _FIGURE_PAGE_AUXILIARY
+                        for r in self.regions))
 
 
 class Layout(BaseModel):

@@ -331,7 +331,9 @@ class PdfPipeline(Pipeline):
 
     async def index_revision_pages(self, ctx: PipelineContext, pages: list[str], coverage: dict[str, Any]) -> PipelineResult:
         """Index verified component text. No storage, extraction, OCR or figure calls here."""
-        index = self._run_chunked_index if self._needs_chunked_index(pages, []) else self._run_single_index
+        blank = frozenset(coverage.get("blank_pages", ()))
+        use_chunks = self._needs_chunked_index(pages, [], skip_pages=blank) if blank else self._needs_chunked_index(pages, [])
+        index = self._run_chunked_index if use_chunks else self._run_single_index
         with measure_stage("intelligence"):
             return await index(ctx=ctx, text_per_page=pages, described=[], total_pages=len(pages),
                                indexed_pages=coverage["indexed_pages"], partial_reasons=coverage["partial_reasons"],
@@ -340,14 +342,20 @@ class PdfPipeline(Pipeline):
     @staticmethod
     def _revision_sections(pages: list[str], coverage: dict[str, Any]) -> list[dict[str, Any]]:
         # A missing middle page cannot be represented by a 1..processed prefix.
-        failed = set(coverage["failed_pages"])
-        return [fallback_section(title=f"Page {n}", anchor_unit="pages", anchor_value=str(n), summary=text[:160])
-                for n, text in enumerate(pages, 1) if n not in failed]
+        omitted = set(coverage["failed_pages"]) | set(coverage.get("blank_pages", ()))
+        figures = set(coverage.get("figure_pages", ()))
+        return [fallback_section(title=f"Figure page {n}" if n in figures else f"Page {n}",
+                                 anchor_unit="pages", anchor_value=str(n),
+                                 summary="" if n in figures else text[:160])
+                for n, text in enumerate(pages, 1) if n not in omitted]
 
     @staticmethod
     def _merge_revision_coverage(indexed: dict[str, Any], parsed: dict[str, Any]) -> None:
         reasons = list(dict.fromkeys([*indexed["partial_reasons"], *parsed["partial_reasons"]]))
         partial = indexed["indexed_partial"] or parsed["indexed_partial"]
+        if parsed.get("blank_pages"):
+            partial = (parsed["indexed_partial"] or indexed["text_truncated"]
+                       or parsed["indexed_pages"] < parsed["total_pages"] - len(parsed["blank_pages"]))
         indexed.update(parsed, partial_reasons=reasons, indexed_partial=partial)
 
     @staticmethod
@@ -367,10 +375,12 @@ class PdfPipeline(Pipeline):
         self,
         text_per_page: list[str],
         described: list["DescribedImage"],
+        *,
+        skip_pages: frozenset[int] = frozenset(),
     ) -> bool:
-        if len(text_per_page) > MAX_PAGES:
+        if len(text_per_page) - len(skip_pages) > MAX_PAGES:
             return True
-        rendered = render_pages_with_figures(text_per_page, described)
+        rendered = render_pages_with_figures(text_per_page, described, skip_pages=skip_pages)
         return len(rendered) > MAX_TOTAL_TEXT_BYTES
 
     async def _run_single_index(
@@ -388,7 +398,8 @@ class PdfPipeline(Pipeline):
         ocr_document_type: str | None = None,
         revision_coverage: dict[str, Any] | None = None,
     ) -> PipelineResult:
-        body_text_raw = render_pages_with_figures(text_per_page, described)
+        blank = frozenset((revision_coverage or {}).get("blank_pages", ()))
+        body_text_raw = render_pages_with_figures(text_per_page, described, skip_pages=blank)
         body_text = self._truncate(body_text_raw)
         text_truncated = len(body_text_raw) > MAX_TOTAL_TEXT_BYTES
         coverage = self._coverage(
@@ -499,8 +510,9 @@ class PdfPipeline(Pipeline):
         chunk_summaries: list[dict[str, Any]] = []
         truncated_chunks = 0
 
+        blank = frozenset((revision_coverage or {}).get("blank_pages", ()))
         chunks = list(enumerate(
-            self._iter_prompt_chunks(text_per_page, described),
+            self._iter_prompt_chunks(text_per_page, described, skip_pages=blank),
             start=1,
         ))
         sem = asyncio.Semaphore(llm_ingest_concurrency())
@@ -657,6 +669,8 @@ class PdfPipeline(Pipeline):
         self,
         text_per_page: list[str],
         described: list["DescribedImage"],
+        *,
+        skip_pages: frozenset[int] = frozenset(),
     ):
         start = 0
         n_pages = len(text_per_page)
@@ -666,6 +680,7 @@ class PdfPipeline(Pipeline):
                 text_per_page[start:end],
                 described,
                 start_page=start + 1,
+                skip_pages=skip_pages,
             )
             while len(rendered) > MAX_TOTAL_TEXT_BYTES and end - start > 1:
                 end = start + max(1, (end - start) // 2)
@@ -673,12 +688,14 @@ class PdfPipeline(Pipeline):
                     text_per_page[start:end],
                     described,
                     start_page=start + 1,
+                    skip_pages=skip_pages,
                 )
             text_truncated = False
             if len(rendered) > MAX_TOTAL_TEXT_BYTES:
                 rendered = self._truncate(rendered)
                 text_truncated = True
-            yield start + 1, end, rendered, text_truncated
+            if rendered:
+                yield start + 1, end, rendered, text_truncated
             start = end
 
     def _result_from_fields(
@@ -867,8 +884,11 @@ class PdfPipeline(Pipeline):
 
         result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels, resolved_page)
         question = (args.get("question") or "").strip()
+        # The fallback sends a contiguous window. Do not resend archived figures
+        # merely because a neighboring page has no verified transcription.
         if (question and _has_pdf_page_scope(args) and not (args.get("pattern") or "").strip()
-                and result.extras.get("archived_transcription") == "unavailable"):
+                and result.extras.get("archived_transcription") == "unavailable"
+                and not result.extras.get("figure_pages") and not result.extras.get("blank_pages")):
             visual = await self._answer_with_vlm(
                 file_row=file_row, question=question, storage=storage, pdf_bytes=body,
                 args={"page_start": result.extras["page_start"], "page_end": result.extras["page_end"]},
@@ -944,6 +964,12 @@ class PdfPipeline(Pipeline):
                 extras["search_truncated"] = True
         page_stats = stats.pages[first - 1:last]
         extras["failed_pages"] = [pg.page for pg in page_stats if pg.status == "failed"]
+        figure_pages = [pg.page for pg in page_stats if pg.figure_only]
+        if figure_pages:
+            extras["figure_pages"] = figure_pages
+        blank_pages = [pg.page for pg in page_stats if pg.blank]
+        if blank_pages:
+            extras["blank_pages"] = blank_pages
         extras["ocr_pages"] = [pg.page for pg in page_stats if pg.engine in {"paddle_ocr", "apple_vision"}]
         if extras["ocr_pages"]:
             extras.update(ocr_backend=manifest.parser.ocr_backend, ocr_needs_review=True)
@@ -955,9 +981,16 @@ class PdfPipeline(Pipeline):
                 snippets[row.locator.page - first].append(revision.content[row.content_start:row.content_end])
         pages = ["\n\n".join(parts) for parts in snippets]
         if not any(page.strip() for page in pages):
-            extras["archived_transcription"] = "unavailable"
-            return SegmentResult(error="No archived transcription in this page range; inspect the original PDF pages.",
-                                 extras=extras)
+            if len(figure_pages) + len(blank_pages) == len(page_stats):
+                extras["archived_transcription"] = "figure_only" if figure_pages else "blank_only"
+                extras["note"] = ("Figure pages are archived; view the images or original PDF pages." if figure_pages
+                                  else "These original PDF pages are blank and were skipped.")
+                if not pattern:
+                    return SegmentResult(extras=extras)
+            else:
+                extras["archived_transcription"] = "unavailable"
+                return SegmentResult(error="No archived transcription in this page range; inspect the original PDF pages.",
+                                     extras=extras)
         if pattern:
             result = _pdf_pattern_search(
                 pages=pages, pattern=pattern, page_offset=first - 1, total_pages_full=total,
@@ -2548,6 +2581,7 @@ def render_pages_with_figures(
     described: list[DescribedImage],
     *,
     start_page: int = 1,
+    skip_pages: frozenset[int] = frozenset(),
 ) -> str:
     """Build the prompt body, with `[Figure X.Y] ...` lines appended to
     each page's text block."""
@@ -2557,6 +2591,8 @@ def render_pages_with_figures(
 
     chunks: list[str] = []
     for i, t in enumerate(text_per_page, start=start_page):
+        if i in skip_pages:
+            continue
         body = (t or "").strip() or "(no text on this page)"
         figs = by_page.get(i, [])
         if figs:

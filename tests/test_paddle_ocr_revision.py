@@ -36,7 +36,7 @@ def test_automatic_candidates_exclude_native_and_mixed_text_pages():
         # Extractable hidden text is still a native text layer.
         WPage(5, False, ("hidden native text", WImage(b"jpeg", scanned=True))),
     )
-    assert candidate_pages(pages) == (2, 4)
+    assert candidate_pages(pages, recovered={3: "recovered native text"}) == (2, 4)
 
 
 @pytest.fixture(autouse=True)
@@ -161,6 +161,43 @@ def test_native_page_ocr_input_cannot_replace_projected_or_recovered_text(sample
     assert "native_text_recovered_from_original" in revision.manifest.coverage.pages[2].warnings
 
 
+async def test_missing_projection_and_invalid_native_text_get_selected_page_ocr(sample, monkeypatch):
+    import library.document_revisions.paddle_ocr as paddle
+    import library.pipelines.pdf_text as pdf_text
+
+    raw, document, archive = sample
+
+    def parser(data):
+        export = frozen_export(data)
+        blocks = [block for block in export.document.source_blocks if block.locator.page < 3]
+        export.document.content = export.document.content[:blocks[-1].end]
+        export.document.source_blocks = blocks
+        return export
+
+    monkeypatch.setattr(pdf_text, "_extract_page_text", lambda _: "Broken native layer\x00")
+    requested = []
+
+    async def request(client, data, physical_pages, *, endpoint=None):
+        assert len(PdfReader(io.BytesIO(data)).pages) == 2
+        requested.extend(physical_pages)
+        return {2: OcrPage(text=SCAN_TEXT), 3: OcrPage(text="Recovered physical page three")}
+
+    async def check_source():
+        pass
+
+    monkeypatch.setattr(paddle, "_request", request)
+    pages = project_pages(parser(raw), source_sha256=document.sha256)
+    recognized = await recognize_pages(raw, pages, before_send=check_source, endpoint=ENDPOINT)
+    assert requested == [2, 3]
+
+    ref = build_pdf_revision(raw, document=document, filename="fixture.pdf", archive=archive,
+                             parser=parser, enabled=True, paddle_pages=recognized)
+    revision = archive.read(ref, allowed={ref})
+    assert revision.find_literal("Recovered physical page three").hits[0].locator.page == 3
+    assert revision.manifest.coverage.pages[2].engine == "paddle_ocr"
+    assert revision.manifest.coverage.failed == ()
+
+
 def test_ocr_archive_keeps_table_layout_and_review_state(sample):
     data, document, archive = sample
     table = "<table><tr><th rowspan='2'>Field</th><th>Value</th></tr><tr><td>−0.5</td></tr></table>"
@@ -183,6 +220,74 @@ def test_ocr_archive_keeps_table_layout_and_review_state(sample):
     assert grid.cells[0].rowspan == 2 and grid.cells[-1].text == "−0.5"
     assert revision.tables[0].locator.page == 2
     assert len([x for x in revision.source_map if x.kind == "image" and x.locator.page == 2]) == 2
+
+
+@pytest.mark.parametrize(("blocks", "has_text", "figure_only"), [
+    ([{"block_label": "header", "block_content": "Appendix: image reference",
+       "block_bbox": [20, 10, 280, 50]}], True, False),
+    ([{"block_label": "number", "block_content": "99", "block_bbox": [20, 10, 80, 50]}], False, True),
+    ([{"block_label": "text", "block_content": "", "block_bbox": [20, 10, 280, 50]}], False, False),
+    ([{"block_label": "table", "block_content": "", "block_bbox": [20, 10, 280, 50]}], False, False),
+])
+def test_empty_markdown_uses_same_layout_or_keeps_true_omissions(sample, blocks, has_text, figure_only):
+    data, document, archive = sample
+    recognized = _page({"markdown": {"text": ""}, "prunedResult": {
+        "width": 600, "height": 800, "parsing_res_list": [*blocks,
+            {"block_label": "chart", "block_content": "Do not extract chart values",
+             "block_bbox": [20, 60, 540, 600]},
+        ],
+    }}, 2)
+    ref = build_pdf_revision(data, document=document, filename="fixture.pdf", archive=archive,
+                             parser=frozen_export, enabled=True, paddle_pages={2: recognized})
+    revision = archive.read(ref, allowed={ref})
+    preview = archive.read_pdf_page(ref, 2, allowed={ref})
+    assert preview["coverage"]["page"] == 2
+    assert ("figure_page_archived" in preview["coverage"]["warnings"]) == figure_only
+    assert (2 in revision.manifest.coverage.failed) == (not has_text and not figure_only)
+    assert any(s["kind"] == "image" for s in preview["segments"])
+    assert bool(revision.find_literal("Appendix: image reference").hits) == has_text
+    if has_text:
+        hit, = revision.find_literal("Appendix: image reference").hits
+        assert hit.locator.page == 2 and hit.figure is None
+    assert "Do not extract chart values" not in revision.content
+
+
+def test_recovered_header_does_not_certify_missing_body(sample):
+    data, document, archive = sample
+    recognized = _page({"markdown": {"text": ""}, "prunedResult": {
+        "width": 600, "height": 800, "parsing_res_list": [
+            {"block_label": "header", "block_content": "Reference header", "block_bbox": [20, 10, 280, 50]},
+            {"block_label": "text", "block_content": "", "block_bbox": [20, 60, 540, 600]},
+        ],
+    }}, 2)
+    ref = build_pdf_revision(data, document=document, filename="fixture.pdf", archive=archive,
+                             parser=frozen_export, enabled=True, paddle_pages={2: recognized})
+    result = archive.read(ref, allowed={ref})
+    state = result.manifest.coverage.pages[1]
+    assert state.status == "partial" and not state.figure_only
+    assert "paddle_layout_text_incomplete" in state.warnings
+    assert result.find_literal("Reference header").hits[0].locator.page == 2
+
+
+@pytest.mark.parametrize("failure", ["missing_image", "request_timeout"])
+def test_figure_page_requires_both_layout_and_map_asset(sample, failure):
+    data, document, archive = sample
+
+    def parser(pdf):
+        export = frozen_export(pdf)
+        if failure == "missing_image":
+            del export.document.images["images/source_page_2.jpg"]
+        return export
+
+    report = OcrPage(warnings=("paddle_ocr_timeout",)) if failure == "request_timeout" else _page({
+        "markdown": {"text": ""}, "prunedResult": {"width": 600, "height": 800, "parsing_res_list": [
+            {"block_label": "chart", "block_content": "", "block_bbox": [20, 60, 540, 600]},
+        ]},
+    }, 2)
+    ref = build_pdf_revision(data, document=document, filename="fixture.pdf", archive=archive,
+                             parser=parser, enabled=True, paddle_pages={2: report})
+    state = archive.read(ref, allowed={ref}).manifest.coverage.pages[1]
+    assert state.status == "failed" and not state.figure_only
 
 
 async def test_viewer_recognize_uses_internal_ocr_when_enabled(tmp_path, monkeypatch):

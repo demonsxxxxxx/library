@@ -38,6 +38,7 @@ from library.db.models import (
 )
 from library.repositories import audit_events as audit_events_repo
 from library.db.session import session_scope
+from library.document_revisions.encrypted_input import EncryptedDocument
 from library.document_revisions.models import RevisionRef
 from library.pipelines import resolve_pipeline
 from library.pipelines.base import PipelineContext, PipelineResult, TagSuggestion
@@ -167,6 +168,11 @@ async def handle_ingest_file(payload: Mapping[str, Any]) -> None:
                 result = await index_pdf_revision(ctx, ref, pipeline)
             else:
                 result = await pipeline.run(ctx=ctx, storage=storage)
+    except EncryptedDocument as exc:
+        # The file catalogue has no skipped state. Retain the original as
+        # unparsed and terminate this delivery without a failed-task retry.
+        await _mark_failed(file_id, reason="encrypted_document_skipped")
+        raise IngestCancelled("encrypted_document_skipped") from exc
     except Exception:
         await _mark_failed(file_id, reason="pipeline_exception")
         raise

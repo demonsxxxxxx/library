@@ -65,6 +65,10 @@ export function RevisionPdfViewer({entryId,url,page}: {entryId:string;url:string
   const current=data?.revision_id===rid && data.coverage.page===num ? data : null;
   const base=pdfRevisions.url(entryId,rid), regions=current?.layout?.regions || [];
   const coverage=current?.coverage;
+  const figureOnly=coverage?.warnings.includes("figure_page_archived");
+  const blank=coverage?.status==="parsed" && coverage.engine==="none" && coverage.warnings.includes("blank_page_verified");
+  const pageStatus=blank ? (zh ? "空白页，已跳过" : "Blank page skipped")
+    : figureOnly ? (zh ? "图页已归档 · 请核对原图" : "Figure page archived · See original") : `${coverage?.engine} · ${coverage?.status}`;
   return <div className="flex h-full min-h-0 flex-col">
     {versions && <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs">
       {([ ["original",zh?"原件":"Original"], ["text",zh?"文字":"Text"], ["layout",zh?"版面":"Layout"] ] as const).map(([id,label])=>
@@ -80,7 +84,7 @@ export function RevisionPdfViewer({entryId,url,page}: {entryId:string;url:string
         {zh ? "此处显示已存档的解析结果。右侧原页仅在当前文件通过校验后显示。" : "These results are from the archive. The original-page panel displays the page only after verifying the current file."}
       </p>}
       <div className="grid min-h-0 flex-1 grid-cols-1 overflow-auto md:grid-cols-2"><section className="min-w-0 overflow-auto p-4 select-text" aria-label={mode}>
-        {!current ? (!error && <span role="status">{zh?"正在加载本页…":"Loading page…"}</span>) : mode==="text" ? <><p className="mb-3 text-xs text-fg-muted">{coverage?.engine} · {coverage?.status}{coverage?.warnings.map(v=>" · "+v)}</p>
+        {!current ? (!error && <span role="status">{zh?"正在加载本页…":"Loading page…"}</span>) : blank ? <p className="mb-3 text-xs text-fg-muted">{pageStatus}</p> : mode==="text" ? <><p className="mb-3 text-xs text-fg-muted">{pageStatus}{coverage?.warnings.filter(v=>v!=="figure_page_archived").map(v=>" · "+v)}</p>
           {current.segments.map((s,i)=>s.kind==="image"?<Asset key={i} url={base+"/assets/"+s.asset_ids[0]} alt={zh?"存档图件":"Archived image"}/>:<p key={i} className="my-3 whitespace-pre-wrap break-words text-sm">{s.text}</p>)}</>:
           <><p className="mb-3 text-xs text-fg-muted">{!current.layout?.complete ? (current.layout?.warning || (zh?"版面未完整识别":"Layout incomplete")) : (zh?"区域按识别顺序排列；阅读顺序待核对。":"Detected regions; verify reading order against the original.")}</p>
           {!regions.length && <p>{zh?"本页无已识别区域，请核对原页。":"No detected regions on this page; check the original."}</p>}

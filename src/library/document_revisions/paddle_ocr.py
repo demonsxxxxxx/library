@@ -21,11 +21,12 @@ from ._weknora_worker import MAX_PDF_BYTES
 from .archive import ASSET_SCHEME
 from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, LayoutPage, Region, under_figure
 from .models import NormalizedBox
+from .pdf_blank import verified_blank_pages
 from .table_data import Cell, TableGrid
-from .weknora import WPage
+from .weknora import WPage, recover_native_pages, usable_page_text
 
 BACKEND = "paddle-layout-v1"
-PAGE_SELECTION = "missing-text-layer-v1"
+PAGE_SELECTION = "missing-usable-page-text-v2"
 _BATCH_PAGES = 4
 _MAX_REPLY_BYTES = 32 * 1024 * 1024
 _MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -57,13 +58,40 @@ class OcrPage:
     figures: tuple[OcrFigure, ...] = ()
 
 
-def candidate_pages(pages: Sequence[WPage]) -> tuple[int, ...]:
-    # The original per-page signal covers text WeKnora may fail to project.
-    # Also trust any nonblank projected text, including text on a mixed scan page.
+_READABLE_LAYOUT_TEXT = {
+    "text", "reference", "abstract", "paragraph", "title", "paragraph_title", "doc_title",
+    "header", "footer", "figure_title", *CAPTION_REGION_KINDS,
+}
+
+
+def reuse_layout_without_markdown(page: OcrPage) -> tuple[str, bool]:
+    """Recover page-scoped text and flag incomplete text coverage from the same pass."""
+    if page.layout is None or "paddle_ocr_no_text" not in page.warnings:
+        return "", False
+
+    snippets, count, incomplete = [], 0, False
+    for region in page.layout.regions:
+        if region.kind not in _READABLE_LAYOUT_TEXT:
+            incomplete |= region.kind == "table"
+            continue
+        text = re.sub(r"<[^>]*>", "", _IMAGE_LINKS.sub("", region.text)).strip()
+        if region.bbox is None or not usable_page_text(region.text) or not usable_page_text(text):
+            incomplete = True
+            continue
+        count += len(text) + 2
+        if count > _MAX_MARKDOWN:
+            incomplete = True
+            break
+        snippets.append(text)
+    return "\n\n".join(snippets), incomplete
+
+
+def candidate_pages(pages: Sequence[WPage], *, recovered: dict[int, str]) -> tuple[int, ...]:
+    # A native layer is not sufficient when neither extractor produces usable text.
     return tuple(
         p.number for p in pages
-        if not p.has_native_text
-        and not any(isinstance(part, str) and part.strip() for part in p.parts)
+        if p.number not in recovered
+        and not any(isinstance(part, str) and usable_page_text(part) for part in p.parts)
     )
 
 
@@ -313,7 +341,11 @@ async def recognize_pages(
     pdf: bytes, pages: Sequence[WPage], *, before_send: Callable[[], Awaitable[None]],
     endpoint: str | None = None,
 ) -> dict[int, OcrPage]:
-    selected = candidate_pages(pages)
+    recovered = await asyncio.to_thread(recover_native_pages, pdf, tuple(pages))
+    selected = candidate_pages(pages, recovered=recovered)
+    if selected:
+        blank = await asyncio.to_thread(verified_blank_pages, pdf, pages)
+        selected = tuple(n for n in selected if n not in blank)
     if not selected:
         return {}
     if endpoint is None:

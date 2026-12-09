@@ -1,6 +1,5 @@
 """Explicitly enabled local PDF revision build. No ingest, DB, or provider wiring."""
 
-import io
 import json
 from collections.abc import Callable
 from pathlib import PurePath
@@ -29,8 +28,9 @@ from .models import (
     TableRef,
     _Record,
 )
-from .paddle_ocr import BACKEND, PAGE_SELECTION, OcrPage, candidate_pages
-from .weknora import PARSER_ENV, WExport, WImage, WPage, project_pages
+from .paddle_ocr import BACKEND, PAGE_SELECTION, OcrPage, candidate_pages, reuse_layout_without_markdown
+from .pdf_blank import BLANK_PAGE, verified_blank_pages
+from .weknora import PARSER_ENV, WExport, WImage, WPage, project_pages, recover_native_pages, usable_page_text
 
 
 class VisionReply(_Record):
@@ -128,9 +128,10 @@ def build_pdf_revision(
     supplied_ocr = paddle_pages or {}
     if set(supplied_ocr) - {p.number for p in pages}:
         raise ValueError("OCR physical page does not belong to the PDF")
-    # Ignore stale or caller-supplied OCR for any page with a native layer.
-    # WeKnora can omit its projected text, so the original per-page flag matters.
-    eligible = set(candidate_pages(pages))
+    recovered = recover_native_pages(pdf, pages)
+    blank = verified_blank_pages(pdf, pages)
+    # Never replace usable original text with a caller-supplied OCR result.
+    eligible = set(candidate_pages(pages, recovered=recovered)) - blank
     ocr = {number: result for number, result in supplied_ocr.items()
            if number in eligible}
     if any(ASSET_SCHEME in part.lower()
@@ -140,6 +141,10 @@ def build_pdf_revision(
     if recognize_layout is not None:
         layout = recognize_layout(pdf)
         layout.check_source(document.sha256, len(pages))
+        if blank:
+            layout = layout.model_copy(update={"pages": [
+                LayoutPage(page=pg.page, regions=[]) if pg.page in blank else pg for pg in layout.pages
+            ]})
     if ocr:
         existing = {p.page: p for p in layout.pages} if layout else {}
         projected = {n: item.layout for n, item in ocr.items() if item.layout is not None}
@@ -167,7 +172,6 @@ def build_pdf_revision(
     coverage: list[PageCoverage] = []
     offset = 0
     scanned = 0
-    fallback_reader = None
 
     def append(
         text: str, page: int, kind: Literal["native", "image", "vision", "ocr"], asset_id: str | None = None,
@@ -188,7 +192,10 @@ def build_pdf_revision(
         return rows[-1].source_map_id
 
     for page in pages:
-        has_w_text = any(isinstance(part, str) and part.strip() for part in page.parts)
+        if page.number in blank:
+            coverage.append(PageCoverage(page=page.number, engine="none", status="parsed", warnings=(BLANK_PAGE,)))
+            continue
+        has_w_text = any(isinstance(part, str) and usable_page_text(part) for part in page.parts)
         recognized = ocr.get(page.number)
         ocr_text = recognized.text if recognized else ""
         scan: WImage | None = None
@@ -196,9 +203,13 @@ def build_pdf_revision(
         attached: set[str] = set()
         warnings = (["docreader_source_locator_overlap_page_only"]
                     if page.source_locator_overlap else [])
+        if page.document_has_unanchored_images:
+            warnings.append("docreader_document_has_unanchored_images")
+        if page.has_native_text and page.number in eligible:
+            warnings.append("native_text_unusable_on_page")
         for part in page.parts:
             if isinstance(part, str):
-                if part.strip() and not ocr_text:
+                if part.strip() and has_w_text and not ocr_text and "\x00" not in part and "\ufffd" not in part:
                     append(part, page.number, "native")
                 continue
             if part.scanned:
@@ -245,24 +256,30 @@ def build_pdf_revision(
                     warnings=tuple(dict.fromkeys([*warnings, "paddle_ocr_needs_review"])),
                 ))
                 continue
+            layout_text, incomplete = reuse_layout_without_markdown(recognized)
+            if layout_text:
+                append(layout_text, page.number, "ocr")
+                warnings.remove("paddle_ocr_no_text")
+                if incomplete:
+                    warnings.append("paddle_layout_text_incomplete")
+                coverage.append(PageCoverage(
+                    page=page.number, engine="paddle_ocr", status="partial",
+                    warnings=tuple(dict.fromkeys([*warnings, "paddle_layout_text_recovered", "paddle_ocr_needs_review"])),
+                ))
+                continue
+            if (attached and not page.has_native_text and recognized.layout is not None
+                    and "paddle_ocr_no_text" in recognized.warnings and recognized.layout.is_figure_only()):
+                warnings.remove("paddle_ocr_no_text")
+                coverage.append(PageCoverage(
+                    page=page.number, engine="none", status="partial",
+                    warnings=tuple(dict.fromkeys([*warnings, "figure_page_archived"])),
+                ))
+                continue
 
-        if not has_w_text and page.has_native_text:
-            # W's image-area classifier can return only a JPEG for a born-digital
-            # page. Recover the original text of that physical page, not a caption.
-            from pypdf import PdfReader
-            from library.pipelines.pdf_text import _extract_page_text
-
-            try:
-                if fallback_reader is None:
-                    fallback_reader = PdfReader(io.BytesIO(pdf))
-                original_text = (_extract_page_text(fallback_reader.pages[page.number - 1]) or "").strip()
-            except Exception:
-                original_text = ""
-            if (any(c.isalnum() for c in original_text) and "\ufffd" not in original_text
-                    and "\x00" not in original_text and ASSET_SCHEME not in original_text.lower()):
-                append(original_text, page.number, "native")
-                warnings.append("native_text_recovered_from_original")
-                has_w_text = True
+        if original_text := recovered.get(page.number):
+            append(original_text, page.number, "native")
+            warnings.append("native_text_recovered_from_original")
+            has_w_text = True
 
         if has_w_text:
             # W can expose text without proving column order, table structure, or
@@ -280,9 +297,11 @@ def build_pdf_revision(
             ))
         elif scan is not None:
             page_state, text = _transcribe(page, scan, document, vision_model, vision, permit_vision)
-            coverage.append(page_state.model_copy(update={
-                "warnings": ("docreader_source_locator_overlap_page_only", *page_state.warnings),
-            }) if page.source_locator_overlap else page_state)
+            coverage.append(page_state.model_copy(update={"warnings": (
+                *(w for w in warnings if w in (
+                    "docreader_source_locator_overlap_page_only", "docreader_document_has_unanchored_images",
+                )), *page_state.warnings,
+            )}))
             if text:
                 append(text, page.number, "vision", scan_asset_id)
         else:
@@ -305,10 +324,15 @@ def build_pdf_revision(
                             if any(p.source_locator_overlap for p in pages) else "native-recovery-v1"),
         "vision_model": vision_model if vision is not None else None,
     }
+    if any(p.document_has_unanchored_images for p in pages):
+        config_values["unanchored_images"] = "omit-with-document-warning-v1"
     if paddle_pages is not None:
         config_values["ocr_backend"] = BACKEND
         config_values["ocr_page_selection"] = PAGE_SELECTION
         config_values["figure_projection"] = "ocr-crop-caption-v1"
+        config_values["empty_markdown_projection"] = "layout-text-or-figure-page-v1"
+    if blank:
+        config_values["blank_page_policy"] = "structural-no-visible-content-v1"
     config = json.dumps(config_values, sort_keys=True).encode("utf-8")
     has_native = any(p.engine == "text_layer" for p in coverage)
     route = "text" if not scanned else "ocr" if scanned == len(pages) and not has_native else "mixed"

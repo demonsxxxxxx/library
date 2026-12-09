@@ -16,6 +16,7 @@ from library.tasks.ingest_guard import IngestCancelled, check_ingest_delivery
 
 from ._weknora_worker import MAX_PDF_BYTES
 from .archive import RevisionArchive, _archive_path, sha256
+from .encrypted_input import reject_encrypted_input
 from .local_pdf_ocr import BACKEND as APPLE_VISION
 from .models import Coverage, DocumentRef, RevisionRef
 from .native import parse_native
@@ -160,6 +161,7 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
             raise ValueError("revision exceeds 16 MiB input limit")
         buffer.extend(chunk)
     data = bytes(buffer)
+    await asyncio.to_thread(reject_encrypted_input, data, format)
     filename = ctx.display_name or format
     weknora_office = use_office and settings.office_ingest_parser == "weknora-builtin"
     paddle_enabled = (settings.pdf_revision_paddle_ocr_enabled if use_weknora else

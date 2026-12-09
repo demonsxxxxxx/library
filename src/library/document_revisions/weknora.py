@@ -4,7 +4,7 @@ import os
 import re
 import subprocess
 from base64 import b64decode
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Json
 
 from ._weknora_worker import MAX_PDF_PAGES, WEKNORA_COMMIT
 from .models import Digest
+from .archive import ASSET_SCHEME
 
 PARSER_ENV = {"DOCREADER_PDF_RENDER_PARALLELISM": "1"}
 _IMAGE = re.compile(r"!\[[^\]\n]*\]\((images/source_[A-Za-z0-9_]+\.jpg)\)")
@@ -93,6 +94,38 @@ class WPage:
     has_native_text: bool
     parts: tuple[str | WImage, ...]
     source_locator_overlap: bool = False
+    document_has_unanchored_images: bool = False
+
+
+def usable_page_text(text: str) -> bool:
+    return (any(c.isalnum() for c in text) and "\x00" not in text and "\ufffd" not in text
+            and ASSET_SCHEME not in text.lower())
+
+
+def recover_native_pages(pdf: bytes, pages: tuple[WPage, ...]) -> dict[int, str]:
+    """Recover text from the same physical page before deciding whether it needs OCR."""
+    from pypdf import PdfReader
+
+    from library.pipelines.pdf_text import _extract_page_text
+
+    candidates = [page for page in pages if page.has_native_text and not any(
+        isinstance(part, str) and usable_page_text(part) for part in page.parts
+    )]
+    if not candidates:
+        return {}
+    try:
+        reader = PdfReader(BytesIO(pdf))
+    except Exception:
+        return {}
+    result = {}
+    for page in candidates:
+        try:
+            text = (_extract_page_text(reader.pages[page.number - 1]) or "").strip()
+        except Exception:
+            continue
+        if usable_page_text(text):
+            result[page.number] = text
+    return result
 
 
 def _jpeg(encoded: str | None) -> bytes | None:
@@ -172,7 +205,12 @@ def project_pages(result: WExport, *, source_sha256: str) -> tuple[WPage, ...]:
         if text := markdown[cursor:].strip():
             parts.append(text)
         pages.append(WPage(page, has_text, tuple(parts), source_locator_overlap=page in overlap_pages))
-    if (referenced != tags.keys() or scan_count != meta.scanned_page_count
+    unanchored = tags.keys() - referenced
+    if (any(tags[uri] == "scanned_pdf" for uri in unanchored) or scan_count != meta.scanned_page_count
             or meta.text_page_count != total - scan_count):
         raise ValueError("docreader image anchors disagree with PDF coverage metadata")
+    if unanchored:
+        # Without a source range we cannot place the images on any page. Keep
+        # the mapped content, and leave these images available in the original.
+        pages = [replace(page, document_has_unanchored_images=True) for page in pages]
     return tuple(pages)

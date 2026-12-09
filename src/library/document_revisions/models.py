@@ -133,6 +133,14 @@ class PageCoverage(_Record):
     status: Status
     warnings: tuple[str, ...] = ()
 
+    @property
+    def figure_only(self) -> bool:
+        return "figure_page_archived" in self.warnings
+
+    @property
+    def blank(self) -> bool:
+        return self.status == "parsed" and self.engine == "none" and "blank_page_verified" in self.warnings
+
 
 class Coverage(_Record):
     units: Literal["page"] = "page"

@@ -356,6 +356,16 @@ def _validate_projection(revision: Revision) -> None:
             m.parser.ocr_backend != PDF_OCR_BACKENDS[page.engine] or page.status != "partial"
     ) for page in c.pages):
         raise ValueError("OCR page disagrees with its backend or review status")
+    figure_pages = {p.page for p in c.pages if p.figure_only}
+    blank_pages = {p.page for p in c.pages if p.blank}
+    if revision.layout and any(revision.layout.pages[n - 1].regions for n in blank_pages):
+        raise ValueError("verified blank page cannot have layout regions")
+    paddle_backend = PDF_OCR_BACKENDS["paddle_ocr"]
+    if figure_pages and (m.parser.ocr_backend != paddle_backend or revision.layout is None
+                         or revision.layout.versions.get("ocr_backend") != paddle_backend
+                         or any(p.status != "partial" or p.engine != "none" for p in c.pages if p.figure_only)
+                         or any(not revision.layout.pages[n - 1].is_figure_only() for n in figure_pages)):
+        raise ValueError("figure page lacks its verified layout")
     cursor = previous_page = 0
     ids: set[str] = set()
     image_refs: set[tuple[int, str]] = set()
@@ -371,7 +381,7 @@ def _validate_projection(revision: Revision) -> None:
             raise ValueError("invalid PDF locator")
         page = row.locator.page
         start, end = row.content_start, row.content_end
-        if (row.revision_id != m.revision_id or row.source_map_id in ids
+        if (row.revision_id != m.revision_id or row.source_map_id in ids or page in blank_pages
                 or not previous_page <= page <= c.total
                 or not cursor <= start < end <= len(body) or body[cursor:start].strip()
                 or not set(row.asset_ids) <= asset_ids):
@@ -419,11 +429,13 @@ def _validate_projection(revision: Revision) -> None:
             elif row.locator.bbox is not None:
                 raise ValueError("unlinked PDF text cannot claim a bounding box")
     if (body[cursor:].strip() or {asset_id for _, asset_id in image_refs} != asset_ids
-            or not vision_refs <= image_refs or set(engines) != {p.page for p in c.pages if p.status != "failed"}):
+            or not vision_refs <= image_refs or not figure_pages <= {page for page, _ in image_refs}
+            or set(engines) != {p.page for p in c.pages if p.status != "failed" and not p.figure_only and not p.blank}):
         raise ValueError("archive has unmapped content, assets, or coverage")
     if bound_figures != {mid for mid, row in image_rows.items() if row.locator.bbox is not None}:
         raise ValueError("unlinked PDF figure box")
-    if any(not isinstance(t.locator, PdfLocator) or t.locator.page > c.total or t.locator.bbox is not None
+    if any(not isinstance(t.locator, PdfLocator) or t.locator.page > c.total or t.locator.page in blank_pages
+           or t.locator.bbox is not None
            for t in revision.tables):
         raise ValueError("invalid PDF table locator")
 
