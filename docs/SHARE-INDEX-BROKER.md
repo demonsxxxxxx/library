@@ -8,7 +8,8 @@ acknowledges that scanning is complete; Library then publishes the new index.
 ## Choose a source and host
 
 - Use a private, owner-only Library instance and a dedicated, unprivileged API
-  account. Terminate HTTPS at a trusted ingress or the API itself. Keep the API
+  account. Use the same configured origin for the browser and API; an explicit
+  private HTTP origin is supported but does not encrypt credentials. Keep the API
   bearer token private to the owner. If deployed in a container, mount only the
   broker socket, not the CIFS mount, and verify the host-side UID that the
   broker actually sees. Do not run a root API process or give it mount privilege.
@@ -111,7 +112,7 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    CIFS, is at the approved subtree, uses the required SMB security options, and
    is absent from the normal host/API mount namespaces. Do not perform a write
    probe on the real share.
-2. Submit the run through authenticated HTTPS and close the browser. Verify
+2. Submit the run through the configured owner-authenticated origin and close the browser. Verify
    the row is searchable and only derived text, source metadata, and index
    remain on persistent volumes. Check no original or password appears in
    service arguments, environment, diagnostics, caches, or swap. The socket

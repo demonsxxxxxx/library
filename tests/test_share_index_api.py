@@ -135,6 +135,26 @@ async def test_credentials_are_gated_and_never_echoed(candidate):
     assert fake.calls == 0
 
 
+async def test_explicit_private_http_origin(candidate):
+    app, cfg, fake, _ = candidate
+    cfg.share_index_origin = "http://library.test:8091"
+    headers = {**HEADERS, "Origin": cfg.share_index_origin}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=cfg.share_index_origin, headers=headers,
+    ) as client:
+        assert (await client.get(URL)).status_code == 200
+        body = {"username": "owner", "password": SECRET}
+        for address in ("https://library.test:8091", "http://library.test:8092", "http://other.test:8091"):
+            r = await client.post(address + URL + "/runs", json=body)
+            assert r.status_code == 403 and SECRET not in r.text
+        r = await client.post(URL + "/runs", json=body, headers={"Origin": "https://library.test:8091"})
+        assert r.status_code == 403 and fake.calls == 0
+        assert (await client.post(URL + "/runs", json=body, headers={"Authorization": ""})).status_code == 401
+        assert (await _start(client)).status_code == 202
+        assert (await _done(client))["indexed"] == 1
+        assert await _search(client, "蓝色文件夹")
+
+
 async def test_full_refresh_read_only_after_disconnect_and_updates(candidate):
     app, _, fake, tmp = candidate
     raw = fake.items[0].body

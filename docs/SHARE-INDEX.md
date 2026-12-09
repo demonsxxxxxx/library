@@ -22,17 +22,17 @@ This command processes local inputs independently of the SMB service. The broker
 
 ## Enable only for a single owner
 
-Use one Linux Library API process with a local data volume. It holds an exclusive filesystem lock on the private index; a second API process sharing that volume cannot open it. Route the UI and `/v1/share-index` to the same HTTPS origin. Require `LIBRARY_API_TOKEN` and give it only to the owner. The token identifies the private instance, not individual users. Do not set `SHARE_INDEX_OWNER_ONLY=true` on a shared or unauthenticated deployment.
+Use one Linux Library API process with a local data volume. It holds an exclusive filesystem lock on the private index; a second API process sharing that volume cannot open it. Route the UI and `/v1/share-index` to the same configured origin. Require `LIBRARY_API_TOKEN` and give it only to the owner. The token identifies the private instance, not individual users. Do not set `SHARE_INDEX_OWNER_ONLY=true` on a shared or unauthenticated deployment.
 
 | Setting | Required value |
 | --- | --- |
 | `SHARE_INDEX_OWNER_ONLY` | `true` only on the dedicated owner-only instance. Default: `false`. |
-| `SHARE_INDEX_ORIGIN` | The public origin, e.g. `https://library.example.com`, with no path or trailing slash. |
+| `SHARE_INDEX_ORIGIN` | The browser origin, e.g. `https://library.example.com`, with no path or trailing slash. Private deployments can explicitly set an `http://` origin. The browser scheme, host, and port must match. |
 | `SHARE_INDEX_SOCKET` | Absolute path to the local broker's socket. |
 | `SHARE_INDEX_SOURCE_ID` | A versioned identifier matching the broker's approved root. Change the identifier when the source binding changes. |
 | `SHARE_INDEX_SOURCE_LABEL` | A short label displayed to the owner. |
 
-Block bypasses to the API listener. The reverse proxy must overwrite forwarded protocol headers, preserve the public `Host`, and be the only trusted Uvicorn forwarding peer. Do not allow arbitrary trusted proxy addresses. Disable request body logging, buffering credentials to disk, and caching for the share routes. Don't send a password over HTTP, in a URL, or in `.env`. The API refuses new runs with active swap, a piped kernel core-dump collector, or nonzero core limits; configure `LimitCORE=0` or its container equivalent before launch. Also verify process snapshots, hibernation, and telemetry capture are disabled for the entire request and parser chain.
+Block bypasses to the API listener. The reverse proxy must overwrite forwarded protocol headers, preserve the browser `Host` including any non-default port, and be the only trusted Uvicorn forwarding peer. Do not allow arbitrary trusted proxy addresses. Disable request body logging, buffering credentials to disk, and caching for the share routes. HTTP transmits the password and Bearer token without encryption; use HTTPS when the network path is not private and trusted. Do not put passwords in a URL or `.env`. The API refuses new runs when credentials cannot be protected from swap and core dumps. Follow the broker guide for host or isolated-process memory protections, and verify that telemetry does not capture request bodies.
 
 Install the restricted Linux broker as described in [the broker guide](SHARE-INDEX-BROKER.md). Library does not need mount privileges. The broker is configured with the approved share root before users can connect; the settings form cannot select another host or root. Do not enable the feature until an isolated fixture confirms direct authenticated access, effective read-only mode, cleanup after failure, and no persistent original on the candidate host.
 

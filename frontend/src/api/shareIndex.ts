@@ -36,7 +36,7 @@ export class ShareIndexHttpError extends Error {
 
 function endpoint(path: string): URL {
   const url = new URL(`${getBaseUrl()}/v1/share-index${path}`, window.location.href);
-  if (url.protocol !== "https:" || url.origin !== window.location.origin || url.username || url.password) {
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== window.location.origin || url.username || url.password) {
     throw new ShareIndexHttpError(403);
   }
   return url;

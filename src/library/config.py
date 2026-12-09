@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     build_sha: str = "unknown"
     build_id: str = "local"
     library_api_token: str | None = None
-    # Opt in only on a dedicated, owner-only HTTPS instance. No SMB secrets here.
+    # Opt in only on a dedicated, owner-only instance with an explicit origin. No SMB secrets here.
     share_index_owner_only: bool = False
     share_index_isolated_memory: bool = False
     share_index_origin: str = ""

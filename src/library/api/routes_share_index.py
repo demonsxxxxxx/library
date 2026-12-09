@@ -1,4 +1,4 @@
-"""Owner-only HTTPS routes; deliberately separate from the upload catalog."""
+"""Owner-only share routes; deliberately separate from the upload catalog."""
 from __future__ import annotations
 
 import hmac
@@ -72,14 +72,20 @@ def _matches_origin(request: Request, origin: str) -> bool:
         configured = urlsplit(origin)
         if not configured.hostname or configured.username is not None:
             return False
-        if configured.scheme != "https" or origin != f"https://{configured.netloc}":
+        if configured.scheme not in {"http", "https"} or origin != f"{configured.scheme}://{configured.netloc}":
             return False
-        incoming = urlsplit(f"https://{request.headers.get('host', '')}")
         # Uvicorn sets the ASGI scheme after validating a configured trusted proxy.
         # Do not consume X-Forwarded-Proto or X-Forwarded-Host in the application.
-        if request.url.scheme != "https" or incoming.netloc != request.headers.get("host"):
+        if request.url.scheme != configured.scheme:
             return False
-        if (configured.hostname, configured.port or 443) != (incoming.hostname, incoming.port or 443):
+        host = request.headers.get("host", "")
+        incoming = urlsplit(f"{configured.scheme}://{host}")
+        if incoming.netloc != host or incoming.username is not None:
+            return False
+        default_port = 443 if configured.scheme == "https" else 80
+        configured_port = default_port if configured.port is None else configured.port
+        incoming_port = default_port if incoming.port is None else incoming.port
+        if (configured.hostname, configured_port) != (incoming.hostname, incoming_port):
             return False
         return request.method == "GET" or request.headers.get("origin") == origin
     except ValueError:
@@ -96,7 +102,7 @@ async def _authorized(request: Request) -> ShareIndexer:
     ):
         raise HTTPException(404, "disabled")
     if not _matches_origin(request, settings.share_index_origin):
-        raise HTTPException(403, "private_https_required")
+        raise HTTPException(403, "private_origin_required")
     if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()):
         raise HTTPException(401, "unauthorized")
     global _service, _binding, _lease
