@@ -89,7 +89,7 @@ def project_word_images(result, source, data, content, exports):
     def store(raw, asset_id=None):
         if raw[:4] == b"\x01\x00\x00\x00" and raw[40:44] == b" EMF":
             asset_id = asset_id or sha256(raw)
-            return result.store_word_emf(raw) if asset_id in word_emf else None
+            return result.store_office_emf(raw) if asset_id in word_emf else None
         return result.store_image(raw)
 
     export_ids = {}

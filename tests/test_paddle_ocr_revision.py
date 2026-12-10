@@ -229,7 +229,7 @@ def test_ocr_archive_keeps_table_layout_and_review_state(sample):
     ([{"block_label": "text", "block_content": "", "block_bbox": [20, 10, 280, 50]}], False, False),
     ([{"block_label": "table", "block_content": "", "block_bbox": [20, 10, 280, 50]}], False, False),
 ])
-def test_empty_markdown_uses_same_layout_or_keeps_true_omissions(sample, blocks, has_text, figure_only):
+def test_empty_markdown_uses_layout_or_retains_archived_scan(sample, blocks, has_text, figure_only):
     data, document, archive = sample
     recognized = _page({"markdown": {"text": ""}, "prunedResult": {
         "width": 600, "height": 800, "parsing_res_list": [*blocks,
@@ -243,7 +243,8 @@ def test_empty_markdown_uses_same_layout_or_keeps_true_omissions(sample, blocks,
     preview = archive.read_pdf_page(ref, 2, allowed={ref})
     assert preview["coverage"]["page"] == 2
     assert ("figure_page_archived" in preview["coverage"]["warnings"]) == figure_only
-    assert (2 in revision.manifest.coverage.failed) == (not has_text and not figure_only)
+    assert ("image_page_archived_no_text" in preview["coverage"]["warnings"]) == (not has_text and not figure_only)
+    assert 2 not in revision.manifest.coverage.failed
     assert any(s["kind"] == "image" for s in preview["segments"])
     assert bool(revision.find_literal("Appendix: image reference").hits) == has_text
     if has_text:
@@ -269,25 +270,28 @@ def test_recovered_header_does_not_certify_missing_body(sample):
     assert result.find_literal("Reference header").hits[0].locator.page == 2
 
 
-@pytest.mark.parametrize("failure", ["missing_image", "request_timeout"])
-def test_figure_page_requires_both_layout_and_map_asset(sample, failure):
+@pytest.mark.parametrize("failure", ["missing_image", "missing_figure_image", "request_timeout", "invalid_layout"])
+def test_no_text_does_not_hide_missing_assets_or_ocr_errors(sample, failure):
     data, document, archive = sample
 
     def parser(pdf):
         export = frozen_export(pdf)
-        if failure == "missing_image":
+        if failure in {"missing_image", "missing_figure_image"}:
             del export.document.images["images/source_page_2.jpg"]
         return export
 
-    report = OcrPage(warnings=("paddle_ocr_timeout",)) if failure == "request_timeout" else _page({
-        "markdown": {"text": ""}, "prunedResult": {"width": 600, "height": 800, "parsing_res_list": [
-            {"block_label": "chart", "block_content": "", "block_bbox": [20, 60, 540, 600]},
-        ]},
-    }, 2)
+    if failure == "request_timeout":
+        report = OcrPage(warnings=("paddle_ocr_timeout",))
+    else:
+        layout = {"width": 600, "height": 800, "parsing_res_list": [
+            {"block_label": "chart" if failure == "missing_figure_image" else "text",
+             "block_content": "", "block_bbox": [20, 60, 540, 600]},
+        ]}
+        report = _page({"markdown": {"text": ""}, "prunedResult": layout if failure != "invalid_layout" else {}}, 2)
     ref = build_pdf_revision(data, document=document, filename="fixture.pdf", archive=archive,
                              parser=parser, enabled=True, paddle_pages={2: report})
     state = archive.read(ref, allowed={ref}).manifest.coverage.pages[1]
-    assert state.status == "failed" and not state.figure_only
+    assert state.status == "failed" and not state.figure_only and not state.image_only
 
 
 async def test_viewer_recognize_uses_internal_ocr_when_enabled(tmp_path, monkeypatch):

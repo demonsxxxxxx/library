@@ -16,7 +16,7 @@ from uuid import UUID
 from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, Layout, under_figure
 from .models import (
     EMF_MIME, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, EvidenceHit, FigureLink, LiteralResult,
-    Manifest, OfficeLocator, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, Status, TableData,
+    Manifest, OfficeLocator, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, Status, TableData, XlsxInput,
 )
 
 ASSET_SCHEME = "kb-asset://"
@@ -333,9 +333,9 @@ def _validate_projection(revision: Revision) -> None:
     c = m.coverage
     asset_ids = {asset.asset_id for asset in m.assets}
     if any(asset.mime == EMF_MIME for asset in m.assets) and not (
-        isinstance(m.input, DocxInput) and m.parser.name == "weknora-office-builtin"
+        isinstance(m.input, (DocxInput, XlsxInput)) and m.parser.name == "weknora-office-builtin"
     ):
-        raise ValueError("EMF attachments require a WeKnora Word revision")
+        raise ValueError("EMF attachments require a WeKnora Word or Excel revision")
     if len(asset_ids) != len(m.assets) or c.image_count != len(asset_ids):
         raise ValueError("invalid asset inventory")
     if isinstance(m.input, PdfInput) == isinstance(c, DocumentCoverage):
@@ -357,6 +357,7 @@ def _validate_projection(revision: Revision) -> None:
     ) for page in c.pages):
         raise ValueError("OCR page disagrees with its backend or review status")
     figure_pages = {p.page for p in c.pages if p.figure_only}
+    image_only_pages = {p.page for p in c.pages if p.image_only}
     blank_pages = {p.page for p in c.pages if p.blank}
     if revision.layout and any(revision.layout.pages[n - 1].regions for n in blank_pages):
         raise ValueError("verified blank page cannot have layout regions")
@@ -366,6 +367,12 @@ def _validate_projection(revision: Revision) -> None:
                          or any(p.status != "partial" or p.engine != "none" for p in c.pages if p.figure_only)
                          or any(not revision.layout.pages[n - 1].is_figure_only() for n in figure_pages)):
         raise ValueError("figure page lacks its verified layout")
+    if image_only_pages and (m.parser.ocr_backend != paddle_backend or revision.layout is None
+                             or revision.layout.versions.get("ocr_backend") != paddle_backend
+                             or image_only_pages & figure_pages
+                             or any(p.status != "partial" or p.engine != "none" or "paddle_ocr_no_text" not in p.warnings
+                                    for p in c.pages if p.image_only)):
+        raise ValueError("image-only page lacks its empty OCR result")
     cursor = previous_page = 0
     ids: set[str] = set()
     image_refs: set[tuple[int, str]] = set()
@@ -429,8 +436,9 @@ def _validate_projection(revision: Revision) -> None:
             elif row.locator.bbox is not None:
                 raise ValueError("unlinked PDF text cannot claim a bounding box")
     if (body[cursor:].strip() or {asset_id for _, asset_id in image_refs} != asset_ids
-            or not vision_refs <= image_refs or not figure_pages <= {page for page, _ in image_refs}
-            or set(engines) != {p.page for p in c.pages if p.status != "failed" and not p.figure_only and not p.blank}):
+            or not vision_refs <= image_refs or not (figure_pages | image_only_pages) <= {page for page, _ in image_refs}
+            or set(engines) != {p.page for p in c.pages if p.status != "failed"
+                                and not p.figure_only and not p.image_only and not p.blank}):
         raise ValueError("archive has unmapped content, assets, or coverage")
     if bound_figures != {mid for mid, row in image_rows.items() if row.locator.bbox is not None}:
         raise ValueError("unlinked PDF figure box")

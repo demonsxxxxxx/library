@@ -14,6 +14,7 @@ from .models import (
     Coverage,
     DocumentRef,
     Identity,
+    IMAGE_PAGE_NO_TEXT,
     Manifest,
     NormalizedBox,
     PageCoverage,
@@ -290,6 +291,16 @@ def build_pdf_revision(
             coverage.append(PageCoverage(
                 page=page.number, engine="text_layer", status="partial", warnings=tuple(warnings),
             ))
+        elif (scan_asset_id is not None and recognized is not None
+              and recognized.layout is not None
+              and "paddle_ocr_no_text" in recognized.warnings
+              and "paddle_ocr_layout_missing_or_invalid" not in recognized.warnings):
+            # A normal OCR response can be empty on an archived scan. Keep the
+            # page image and diagnostics without claiming the original is blank.
+            coverage.append(PageCoverage(
+                page=page.number, engine="none", status="partial",
+                warnings=tuple(dict.fromkeys([*warnings, IMAGE_PAGE_NO_TEXT])),
+            ))
         elif recognized is not None:
             coverage.append(PageCoverage(
                 page=page.number, engine="none", status="failed",
@@ -330,7 +341,7 @@ def build_pdf_revision(
         config_values["ocr_backend"] = BACKEND
         config_values["ocr_page_selection"] = PAGE_SELECTION
         config_values["figure_projection"] = "ocr-crop-caption-v1"
-        config_values["empty_markdown_projection"] = "layout-text-or-figure-page-v1"
+        config_values["empty_markdown_projection"] = "layout-text-figure-or-archived-scan-v2"
     if blank:
         config_values["blank_page_policy"] = "structural-no-visible-content-v1"
     config = json.dumps(config_values, sort_keys=True).encode("utf-8")

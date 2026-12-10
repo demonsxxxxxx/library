@@ -81,6 +81,30 @@ Rules:
 
 ## Testing Requirements
 
+### Distinguish empty OCR from a failed PDF page
+
+For the WeKnora PDF archive, an empty, valid PaddleOCR result can leave a
+verified page image with no transcription. Record `image_page_archived_no_text`
+as partial coverage and keep the physical page available. Exclude it from
+failed-page counts and text indexing. This is not evidence that the source
+page was blank. A missing page image, OCR timeout, or invalid OCR response
+must not be accepted as an archived page on this basis.
+
+For WeKnora XLSX ingest, an archive of validated images can also have no
+transcription. When OCR is disabled, not applicable to original EMF attachments,
+or returns valid empty results, keep the images and build a catalogue summary
+from the original filename, visible sheet names and archived image count. Keep
+metadata terms out of the source map and report zero indexed body text. Do not
+use this fallback for OCR service errors or a workbook with no archived images.
+
+### Budget Excel address verification on content-bearing cells
+
+Stream the worksheet XML without expanding its declared dimensions. Excel may
+serialize a fully formatted column as a million empty cells. Skip those empty
+elements before charging the Office address budget; still count cells with
+values or formulas, even when a formula has no cached display value. Keep the
+existing Office package limits and verify original coordinates for citations.
+
 ### Tear down process-wide singletons at module boundaries
 
 `worker_lifecycle._runner` (and any future process-wide singleton) must be

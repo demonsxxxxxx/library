@@ -15,13 +15,14 @@ from ._anydoc_worker import MAX_OUTPUT, check_package
 from ._weknora_office_worker import MAX_WORD_COPY
 from ._weknora_worker import WEKNORA_COMMIT
 from .anydoc_source import Original, norm
-from .archive import ASSET_SCHEME, sha256
-from .models import DocumentCoverage, ParserStamp, TableData
+from .archive import ASSET_SCHEME, image_markdown, sha256
+from .models import EMF_MIME, DocumentCoverage, ParserStamp, TableData
 from .native import ParsedDocument
 from .paddle_ocr import BACKEND, recognize_images
 from .weknora_word_images import has_word_text, project_word_images
 
 PARSER_NAME = "weknora-office-builtin"
+XLSX_IMAGES_NO_TEXT = "xlsx_images_archived_no_text"
 PARSERS = {"docx": "Docx2Parser", "xlsx": "ExcelParser", "pptx": "MarkitdownParser"}
 _SLIDE = re.compile(r"^<!-- Slide number: (\d+) -->[ \t]*$", re.M)
 _IMG = re.compile(r"!\[[^\]\r\n]*\]\(([^\s)]+)(?:[ \t]+[^\r\n)]*)?\)")
@@ -196,14 +197,20 @@ def _project(data, document, filename, fmt, out, *, original_size, input_sha):
         locations[name].add(loc)
     seen = set()
 
-    def add_image(blob, loc):
+    def add_image(blob, loc, *, original_emf=False):
         key = sha256(blob), loc
         if key not in seen:
             result.add("\n\n", loc)
-            if result.image(blob, loc):
+            if original_emf:
+                asset = result.store_office_emf(blob)
+                if asset is not None:
+                    result.add(image_markdown(asset, attachment=True), loc, "image", asset=asset)
+                    seen.add(key)
+                    return
+            elif result.image(blob, loc):
                 seen.add(key)
-            else:
-                source.warnings.add("unsupported_media_kept_in_original")
+                return
+            source.warnings.add("unsupported_media_kept_in_original")
 
     with ZipFile(io.BytesIO(data)) as package:
         for path in package.namelist():
@@ -212,7 +219,7 @@ def _project(data, document, filename, fmt, out, *, original_size, input_sha):
             if not locations[path]:
                 source.warnings.add("image_occurrence_not_verified")
             for loc in sorted(locations[path] or {source.document}, key=lambda item: item.model_dump_json()):
-                add_image(package.read(path), loc)
+                add_image(package.read(path), loc, original_emf=fmt == "xlsx" and path.lower().endswith(".emf"))
     original_ids = {key[0] for key in seen}
     for blob in out["images"].values():
         try:
@@ -250,10 +257,16 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
     else:
         native = any(r.kind == "native" and part.strip() for r, part in zip(result.rows, result.fragments, strict=True))
     use_paddle = office_ocr_enabled(fmt, paddle)
-    if use_paddle and result.assets:
-        reports = await recognize_images(result.assets, before_send=before_send)
+    ocr_assets = {key: blob for key, blob in result.assets.items() if result.inventory[key].mime != EMF_MIME}
+    if len(ocr_assets) != len(result.assets) and fmt == "xlsx":
+        warnings.add("xlsx_emf_not_transcribed")
+    reports = {}
+    if use_paddle and ocr_assets:
+        reports = await recognize_images(ocr_assets, before_send=before_send)
+        if reports.keys() != ocr_assets.keys():
+            raise ValueError("Office OCR result does not cover its request")
         for row in list(result.rows):
-            if row.kind != "image":
+            if row.kind != "image" or row.asset_ids[0] not in ocr_assets:
                 continue
             report = reports[row.asset_ids[0]]
             warnings.update(report.warnings)
@@ -265,9 +278,20 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
         warnings.add("images_not_transcribed")
     has_ocr = any(r.kind == "ocr" for r in result.rows)
     if not (native or has_ocr):
-        raise ValueError("docreader produced no readable Office text")
+        # Keep image evidence even when recognition legitimately returns no text.
+        # A missing, invalid or failed recognition result is not an empty result.
+        image_only = fmt == "xlsx" and bool(result.assets) and all(
+            r.layout is not None and "paddle_ocr_no_text" in r.warnings
+            and "paddle_ocr_layout_missing_or_invalid" not in r.warnings
+            for r in reports.values()
+        )
+        if not image_only:
+            raise ValueError("docreader produced no readable Office text")
+        warnings.add(XLSX_IMAGES_NO_TEXT)
     backend = BACKEND if use_paddle else None
     config = [fmt, out["versions"], backend]
+    if XLSX_IMAGES_NO_TEXT in warnings:
+        config.append("xlsx-images-metadata-summary-v1")
     if fmt == "docx":
         config.extend(("inline-images-v1", "original-table-grids-v1", "word-footnotes-no-headers-footers-v2",
                        "word-original-figure-captions-no-ocr-v1"))

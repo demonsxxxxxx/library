@@ -9,6 +9,7 @@ from .table_data import TableGrid
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Identity = Annotated[str, StringConstraints(min_length=1)]
 Status = Literal["parsed", "partial", "failed"]
+IMAGE_PAGE_NO_TEXT = "image_page_archived_no_text"
 PageNumber = Annotated[int, Field(ge=1)]
 MapId = Annotated[str, StringConstraints(pattern=r"^map-[1-9][0-9]*$")]
 Unit = Annotated[float, Field(ge=0, le=1)]
@@ -136,6 +137,10 @@ class PageCoverage(_Record):
     @property
     def figure_only(self) -> bool:
         return "figure_page_archived" in self.warnings
+
+    @property
+    def image_only(self) -> bool:
+        return IMAGE_PAGE_NO_TEXT in self.warnings
 
     @property
     def blank(self) -> bool:

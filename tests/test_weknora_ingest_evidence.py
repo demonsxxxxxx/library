@@ -1,4 +1,5 @@
 """Default PDF retrieval and delivery retries use verified revision evidence."""
+import base64
 import io
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -55,9 +56,9 @@ async def test_figure_only_has_original_page_but_no_indexed_text(tmp_path, monke
     ]), images=((FIXTURES / "source_page_2.jpg").read_bytes(),), warnings=("paddle_ocr_no_text",))
     ref = _build(tmp_path, data, doc, {1: page}, native=False)
     pipeline = pdf.PdfPipeline()
-    home = lambda: SimpleNamespace(library_home=tmp_path)
-    monkeypatch.setattr(pdf_index, "get_settings", home)
-    monkeypatch.setattr(pdf, "get_settings", home)
+    settings = SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(pdf_index, "get_settings", lambda: settings)
+    monkeypatch.setattr(pdf, "get_settings", lambda: settings)
     monkeypatch.setattr(pdf_index, "check_ingest_delivery", AsyncMock())
     index = AsyncMock(side_effect=AssertionError("no text summary for figure-only PDF"))
     vision = AsyncMock(side_effect=AssertionError("no automatic visual read for an archived figure"))
@@ -86,9 +87,9 @@ async def test_failed_page_next_to_archived_figure_does_not_send_figure_to_visio
     ]), images=((FIXTURES / "source_page_2.jpg").read_bytes(),), warnings=("paddle_ocr_no_text",))
     ref = _build(tmp_path, data, doc, {1: figure, 2: OcrPage(warnings=("paddle_ocr_timeout",))},
                  native=False, total=2)
-    home = lambda: SimpleNamespace(library_home=tmp_path)
-    monkeypatch.setattr(pdf_index, "get_settings", home)
-    monkeypatch.setattr(pdf, "get_settings", home)
+    settings = SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(pdf_index, "get_settings", lambda: settings)
+    monkeypatch.setattr(pdf, "get_settings", lambda: settings)
     pipeline = pdf.PdfPipeline()
     vision = AsyncMock(side_effect=AssertionError("no automatic visual read for an archived figure"))
     monkeypatch.setattr(pipeline, "_answer_with_vlm", vision)
@@ -98,6 +99,52 @@ async def test_failed_page_next_to_archived_figure_does_not_send_figure_to_visio
     result = await pipeline.read_segment(file_row=row, args={"page_start": 1, "page_end": 2, "question": "Inspect"},
                                          storage=None)
     assert result.error and result.extras["figure_pages"] == [1] and result.extras["failed_pages"] == [2]
+    vision.assert_not_awaited()
+
+
+async def test_scan_with_no_ocr_text_is_catalogued_and_read_without_vision(tmp_path, monkeypatch):
+    from test_pdf_document_revision import FIXTURES
+
+    data, doc, ctx = _source()
+    scan = "images/source_page_1.jpg"
+    content = f"![scan]({scan})"
+    export = WExport.model_validate(dict(
+        source_sha256=doc.sha256, parser_commit=WEKNORA_COMMIT, runtime_versions={}, has_native_text=[False],
+        document=dict(content=content,
+                      images={scan: base64.b64encode((FIXTURES / "source_page_2.jpg").read_bytes()).decode()},
+                      source_blocks=[dict(start=0, end=len(content), locator=dict(type="pdf", page=1))],
+                      metadata=dict(page_count=1, scanned_page_count=1, text_page_count=0,
+                                    image_source_types=f'{{"{scan}":"scanned_pdf"}}')),
+    ))
+    report = OcrPage(layout=LayoutPage(page=1, regions=[
+        Region(kind="text", bbox=(0.0, 0.0, 1.0, 1.0), text="", caption=""),
+    ]), warnings=("paddle_ocr_no_text",))
+    archive = RevisionArchive(tmp_path)
+    ref = build_pdf_revision(data, document=doc, filename="fixture.pdf", archive=archive,
+                             parser=lambda _: export, enabled=True, paddle_pages={1: report})
+    preview = archive.read_pdf_page(ref, 1, allowed={ref})
+    assert [segment["kind"] for segment in preview["segments"]] == ["image"]
+    pipeline = pdf.PdfPipeline()
+    settings = SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(pdf_index, "get_settings", lambda: settings)
+    monkeypatch.setattr(pdf, "get_settings", lambda: settings)
+    index = AsyncMock(side_effect=AssertionError("no text summary for an archived scan with no text"))
+    vision = AsyncMock(side_effect=AssertionError("no automatic vision fallback for an archived scan with no text"))
+    monkeypatch.setattr(pipeline, "index_revision_pages", index)
+    monkeypatch.setattr(pipeline, "_answer_with_vlm", vision)
+
+    indexed = await pdf_index.index_pdf_revision(ctx, ref, pipeline)
+    coverage = indexed.description["coverage"]
+    assert coverage["archived_pages"] == 1 and coverage["indexed_pages"] == 0
+    assert coverage["image_only_pages"] == [1] and coverage["failed_pages"] == []
+    assert "blank_pages" not in coverage and "figure_pages" not in coverage
+    assert indexed.description["sections"][0]["anchor"]["value"] == "1"
+    row = SimpleNamespace(id=doc.file_id, sha256=doc.sha256, size_bytes=len(data),
+                          storage_key=ctx.storage_key, description=indexed.description)
+    result = await pipeline.read_segment(file_row=row, args={"page_start": 1, "question": "Inspect"}, storage=None)
+    assert result.error is None and result.text == ""
+    assert result.extras["archived_transcription"] == "image_only" and result.extras["failed_pages"] == []
+    index.assert_not_awaited()
     vision.assert_not_awaited()
 
 

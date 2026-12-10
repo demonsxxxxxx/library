@@ -331,8 +331,10 @@ class PdfPipeline(Pipeline):
 
     async def index_revision_pages(self, ctx: PipelineContext, pages: list[str], coverage: dict[str, Any]) -> PipelineResult:
         """Index verified component text. No storage, extraction, OCR or figure calls here."""
-        blank = frozenset(coverage.get("blank_pages", ()))
-        use_chunks = self._needs_chunked_index(pages, [], skip_pages=blank) if blank else self._needs_chunked_index(pages, [])
+        skipped = self._revision_pages_skipped_in_prompt(coverage)
+        use_chunks = (
+            self._needs_chunked_index(pages, [], skip_pages=skipped) if skipped else self._needs_chunked_index(pages, [])
+        )
         index = self._run_chunked_index if use_chunks else self._run_single_index
         with measure_stage("intelligence"):
             return await index(ctx=ctx, text_per_page=pages, described=[], total_pages=len(pages),
@@ -340,11 +342,16 @@ class PdfPipeline(Pipeline):
                                ocr_used=False, ocr_pages_done=0, revision_coverage=coverage)
 
     @staticmethod
+    def _revision_pages_skipped_in_prompt(coverage: dict[str, Any]) -> frozenset[int]:
+        return frozenset(coverage.get("blank_pages", ())) | frozenset(coverage.get("image_only_pages", ()))
+
+    @staticmethod
     def _revision_sections(pages: list[str], coverage: dict[str, Any]) -> list[dict[str, Any]]:
         # A missing middle page cannot be represented by a 1..processed prefix.
         omitted = set(coverage["failed_pages"]) | set(coverage.get("blank_pages", ()))
         figures = set(coverage.get("figure_pages", ()))
-        return [fallback_section(title=f"Figure page {n}" if n in figures else f"Page {n}",
+        images = set(coverage.get("image_only_pages", ()))
+        return [fallback_section(title=f"Figure page {n}" if n in figures else f"Image page {n}" if n in images else f"Page {n}",
                                  anchor_unit="pages", anchor_value=str(n),
                                  summary="" if n in figures else text[:160])
                 for n, text in enumerate(pages, 1) if n not in omitted]
@@ -398,8 +405,8 @@ class PdfPipeline(Pipeline):
         ocr_document_type: str | None = None,
         revision_coverage: dict[str, Any] | None = None,
     ) -> PipelineResult:
-        blank = frozenset((revision_coverage or {}).get("blank_pages", ()))
-        body_text_raw = render_pages_with_figures(text_per_page, described, skip_pages=blank)
+        skipped = self._revision_pages_skipped_in_prompt(revision_coverage or {})
+        body_text_raw = render_pages_with_figures(text_per_page, described, skip_pages=skipped)
         body_text = self._truncate(body_text_raw)
         text_truncated = len(body_text_raw) > MAX_TOTAL_TEXT_BYTES
         coverage = self._coverage(
@@ -510,9 +517,9 @@ class PdfPipeline(Pipeline):
         chunk_summaries: list[dict[str, Any]] = []
         truncated_chunks = 0
 
-        blank = frozenset((revision_coverage or {}).get("blank_pages", ()))
+        skipped = self._revision_pages_skipped_in_prompt(revision_coverage or {})
         chunks = list(enumerate(
-            self._iter_prompt_chunks(text_per_page, described, skip_pages=blank),
+            self._iter_prompt_chunks(text_per_page, described, skip_pages=skipped),
             start=1,
         ))
         sem = asyncio.Semaphore(llm_ingest_concurrency())
@@ -884,11 +891,11 @@ class PdfPipeline(Pipeline):
 
         result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels, resolved_page)
         question = (args.get("question") or "").strip()
-        # The fallback sends a contiguous window. Do not resend archived figures
-        # merely because a neighboring page has no verified transcription.
+        # The fallback sends a contiguous window. Do not resend image-only, figure
+        # or blank pages merely because a neighboring page lacks a transcription.
         if (question and _has_pdf_page_scope(args) and not (args.get("pattern") or "").strip()
                 and result.extras.get("archived_transcription") == "unavailable"
-                and not result.extras.get("figure_pages") and not result.extras.get("blank_pages")):
+                and not any(result.extras.get(key) for key in ("figure_pages", "blank_pages", "image_only_pages"))):
             visual = await self._answer_with_vlm(
                 file_row=file_row, question=question, storage=storage, pdf_bytes=body,
                 args={"page_start": result.extras["page_start"], "page_end": result.extras["page_end"]},
@@ -967,6 +974,9 @@ class PdfPipeline(Pipeline):
         figure_pages = [pg.page for pg in page_stats if pg.figure_only]
         if figure_pages:
             extras["figure_pages"] = figure_pages
+        image_only_pages = [pg.page for pg in page_stats if pg.image_only]
+        if image_only_pages:
+            extras["image_only_pages"] = image_only_pages
         blank_pages = [pg.page for pg in page_stats if pg.blank]
         if blank_pages:
             extras["blank_pages"] = blank_pages
@@ -981,10 +991,16 @@ class PdfPipeline(Pipeline):
                 snippets[row.locator.page - first].append(revision.content[row.content_start:row.content_end])
         pages = ["\n\n".join(parts) for parts in snippets]
         if not any(page.strip() for page in pages):
-            if len(figure_pages) + len(blank_pages) == len(page_stats):
-                extras["archived_transcription"] = "figure_only" if figure_pages else "blank_only"
-                extras["note"] = ("Figure pages are archived; view the images or original PDF pages." if figure_pages
-                                  else "These original PDF pages are blank and were skipped.")
+            if len(figure_pages) + len(image_only_pages) + len(blank_pages) == len(page_stats):
+                if image_only_pages:
+                    extras.update(archived_transcription="image_only",
+                                  note="Page images are archived; no text was recognized. View the original pages.")
+                elif figure_pages:
+                    extras.update(archived_transcription="figure_only",
+                                  note="Figure pages are archived; view the images or original PDF pages.")
+                else:
+                    extras.update(archived_transcription="blank_only",
+                                  note="These original PDF pages are blank and were skipped.")
                 if not pattern:
                     return SegmentResult(extras=extras)
             else:

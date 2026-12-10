@@ -326,6 +326,11 @@ class Original:
                         cells = []
                         rr = None
                         for c in row.iterchildren(x+"c"):
+                            typ = c.get("t", "n")
+                            # Excel can serialize an entire formatted column as empty cells.
+                            # Keep the budget for cells that may carry values, including formulas.
+                            if not len(c) and typ in {"n", "inlineStr"}:
+                                continue
                             self.budget()
                             address = c.get("r")
                             if not address:
@@ -334,7 +339,7 @@ class Original:
                             if rr not in (None, r) or not 1 <= r <= 1048576 or not 1 <= col <= 16384:
                                 raise ValueError("invalid worksheet address")
                             rr = r
-                            typ, raw = c.get("t", "n"), c.findtext(x+"v", "")
+                            raw = c.findtext(x+"v", "")
                             if typ == "inlineStr":
                                 value = "".join(n.text or "" for n in c.iter(x+"t"))
                             elif typ == "s":

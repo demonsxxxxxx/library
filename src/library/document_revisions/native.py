@@ -74,9 +74,9 @@ class ParsedDocument:
         self.inventory[asset_id] = asset
         return asset_id
 
-    def store_word_emf(self, blob):
-        """Keep linked Word EMF bytes as an opaque attachment, never as OCR input."""
-        if self.format != "docx" or len(blob) < 88 or blob[40:44] != b" EMF":
+    def store_office_emf(self, blob):
+        """Keep original Office EMF bytes as an opaque attachment, never as OCR input."""
+        if self.format not in {"docx", "xlsx"} or len(blob) < 88 or blob[40:44] != b" EMF":
             return None
         kind, header_size = struct.unpack_from("<II", blob)
         version, total, records = struct.unpack_from("<III", blob, 44)

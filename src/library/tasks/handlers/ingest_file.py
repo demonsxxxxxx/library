@@ -162,7 +162,7 @@ async def handle_ingest_file(payload: Mapping[str, Any]) -> None:
         with measure_stage("pipeline_total"):
             if office_format:
                 from library.document_revisions.office import index_office_revision
-                result = await index_office_revision(ctx, ref, office_format)
+                result = await index_office_revision(ctx, ref, office_format, storage=storage)
             elif external_pdf:
                 from library.document_revisions.pdf_index import index_pdf_revision
                 result = await index_pdf_revision(ctx, ref, pipeline)

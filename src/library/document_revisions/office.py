@@ -2,17 +2,24 @@
 import io
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from zipfile import ZipFile
 
+from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+from library.pipelines._long_index import build_retrieval_extra, fallback_section, renumber_sections
+from library.pipelines.base import PipelineResult
+
+from ._anydoc_worker import MAX_INPUT
 from .archive import sha256
 from .models import DocumentCoverage, OfficeLocator, ParserStamp, TableData
 from .native import ParsedDocument
 from .office_source import SourceIndex
 from .table_data import Cell, TableGrid
+from .weknora_office import PARSER_NAME as WEKNORA_OFFICE, XLSX_IMAGES_NO_TEXT
 
 
 def run_worker(data, fmt, python):
@@ -107,7 +114,57 @@ def parse_office(data, *, document, filename, format, python, worker=run_worker)
     return result
 
 
-async def index_office_revision(ctx, ref, fmt):
+def _visible_sheet_names(data: bytes) -> list[str]:
+    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    try:
+        return [sheet.title for sheet in book.worksheets if sheet.sheet_state == "visible"]
+    finally:
+        book.close()
+
+
+async def _summarize_xlsx_images(ctx, revision, storage, coverage):
+    import asyncio
+
+    manifest = revision.manifest
+    size = manifest.source_version.size_bytes
+    if storage is None or size > MAX_INPUT:
+        raise ValueError("verified Excel original required for image summary")
+    data = bytearray()
+    async for chunk in storage.get(ctx.storage_key):
+        if len(data) + len(chunk) > size:
+            raise ValueError("Excel original no longer matches its revision")
+        data.extend(chunk)
+    if len(data) != size or sha256(data) != manifest.source_version.sha256:
+        raise ValueError("Excel original no longer matches its revision")
+    sheets = await asyncio.to_thread(_visible_sheet_names, bytes(data))
+
+    name = manifest.input.filename
+    title = " ".join(Path(name).stem.split())
+    zh = any(re.search(r"[\u4e00-\u9fff]", value) for value in (title, *sheets))
+    image_count = len(manifest.assets)
+    listed = ("、" if zh else ", ").join(sheets[:6])
+    if len(sheets) > 6:
+        listed += "…"
+    if zh:
+        sheet_note = f"{len(sheets)} 个工作表（{listed}），" if listed else ""
+        summary = f"《{title}》：{sheet_note}已归档 {image_count} 张图片，未识别到正文。"
+        note = "工作表名称来自原件；图像内容未转录，请查看原件。"
+    else:
+        sheet_note = f"{len(sheets)} worksheets ({listed}); " if listed else ""
+        summary = f"{title}: {sheet_note}{image_count} archived images; no body text was recognized."
+        note = "Worksheet names are from the original; see the workbook for the untranscribed images."
+    sections = renumber_sections([
+        fallback_section(title=sheet, anchor_unit="sheet", anchor_value=sheet, summary="", key_terms=[sheet])
+        for sheet in sheets[:200]
+    ])
+    coverage.update(source_mode="xlsx_metadata_only", image_count=image_count, sheet_count=len(sheets),
+                    unit="worksheets", total_units=len(sheets), indexed_units=0)
+    return PipelineResult(summary=summary, description={"text": note, "sections": sections, "coverage": coverage},
+                          kind="table", extra=build_retrieval_extra(sections=sections, coverage=coverage),
+                          entry_extra=None, entry_catalog_path=None)
+
+
+async def index_office_revision(ctx, ref, fmt, *, storage=None):
     import asyncio
     from library.config import get_settings
     from library.pipelines._text_indexer import index_extracted_text
@@ -123,10 +180,15 @@ async def index_office_revision(ctx, ref, fmt):
         raise ValueError("expected an Office revision")
     text_rows = [r for r in revision.source_map if r.kind in {"native", "ocr"}
                  and revision.content[r.content_start:r.content_end].strip()]
-    if not text_rows and (parser != "anydoc" or not revision.manifest.assets):
+    warnings = list(revision.manifest.coverage.warnings)
+    image_only = (fmt == "xlsx" and parser == WEKNORA_OFFICE and bool(revision.manifest.assets)
+                  and XLSX_IMAGES_NO_TEXT in warnings and not text_rows)
+    if not text_rows and not image_only and (parser != "anydoc" or not revision.manifest.assets):
         raise ValueError("no readable Office text to index")
     # Bound downstream indexing, not the persisted Markdown. Do not treat media links as OCR.
-    if parser in {"anydoc", "weknora-office-builtin"}:
+    if image_only:
+        body = ""
+    elif parser in {"anydoc", "weknora-office-builtin"}:
         # The builtin Word table rows here are archive references, not prose.
         excluded = {"image", "table"} if parser == "weknora-office-builtin" and fmt == "docx" else {"image"}
         body = "".join(revision.content[r.content_start:r.content_end] for r in revision.source_map
@@ -134,7 +196,6 @@ async def index_office_revision(ctx, ref, fmt):
     else:
         body = "\n\n".join(revision.content[r.content_start:r.content_end] for r in text_rows)
     cap = 80000
-    warnings = list(revision.manifest.coverage.warnings)
     if len(body)>cap:
         warnings.append("index_character_limit")
     coverage = dict(revision_id=str(ref.revision_id), parser=parser, indexed_partial=True,
@@ -142,5 +203,7 @@ async def index_office_revision(ctx, ref, fmt):
     if revision.manifest.parser.ocr_backend:
         coverage["ocr_backend"] = revision.manifest.parser.ocr_backend
     await check_ingest_delivery()
+    if image_only:
+        return await _summarize_xlsx_images(ctx, revision, storage, coverage)
     return await index_extracted_text(body[:cap], ctx, kind="table" if fmt=="xlsx" else "text",
                                       pipeline=fmt, coverage=coverage)
