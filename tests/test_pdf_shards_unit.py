@@ -96,6 +96,22 @@ def test_out_of_range_is_not_published(tmp_path):
     assert not output.exists()
 
 
+@pytest.mark.parametrize("password", ["", "must-not-open"])
+def test_encrypted_source_cannot_be_rewritten_to_unencrypted_shard(tmp_path, password):
+    from library.document_revisions.encrypted_input import EncryptedDocument
+
+    original = tmp_path / "encrypted.pdf"
+    shard = tmp_path / "part.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=304)
+    writer.encrypt(password)
+    writer.write(original)
+
+    with pytest.raises(EncryptedDocument, match="encrypted_document_skipped"):
+        make_pdf_shard(original, shard, first=1, last=1, max_bytes=16 << 20)
+    assert not shard.exists()
+
+
 def test_checkpoint_rejects_changed_paddle_destination():
     from library.config import Settings
     from library.document_revisions.models import DocumentRef

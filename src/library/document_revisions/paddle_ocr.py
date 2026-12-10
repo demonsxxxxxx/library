@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 import httpx
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 
 from library.config import get_settings
 
@@ -93,6 +94,10 @@ def candidate_pages(pages: Sequence[WPage], *, recovered: dict[int, str]) -> tup
         if p.number not in recovered
         and not any(isinstance(part, str) and usable_page_text(part) for part in p.parts)
     )
+
+
+class PdfRootUnreadable(PdfReadError):
+    """pypdf could not resolve the root of a PDF already opened by DocReader."""
 
 
 def _slice(data: bytes, pages: Sequence[int], source_total: int) -> bytes:
@@ -357,7 +362,12 @@ async def recognize_pages(
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0),
                                  trust_env=False, follow_redirects=False) as client:
         async def recognize(batch: tuple[int, ...]) -> None:
-            data = await asyncio.to_thread(_slice, pdf, batch, len(pages))
+            try:
+                data = await asyncio.to_thread(_slice, pdf, batch, len(pages))
+            except PdfReadError as exc:
+                if str(exc) == "Cannot find Root object in pdf":
+                    raise PdfRootUnreadable(str(exc)) from exc
+                raise
             if len(data) > MAX_PDF_BYTES and len(batch) > 1:
                 middle = len(batch) // 2
                 await recognize(batch[:middle])

@@ -97,6 +97,17 @@ from the original filename, visible sheet names and archived image count. Keep
 metadata terms out of the source map and report zero indexed body text. Do not
 use this fallback for OCR service errors or a workbook with no archived images.
 
+For background WeKnora PDF ingest, a DocReader subprocess timeout can resume
+through the existing bounded shard pipeline, even with proactive sharding off.
+Keep the subprocess deadline and original page numbering. Resume verified
+shards for the same delivery instead of retrying the whole-file parse again.
+If DocReader opens an original PDF but pypdf cannot resolve its root when
+preparing OCR input, use the bounded shard path to rebuild parse copies. Reject
+encrypted originals before PDFium writes a shard, including files opened with
+an empty password. Publish the source checksum and physical page locators of
+the original, not the parse copies. Other PDF and OCR errors keep their normal
+handling.
+
 ### Budget Excel address verification on content-bearing cells
 
 Stream the worksheet XML without expanding its declared dimensions. Excel may

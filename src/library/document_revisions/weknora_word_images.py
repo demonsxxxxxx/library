@@ -67,7 +67,7 @@ def has_word_text(result):
     return any(line.strip(" \t\r\n|:-#>*`+") for line in text.splitlines())
 
 
-def project_word_images(result, source, data, content, exports):
+def project_word_images(result, source, data, content, exports, original_refs):
     originals = {}
     with ZipFile(io.BytesIO(data)) as package:
         for path in package.namelist():
@@ -93,6 +93,15 @@ def project_word_images(result, source, data, content, exports):
         return result.store_image(raw)
 
     export_ids = {}
+    original_bytes = dict(originals.values())
+    for path, digest in original_refs.items():
+        if path in exports or not isinstance(digest, str) or digest not in original_bytes:
+            raise ValueError("invalid docreader original Word image reference")
+        asset_id = store(original_bytes[digest], digest)
+        if asset_id is None:
+            source.warnings.add("unsupported_media_kept_in_original")
+        else:
+            export_ids[path] = asset_id
     for path, encoded in exports.items():
         try:
             raw = base64.b64decode(encoded, validate=True)

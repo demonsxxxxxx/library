@@ -1,9 +1,12 @@
 """Offline worker for the actual WeKnora builtin OOXML dispatch."""
+import base64
 import hashlib
+import io
 import json
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from zipfile import ZipFile
 
 if __name__ == "__main__":
     # -I excludes the script directory; add only our adjacent, trusted modules.
@@ -44,6 +47,30 @@ def _offline(event, _args):
         raise PermissionError("Office docreader worker is offline")
 
 
+def _compact_word_images(data, images):
+    """Replace byte-identical converter payloads with content-addressed package references."""
+    original_refs = {}
+    inline = {}
+    if not images:
+        return inline, original_refs
+    with ZipFile(io.BytesIO(data)) as package:
+        originals = {hashlib.sha256(package.read(item)).hexdigest(): item for item in package.infolist()
+                     if item.filename.startswith("word/media/") and not item.is_dir()}
+        for path, encoded in images.items():
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError):
+                inline[path] = encoded
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            member = originals.get(digest)
+            if member is not None and package.read(member) == raw:
+                original_refs[path] = digest
+            else:
+                inline[path] = encoded
+    return inline, original_refs
+
+
 def main(checkout, fmt):
     limit = MAX_WORD_COPY if fmt == "docx" else MAX_INPUT
     data = sys.stdin.buffer.read(limit + 1)
@@ -66,11 +93,12 @@ def main(checkout, fmt):
     _load_modules(checkout, modules)
     parser = getattr(sys.modules[f"docreader.parser.{name}"], cls)
     out = parser(file_name=f"source.{fmt}", **options).parse(data)
-    raw = json.dumps(dict(fmt=fmt, parser=cls, commit=WEKNORA_COMMIT,
-                          sha256=hashlib.sha256(data).hexdigest(),
-                          versions={n: version(n) for n in deps},
-                          content=out.content, source_blocks=out.source_blocks, images=out.images),
-                     ensure_ascii=False).encode("utf-8")
+    payload = dict(fmt=fmt, parser=cls, commit=WEKNORA_COMMIT, sha256=hashlib.sha256(data).hexdigest(),
+                   versions={n: version(n) for n in deps}, content=out.content,
+                   source_blocks=out.source_blocks, images=out.images)
+    if fmt == "docx":
+        payload["images"], payload["original_image_refs"] = _compact_word_images(data, out.images)
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     if len(raw) > MAX_OUTPUT:
         raise ValueError("docreader Office result exceeds limit")
     sys.stdout.buffer.write(raw)

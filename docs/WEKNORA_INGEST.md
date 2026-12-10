@@ -24,6 +24,9 @@ use `page_start`: the PDF parser cannot reliably resolve those labels.
 If a selected page range has no archived text, an explicit `question` can use
 the configured vision profile within that same limit. For exact numeric
 verification, `numeric_check` still uses original pixels, not the archived OCR.
+If DocReader opens an unencrypted PDF but the OCR slicer cannot read its root,
+the background worker retries with bounded PDFium copies. Archived page
+numbers and source links still identify the original upload.
 
 ## What the Word parser keeps
 
@@ -33,6 +36,9 @@ OCR, or the text sent for indexing. Body paragraphs, tables, body images, and
 referenced footnotes remain available. An image also used in live body content
 is not removed with the header or footer. Deleted or moved-out references do not
 keep otherwise header-only images in the parser copy.
+If a section header or footer points to an absent `NULL` image, the worker can
+exclude that damaged part from the parser copy and record a coverage warning.
+Missing body assets do not qualify for this recovery.
 
 The original upload remains unchanged. The archive records its identity and
 size rather than those of the parser copy. A version number or document code
@@ -48,6 +54,9 @@ The Word evidence viewer displays supported raster pictures and offers the
 original EMF as a download without rasterizing it. If the caption cannot be
 linked reliably, the figure is preserved without guessing a caption. Already
 published archives are not modified; a new revision requires reprocessing.
+When DocReader exports a picture byte-for-byte from the Word package, the
+worker sends its content reference rather than another Base64 copy. Library
+still archives the original picture bytes; the worker output limit is unchanged.
 An image-only Word document without readable text is not indexed. Once a
 revision with EMF or native caption links has been published, keep a compatible
 archive reader when rolling back.

@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 
 from anyio import to_thread
@@ -20,7 +21,7 @@ from .encrypted_input import reject_encrypted_input
 from .local_pdf_ocr import BACKEND as APPLE_VISION
 from .models import Coverage, DocumentRef, RevisionRef
 from .native import parse_native
-from .paddle_ocr import BACKEND, recognize_pages
+from .paddle_ocr import BACKEND, PdfRootUnreadable, recognize_pages
 from .pdf import build_pdf_revision
 from .pdf_shards import count_pdf_pages
 from .sharded_ingest import (
@@ -44,7 +45,7 @@ async def _stage_pdf(ctx, storage, settings):
         yield source, total
 
 
-async def _sharded_pdf(ctx, entry_id, storage, delivery_id, settings):
+async def _sharded_pdf(ctx, entry_id, storage, delivery_id, settings, *, force_shards=False):
     root = Path(settings.library_home)
     arch = RevisionArchive(root)
     doc = DocumentRef(entry_id=entry_id, file_id=ctx.file_id, sha256=ctx.sha256)
@@ -98,22 +99,7 @@ async def _sharded_pdf(ctx, entry_id, storage, delivery_id, settings):
                 await publication
                 raise
 
-    async def run(source, total):
-        if (ctx.size_bytes <= settings.pdf_ingest_shard_max_bytes
-                and total <= settings.pdf_ingest_shard_max_pages
-                and total <= settings.pdf_ingest_source_max_pages
-                and (not delivery_id or not (checkpoint_path(root, delivery_id) / "settings.json").exists())):
-            if not settings.pdf_revision_weknora_python or not settings.pdf_revision_weknora_source:
-                raise ValueError("WeKnora PDF ingest requires a configured docreader interpreter and source")
-            data = await asyncio.to_thread(source.read_bytes)
-            parser = WeKnoraBuiltin(Path(settings.pdf_revision_weknora_python), Path(settings.pdf_revision_weknora_source))
-            export = await asyncio.to_thread(parser, data)
-            ocr = None
-            if settings.pdf_revision_paddle_ocr_enabled:
-                pages = project_pages(export, source_sha256=doc.sha256)
-                ocr = await recognize_pages(data, pages, before_send=check_ingest_delivery)
-            return await publish(direct=(data, export, ocr))
-
+    async def run_shards(source, total):
         async def build(checkpoint):
             parts = await prepare_shards(source, source=doc, total=total, settings=settings,
                                          checkpoint=checkpoint, before_send=check_ingest_delivery)
@@ -135,24 +121,46 @@ async def _sharded_pdf(ctx, entry_id, storage, delivery_id, settings):
     # Byte-large documents reserve the slot before streaming the disk copy.
     if ctx.size_bytes > settings.pdf_ingest_shard_max_bytes:
         async with large_pdf_slot, _stage_pdf(ctx, storage, settings) as (source, total):
-            return await run(source, total)
+            return await run_shards(source, total)
     async with _stage_pdf(ctx, storage, settings) as (source, total):
-        if (total > min(settings.pdf_ingest_shard_max_pages, settings.pdf_ingest_source_max_pages)
-                or delivery_id and (checkpoint_path(root, delivery_id) / "settings.json").exists()):
+        if (force_shards or total > min(settings.pdf_ingest_shard_max_pages, settings.pdf_ingest_source_max_pages)
+                or _has_pdf_checkpoint(root, delivery_id)):
             async with large_pdf_slot:
-                return await run(source, total)
-        return await run(source, total)
+                return await run_shards(source, total)
+        if not settings.pdf_revision_weknora_python or not settings.pdf_revision_weknora_source:
+            raise ValueError("WeKnora PDF ingest requires a configured docreader interpreter and source")
+        data = await asyncio.to_thread(source.read_bytes)
+        parser = WeKnoraBuiltin(Path(settings.pdf_revision_weknora_python), Path(settings.pdf_revision_weknora_source))
+        try:
+            export = await asyncio.to_thread(parser, data)
+        except TimeoutExpired:
+            async with large_pdf_slot:
+                return await run_shards(source, total)
+        ocr = None
+        if settings.pdf_revision_paddle_ocr_enabled:
+            pages = project_pages(export, source_sha256=doc.sha256)
+            try:
+                ocr = await recognize_pages(data, pages, before_send=check_ingest_delivery)
+            except PdfRootUnreadable:
+                async with large_pdf_slot:
+                    return await run_shards(source, total)
+        return await publish(direct=(data, export, ocr))
+
+
+def _has_pdf_checkpoint(root: Path, delivery_id: str | None) -> bool:
+    return bool(delivery_id and (checkpoint_path(root, delivery_id) / "settings.json").is_file())
 
 
 async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, storage: StorageBackend,
                            delivery_id: str | None, *, use_weknora: bool = False, use_office: bool = False) -> RevisionRef:
     doc = DocumentRef(entry_id=entry_id, file_id=ctx.file_id, sha256=ctx.sha256)
     settings = get_settings()
-    if use_weknora and settings.pdf_ingest_sharding_enabled:
-        if format != "pdf":
-            raise ValueError("expected original PDF for WeKnora ingest")
+    root = Path(settings.library_home)
+    if use_weknora and format != "pdf":
+        raise ValueError("expected original PDF for WeKnora ingest")
+    if use_weknora and (settings.pdf_ingest_sharding_enabled or _has_pdf_checkpoint(root, delivery_id)):
         return await _sharded_pdf(ctx, entry_id, storage, delivery_id, settings)
-    archive = RevisionArchive(Path(settings.library_home))
+    archive = RevisionArchive(root)
     if ctx.size_bytes > MAX_PDF_BYTES:
         raise ValueError("revision exceeds 16 MiB input limit")
     buffer = bytearray()
@@ -221,10 +229,18 @@ async def archive_delivery(ctx: PipelineContext, entry_id: str, format: str, sto
             if not settings.pdf_revision_weknora_python or not settings.pdf_revision_weknora_source:
                 raise ValueError("WeKnora ingest requires PDF_REVISION_WEKNORA_PYTHON and PDF_REVISION_WEKNORA_SOURCE")
             parser = WeKnoraBuiltin(Path(settings.pdf_revision_weknora_python), Path(settings.pdf_revision_weknora_source))
-            export = await asyncio.to_thread(parser, data)
+            try:
+                export = await asyncio.to_thread(parser, data)
+            except TimeoutExpired:
+                return await _sharded_pdf(ctx, entry_id, storage, delivery_id, settings, force_shards=True)
             if paddle_enabled:
                 pages = await asyncio.to_thread(project_pages, export, source_sha256=doc.sha256)
-                paddle_pages = await recognize_pages(data, pages, before_send=check_ingest_delivery)
+                try:
+                    paddle_pages = await recognize_pages(data, pages, before_send=check_ingest_delivery)
+                except PdfRootUnreadable:
+                    # Reparse bounded PDFium copies so native text gets another
+                    # chance before OCR. The shard publisher binds to the original.
+                    return await _sharded_pdf(ctx, entry_id, storage, delivery_id, settings, force_shards=True)
     else:
         if sha256(data) != doc.sha256:
             raise ValueError("native parser original checksum mismatch")

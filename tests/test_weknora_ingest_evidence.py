@@ -3,11 +3,13 @@ import base64
 import io
 from contextlib import asynccontextmanager
 from pathlib import Path
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 from pypdf.constants import PageLabelStyle
 from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
@@ -146,6 +148,78 @@ async def test_scan_with_no_ocr_text_is_catalogued_and_read_without_vision(tmp_p
     assert result.extras["archived_transcription"] == "image_only" and result.extras["failed_pages"] == []
     index.assert_not_awaited()
     vision.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [TimeoutExpired(["docreader"], 30), ValueError("invalid export")])
+async def test_only_docreader_timeout_enters_fallback_when_proactive_sharding_is_disabled(tmp_path, monkeypatch, error):
+    data, doc, ctx = _source()
+    settings = SimpleNamespace(library_home=tmp_path, office_ingest_parser="weknora-builtin",
+                               pdf_ingest_sharding_enabled=False, pdf_revision_paddle_ocr_enabled=True,
+                               pdf_revision_weknora_python=Path("python"), pdf_revision_weknora_source=Path("."))
+
+    class Storage:
+        async def get(self, key):
+            yield data
+
+    def parser(_):
+        raise error
+
+    monkeypatch.setattr(ingest, "get_settings", lambda: settings)
+    monkeypatch.setattr(ingest, "WeKnoraBuiltin", lambda *_: parser)
+    fallback = AsyncMock(return_value="shard revision")
+    monkeypatch.setattr(ingest, "_sharded_pdf", fallback)
+    storage = Storage()
+    if isinstance(error, TimeoutExpired):
+        assert await ingest.archive_delivery(ctx, doc.entry_id, "pdf", storage, "task", use_weknora=True) == "shard revision"
+        fallback.assert_awaited_once_with(ctx, doc.entry_id, storage, "task", settings, force_shards=True)
+        cp = ingest.checkpoint_path(tmp_path, "task")
+        cp.mkdir(parents=True)
+        (cp / "settings.json").write_text("{}", encoding="utf-8")
+        fallback.reset_mock()
+        assert await ingest.archive_delivery(ctx, doc.entry_id, "pdf", storage, "task", use_weknora=True) == "shard revision"
+        fallback.assert_awaited_once_with(ctx, doc.entry_id, storage, "task", settings)
+    else:
+        with pytest.raises(ValueError, match="invalid export"):
+            await ingest.archive_delivery(ctx, doc.entry_id, "pdf", storage, "task", use_weknora=True)
+        fallback.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["Cannot find Root object in pdf", "other PDF read issue"])
+async def test_only_pdf_root_error_from_ocr_slice_rebuilds_pdf(tmp_path, monkeypatch, reason):
+    from library.document_revisions import paddle_ocr
+
+    data, doc, ctx = _source()
+    settings = SimpleNamespace(library_home=tmp_path, office_ingest_parser="weknora-builtin",
+                               pdf_ingest_sharding_enabled=False, pdf_revision_paddle_ocr_enabled=True,
+                               pdf_revision_paddle_ocr_endpoint="https://ocr.example.invalid/layout-parsing",
+                               pdf_revision_weknora_python=Path("python"), pdf_revision_weknora_source=Path("."))
+
+    class Storage:
+        async def get(self, key):
+            yield data
+
+    def unreadable_cut(*_):
+        raise PdfReadError(reason)
+
+    monkeypatch.setattr(ingest, "get_settings", lambda: settings)
+    monkeypatch.setattr(paddle_ocr, "get_settings", lambda: settings)
+    monkeypatch.setattr(ingest, "WeKnoraBuiltin", lambda *_: lambda _: _export(doc, native=False))
+    monkeypatch.setattr(paddle_ocr, "_slice", unreadable_cut)
+    request = AsyncMock(side_effect=AssertionError("do not submit unreadable PDF"))
+    monkeypatch.setattr(paddle_ocr, "_request", request)
+    fallback = AsyncMock(return_value="shard revision")
+    monkeypatch.setattr(ingest, "_sharded_pdf", fallback)
+    storage = Storage()
+
+    if reason.startswith("Cannot find Root"):
+        assert await ingest.archive_delivery(ctx, doc.entry_id, "pdf", storage, "task",
+                                             use_weknora=True) == "shard revision"
+        fallback.assert_awaited_once_with(ctx, doc.entry_id, storage, "task", settings, force_shards=True)
+    else:
+        with pytest.raises(PdfReadError, match=reason):
+            await ingest.archive_delivery(ctx, doc.entry_id, "pdf", storage, "task", use_weknora=True)
+        fallback.assert_not_awaited()
+    request.assert_not_awaited()
 
 
 async def test_default_page_read_uses_exact_archived_ocr(tmp_path, monkeypatch):

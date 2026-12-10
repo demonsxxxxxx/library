@@ -28,6 +28,10 @@ def _run(*args: str) -> int | list[int]:
     if isinstance(result, dict):
         if result.get("kind") == "single_page_too_large":
             raise PdfShardTooLarge(result["error"])
+        if result.get("kind") == "encrypted":
+            from .encrypted_input import EncryptedDocument
+
+            raise EncryptedDocument("encrypted_document_skipped")
         raise ValueError(result["error"])
     return result
 
@@ -107,6 +111,7 @@ def _save_within_budget(document, stream: BinaryIO, max_bytes: int) -> int | Non
 
 def _main() -> None:
     import pypdfium2 as pdfium
+    from pypdfium2 import raw
 
     mode, source, *args = sys.argv[1:]
     try:
@@ -114,7 +119,11 @@ def _main() -> None:
         # file by name and can seek it natively; the callback's m_FileLen is
         # only 32 bits on Windows.
         with pdfium.PdfDocument(Path(source)) as original:
-            if mode == "count":
+            # PDFium can open some encrypted files without a password. Do not
+            # reconstruct a new, unencrypted PDF from any of them.
+            if raw.FPDF_GetSecurityHandlerRevision(original) != -1:
+                result = {"kind": "encrypted"}
+            elif mode == "count":
                 result = len(original)
             else:
                 output, first_arg, last_arg, bytes_arg = args
@@ -137,7 +146,10 @@ def _main() -> None:
     except PdfShardTooLarge as exc:
         result = {"kind": "single_page_too_large", "error": str(exc)}
     except (OSError, ValueError, pdfium.PdfiumError) as exc:
-        result = {"error": str(exc)}
+        if isinstance(exc, pdfium.PdfiumError) and exc.err_code == raw.FPDF_ERR_PASSWORD:
+            result = {"kind": "encrypted"}
+        else:
+            result = {"error": str(exc)}
     print(json.dumps(result))
 
 
