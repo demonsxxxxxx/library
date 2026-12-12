@@ -11,9 +11,7 @@ import re
 import time
 from typing import Any, Mapping
 
-from sqlalchemy import and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from library.agent.text_query import normalize_text_queries
 from library.agent.tools import ToolContext, ToolPolicy, tool
@@ -21,8 +19,8 @@ from library.agent.tools.resolve_tag import resolve_tag
 from library.agent.tools.search_journal import run_search_journal
 from library.agent.tools.search_metadata import search_metadata
 from library.config import get_settings
-from library.db.models import EntryRelation, File, FileEntry
 from library.repositories import entries as entries_repo
+from library.repositories.recall_relations import RelationTimeout, eligible_neighbors
 from library.semantic.index import (
     best_semantic_sections,
     semantic_entry_rows,
@@ -302,9 +300,11 @@ async def recall_knowledge(
     notes = list(note_map.values())[:limit]
     candidate_entry_ids = _candidate_entry_ids(notes, entries, limit)
     started = time.monotonic()
-    expansion_entry_ids = await _one_hop_expansion_ids(
-        db, candidate_entry_ids, limit=limit,
-    )
+    try:
+        expansion_entry_ids = await _one_hop_expansion_ids(db, candidate_entry_ids, limit=limit)
+    except RelationTimeout:
+        expansion_entry_ids = []
+        degraded.append({"stage": "relation_expansion", "error": "query_budget_exceeded"})
     verify_entry_ids = _verification_batch(candidate_entry_ids, expansion_entry_ids)
     stages_ms["relation_expansion"] = _elapsed_ms(started)
 
@@ -1095,56 +1095,10 @@ async def _one_hop_expansion_ids(
     if not clean_anchors or limit <= 0:
         return []
     anchors = set(clean_anchors)
-    entry_a = aliased(FileEntry, name="relation_entry_a")
-    entry_b = aliased(FileEntry, name="relation_entry_b")
-    file_a = aliased(File, name="relation_file_a")
-    file_b = aliased(File, name="relation_file_b")
-    a_is_anchor = EntryRelation.entry_a_id.in_(clean_anchors)
-    other_entry_id = case(
-        (a_is_anchor, EntryRelation.entry_b_id),
-        else_=EntryRelation.entry_a_id,
-    )
-    anchor_entry_id = case(
-        (a_is_anchor, EntryRelation.entry_a_id),
-        else_=EntryRelation.entry_b_id,
-    )
-    # One related entry can be connected to every anchor. Fetch enough rows
-    # to still return `limit` unique related entries after Python aggregation.
-    row_limit = max(limit, limit * len(clean_anchors))
-    stmt = (
-        select(
-            other_entry_id.label("entry_id"),
-            anchor_entry_id.label("anchor_entry_id"),
-            EntryRelation.observation_count,
-        )
-        .join(entry_a, entry_a.id == EntryRelation.entry_a_id)
-        .join(entry_b, entry_b.id == EntryRelation.entry_b_id)
-        .join(file_a, file_a.id == entry_a.file_id)
-        .join(file_b, file_b.id == entry_b.file_id)
-        .where(
-            EntryRelation.vetted.is_(True),
-            or_(
-                EntryRelation.entry_a_id.in_(clean_anchors),
-                EntryRelation.entry_b_id.in_(clean_anchors),
-            ),
-            ~and_(
-                EntryRelation.entry_a_id.in_(clean_anchors),
-                EntryRelation.entry_b_id.in_(clean_anchors),
-            ),
-            entry_a.deleted_at.is_(None),
-            entry_b.deleted_at.is_(None),
-            entry_a.lifecycle.in_(entries_repo.ACTIVE_LIFECYCLES),
-            entry_b.lifecycle.in_(entries_repo.ACTIVE_LIFECYCLES),
-            file_a.deleted_at.is_(None),
-            file_b.deleted_at.is_(None),
-            file_a.ingest_status == "done",
-            file_b.ingest_status == "done",
-        )
-        .order_by(EntryRelation.observation_count.desc(), other_entry_id.asc())
-        .limit(row_limit)
-    )
+    # Each neighbor may have one eligible edge per anchor before deduplication.
+    rows = await eligible_neighbors(db, clean_anchors, limit * len(clean_anchors))
     expansion: dict[str, dict[str, Any]] = {}
-    for other_id, anchor_id, observation_count in (await db.execute(stmt)).all():
+    for other_id, anchor_id, observation_count in rows:
         clean_other_id = str(other_id or "")
         clean_anchor_id = str(anchor_id or "")
         if not clean_other_id or clean_other_id in anchors:

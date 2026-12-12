@@ -73,6 +73,8 @@ export interface TurnMetrics {
 export interface Turn {
   query: string;
   conversationId?: string;
+  stopping?: boolean;
+  stopFailed?: boolean;
   images?: ChatImage[];
   attachmentUrls?: string[];
   steps: Step[];
