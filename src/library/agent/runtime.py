@@ -861,21 +861,31 @@ async def run_turn(
     plan_system = render_phase_system_prompt(phase="plan")
     execute_system = render_phase_system_prompt(phase="execute")
     snapshot_messages = build_snapshot_messages(snapshot)
-    plan_history = await build_plan_history_messages(
-        session_id, current_conversation_id=conversation_id,
-    )
-    chat = get_chat_client("chat")
-
     yield AgentEvent(event_type="planning")
-    plan_text = await _run_plan_phase(
-        chat=chat,
-        system_prompt=plan_system,
-        prefix_messages=snapshot_messages + plan_history,
-        user_message=turn_user_message,
-        images=turn_images,
-        conversation_id=conversation_id,
-        mode=options.mode,
-    )
+    direct = None
+    if (options.mode == "auto" and not images
+            and getattr(settings, "pilot_document_search_enabled", False)
+            and settings.word_revision_recall_enabled):
+        from library.agent.project_forms import answer_project_forms
+
+        direct = await answer_project_forms(user_message, session_id, turn_index)
+    if direct is not None:
+        plan_text = "核验当前项目、申报阶段与底稿版本"
+    else:
+        plan_history = await build_plan_history_messages(
+            session_id, current_conversation_id=conversation_id,
+        )
+        chat = get_chat_client("chat")
+
+        plan_text = await _run_plan_phase(
+            chat=chat,
+            system_prompt=plan_system,
+            prefix_messages=snapshot_messages + plan_history,
+            user_message=turn_user_message,
+            images=turn_images,
+            conversation_id=conversation_id,
+            mode=options.mode,
+        )
     session_name = _extract_session_name(plan_text)
     if session_name:
         await _store_session_name(session_id, session_name)
@@ -912,7 +922,13 @@ async def run_turn(
     no_plan_answer = (
         None if no_plan_repaired else _extract_no_plan_answer(plan_for_execute)
     )
-    if no_plan_answer is not None:
+    if direct is not None:
+        outcome.answer = direct.answer
+        yield AgentEvent(
+            event_type="answer",
+            data=await _rewrite_footnotes_for_display(direct.answer),
+        )
+    elif no_plan_answer is not None:
         # Planner declared the user's turn is trivial — skip execute,
         # still emit one fake "thinking" so the SSE stream shape stays
         # consistent for clients, and an "answer" with the planner's text.
@@ -1014,7 +1030,8 @@ async def run_turn(
         # calls). Reflecting them produces noisy journal entries that
         # crowd out real investigations and burn one reflect-LLM call per
         # turn for no signal. Skip the enqueue and mark the outcome.
-        if no_plan_answer is None and outcome.error is None:
+        # The pilot records verified IDs directly and does not need model reflection.
+        if direct is None and no_plan_answer is None and outcome.error is None:
             await enqueue(
                 db,
                 kind=KIND_REFLECT_TURN,
@@ -1037,7 +1054,8 @@ async def run_turn(
                 "session_id": session_id,
                 "truncated": outcome.truncated,
                 "error": outcome.error,
-                "no_plan": no_plan_answer is not None,
+                "no_plan": direct is not None or no_plan_answer is not None,
+                **({"project_forms": direct.scope} if direct and direct.scope else {}),
                 "mode": options.mode,
                 "budget": budget_state.payload(),
             },
@@ -2097,6 +2115,13 @@ async def _rewrite_footnotes_for_display(
             head = f"(entry {short} unavailable)"
         else:
             file = file_by_id.get(full_eid)
+            draft = re.search(r"\bdraft_revision=([0-9a-f-]{36})\b", m.group("body"))
+            if draft:
+                from library.document_revisions.passages import active_ref
+
+                current = active_ref(full_eid, file)
+                if current is None or str(current.revision_id) != draft[1]:
+                    return f"[^{marker}]: (原件版本已变化，需重新核对)"
             query_quote = quote
             if quote and _is_pdf_file(file) and m.start() not in located_pdf_quotes:
                 query_quote = None
