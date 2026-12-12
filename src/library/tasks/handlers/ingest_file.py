@@ -168,6 +168,20 @@ async def handle_ingest_file(payload: Mapping[str, Any]) -> None:
                 result = await index_pdf_revision(ctx, ref, pipeline)
             else:
                 result = await pipeline.run(ctx=ctx, storage=storage)
+                # Only bind the verified native archive from this delivery. Keep the
+                # summary's actual coverage, and never guess from filenames or hashes.
+                recall = ((pipeline.name == "docx" and settings.word_revision_recall_enabled)
+                          or (pipeline.name == "pdf" and settings.pdf_revision_recall_enabled))
+                if ref is not None and settings.pilot_document_search_enabled and recall:
+                    coverage = result.description.get("coverage", {})
+                    if not isinstance(coverage, dict) or coverage.get("revision_id") not in (
+                        None, str(ref.revision_id),
+                    ):
+                        raise ValueError("conflicting native archive coverage")
+                    result.description = {
+                        **result.description,
+                        "coverage": {**coverage, "revision_id": str(ref.revision_id)},
+                    }
     except EncryptedDocument as exc:
         # The file catalogue has no skipped state. Retain the original as
         # unparsed and terminate this delivery without a failed-task retry.

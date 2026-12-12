@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from library.agent.text_query import normalize_text_queries
+from library.config import get_settings
 from library.db.models import File, FileEntry, Folder
 from library.pipelines.registry import resolve_pipeline
 from library.repositories import entries as entries_repo
@@ -38,6 +39,10 @@ SEARCH_LIMIT_MAX = 100
 SEARCH_RELATED_TOP_K = 3      # neighbours surfaced per search hit
 SEARCH_RELATED_PREFILL_MAX = 10  # only the top hits get a (costly) neighbour walk
 METADATA_RELATED_TOP_K = 8    # neighbours surfaced on the single-entry page
+
+
+class PilotQueryError(ValueError):
+    pass
 
 
 class EntryNotFoundError(Exception):
@@ -97,8 +102,8 @@ async def search_entries(
 ) -> list[dict[str, Any]]:
     """Return user-visible matches for `query`.
 
-    Recall fields (used to find candidates): display_name, folder.name,
-    files.summary. Response fields (returned to the user): display_name,
+    Default recall uses metadata. The pilot also checks the virtual path
+    and the active passages for enabled formats. Response fields (returned to the user): display_name,
     folder_id, folder_path, lifecycle, mime_type, size_bytes, created_at,
     updated_at, ingest_status. files.summary is intentionally NOT returned —
     only used for recall.
@@ -107,27 +112,45 @@ async def search_entries(
     if not q:
         return []
     limit = max(1, min(limit, SEARCH_LIMIT_MAX))
-    # Split the box query into OR'd terms exactly like the agent tools do
-    # (whitespace + CJK separators, honoring quoted phrases) so "transformer
-    # survey" or "机器学习 笔记" match when the words appear separately, and
-    # route it through search_filtered so hits come back ordered by FTS rank
-    # rather than being required to occur as one contiguous phrase.
+    # Keep the existing tokenizer and quoted phrases. Default search uses
+    # metadata OR with FTS rank. The isolated pilot intersects terms per entry.
     terms = normalize_text_queries(q)
     if not terms:
         return []
 
-    rows = await entries_repo.search_filtered(session, text=terms, limit=limit)
+    settings = get_settings()
+    pilot_paths = {}
+    if settings.pilot_document_search_enabled:
+        if len(terms) > 16 or any(len(t) > 256 or "\x00" in t for t in terms):
+            raise PilotQueryError("Pilot search accepts 16 terms of up to 256 characters, without NUL")
+        formats = []
+        if settings.word_revision_recall_enabled:
+            formats.append("docx")
+        if settings.pdf_revision_recall_enabled:
+            formats.append("pdf")
+        roots = await folders_repo.find_by_name(session, terms[0])
+        matches = await entries_repo.search_pilot_documents(
+            session, terms=terms, formats=formats, limit=limit,
+            root_folder_id=roots[0].id if len(roots) == 1 else None,
+        )
+        rows = [(entry, file) for entry, file, _ in matches]
+        pilot_paths = {entry.id: path for entry, _, path in matches}
+    else:
+        rows = await entries_repo.search_filtered(session, text=terms, limit=limit)
 
     out: list[dict[str, Any]] = []
     for rank, (entry, file_row) in enumerate(rows):
-        folder_path = await _build_folder_path(session, entry.folder_id)
+        if settings.pilot_document_search_enabled:
+            folder_path = pilot_paths[entry.id]
+        else:
+            folder_path = await _build_folder_path(session, entry.folder_id)
         # The related-entries pre-fill runs a random walk per hit; multi-word
         # tokenized search (二.9) can return many hits, so only pre-fill
         # neighbours for the top-ranked few and let the GUI fetch the rest on
         # demand — search latency no longer scales with match count (二.22).
         related = (
             await _related_entries_for(session, entry.id, top_k=SEARCH_RELATED_TOP_K)
-            if rank < SEARCH_RELATED_PREFILL_MAX else []
+            if not settings.pilot_document_search_enabled and rank < SEARCH_RELATED_PREFILL_MAX else []
         )
         out.append({
             "entry_id": entry.id,

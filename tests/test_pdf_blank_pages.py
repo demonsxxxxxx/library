@@ -66,7 +66,9 @@ async def test_verified_blank_pages_bypass_ocr_and_failed_page_counts(tmp_path, 
         assert view["coverage"]["warnings"] == ["blank_page_verified"]
         assert not view["segments"]
 
-    home = lambda: SimpleNamespace(library_home=tmp_path)
+    def home():
+        return SimpleNamespace(library_home=tmp_path)
+
     monkeypatch.setattr(pdf_index, "get_settings", home)
     monkeypatch.setattr(pdf, "get_settings", home)
     ctx = PipelineContext(doc.file_id, "storage", doc.sha256, len(raw), None, "pdf", "/", [])

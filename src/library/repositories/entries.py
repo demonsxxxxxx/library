@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy import (
     bindparam,
+    case,
     cast,
     column,
     delete,
@@ -24,12 +25,13 @@ from sqlalchemy import (
     table,
     update,
     String,
+    Text,
     text as sa_text,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from library.db.fts import ENTRY_METADATA_FTS_TABLE
-from library.db.models import EntryTag, File, FileEntry, TaskOutcome
+from library.db.models import EntryTag, File, FileEntry, Folder, TaskOutcome, revision_passages
 
 
 ACTIVE_LIFECYCLES = ("active", "manual_active")
@@ -560,6 +562,69 @@ def _build_filtered_stmt(
             return stmt, True
         stmt = stmt.where(FileEntry.id.in_(extra_entry_ids))
     return stmt, False
+
+
+async def search_pilot_documents(
+    db: AsyncSession, *, terms: Sequence[str], formats: Sequence[str], limit: int,
+    root_folder_id: str | None = None,
+) -> list[tuple[FileEntry, File, str]]:
+    """Conjunctive, file-level literal search for an isolated project.
+
+    A term may be in a different passage from the other terms. Apply the
+    result limit only after intersecting matches for the same entry.
+    """
+    if not terms:
+        return []
+    at_root = Folder.id == root_folder_id
+    paths = (
+        select(Folder.id, cast("/" + Folder.name, Text).label("path"), at_root.label("in_scope"))
+        .where(Folder.deleted_at.is_(None), Folder.parent_id.is_(None))
+        .cte("pilot_paths", recursive=True)
+    )
+    paths = paths.union_all(
+        select(Folder.id, paths.c.path + "/" + Folder.name, or_(paths.c.in_scope, at_root))
+        .join(paths, Folder.parent_id == paths.c.id)
+        .where(Folder.deleted_at.is_(None))
+    )
+    full_path = func.coalesce(paths.c.path, "") + "/" + FileEntry.display_name
+    stmt = (
+        select(FileEntry, File, paths.c.path)
+        .join(File, File.id == FileEntry.file_id)
+        .outerjoin(paths, paths.c.id == FileEntry.folder_id)
+        .where(_live_entry(), _live_file(), FileEntry.lifecycle.in_(ACTIVE_LIFECYCLES),
+               or_(FileEntry.folder_id.is_(None), paths.c.id.is_not(None)))
+    )
+    if root_folder_id is not None:
+        stmt = stmt.where(paths.c.in_scope)
+    c = revision_passages.c
+    extensions = [*formats, *(f".{ext}" for ext in formats)]
+    name_score = 0
+    # The exact first term is already satisfied by the folder constraint.
+    for term in (terms[1:] if root_folder_id is not None and len(terms) > 1 else terms):
+        name = FileEntry.display_name.icontains(term, autoescape=True)
+        name_score += case((name, 1), else_=0)
+        candidates = [
+            *_metadata_like_clauses([term]),
+            full_path.icontains(term.replace("\\", "/"), autoescape=True),
+        ]
+        if formats:
+            candidates.append(
+                select(1).select_from(revision_passages).where(
+                    c.entry_id == FileEntry.id,
+                    c.file_id == File.id,
+                    c.source_sha == File.sha256,
+                    c.revision_id == File.description["coverage"]["revision_id"].as_string(),
+                    File.ingest_status == "done",
+                    func.lower(File.original_ext).in_(extensions),
+                    or_(c.body.icontains(term, autoescape=True),
+                        c.column_context.icontains(term, autoescape=True)),
+                ).exists()
+            )
+        stmt = stmt.where(or_(*candidates))
+    rows = await db.execute(stmt.order_by(
+        name_score.desc(), FileEntry.updated_at.desc(), FileEntry.id,
+    ).limit(limit))
+    return [(entry, file, path or "/") for entry, file, path in rows.all()]
 
 
 async def search_filtered(
