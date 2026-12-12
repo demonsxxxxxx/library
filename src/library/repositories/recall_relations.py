@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import Integer, String, bindparam, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
@@ -41,7 +41,11 @@ def _statement(sqlite: bool):
         """)
     return text(" UNION ALL ".join(branches) + """
         ORDER BY observations DESC, other_id, anchor_id LIMIT :max_rows
-    """).bindparams(bindparam("anchors", expanding=True), bindparam("active", expanding=True))
+    """).bindparams(
+        bindparam("anchors", type_=String(), expanding=True),
+        bindparam("active", type_=String(), expanding=True),
+        bindparam("max_rows", type_=Integer()),
+    )
 
 
 @asynccontextmanager
