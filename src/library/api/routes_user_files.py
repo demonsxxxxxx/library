@@ -24,6 +24,7 @@ from library.services.user_files import (
     EntryPreviewUnsupportedError,
     FolderNotFoundError,
     FolderRemoteNotHydratedError,
+    PilotQueryError,
     collect_folder_entries,
     get_entry_path,
     get_user_metadata,
@@ -44,7 +45,10 @@ async def search(
     limit: int = Query(default=25, ge=1, le=100),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    entries = await search_entries(session, query=q, limit=limit)
+    try:
+        entries = await search_entries(session, query=q, limit=limit)
+    except PilotQueryError as exc:
+        raise HTTPException(422, str(exc)) from exc
     return {"q": q, "entries": entries, "count": len(entries)}
 
 

@@ -121,6 +121,14 @@ async def recall_knowledge(
     limit = _limit(args.get("limit"))
     fetch_limit = MAX_LIMIT
 
+    # Only interpret a separate leading folder name for the opt-in string
+    # query. Explicit arrays keep their OR semantics. Pinned reads run above.
+    if (getattr(get_settings(), "pilot_document_search_enabled", False) and not raw_tags and text_terms
+            and isinstance(args.get("text"), str)):
+        scoped = await _pilot_project_recall(db, text_terms, limit)
+        if scoped is not None:
+            return scoped
+
     resolved_tags: list[dict[str, Any]] = []
     unresolved_terms: list[str] = []
     metadata_tag_ids: list[str] = []
@@ -335,6 +343,60 @@ async def recall_knowledge(
             "stages_ms": stages_ms,
             "degraded": degraded,
         },
+    }
+
+
+async def _pilot_project_recall(db, terms, limit):
+    """Keep explicit project lookups inside the matching live folder tree."""
+    from library.agent.tools.search_metadata import _entry_row
+    from library.document_revisions.passages import search_passages
+    from library.repositories import folders
+
+    started = time.monotonic()
+    roots = await folders.find_by_name(db, terms[0])
+    if not roots:
+        return None
+    if len(roots) != 1:
+        return {"ok": False, "error": "Multiple folders match. Confirm the full project path before reading."}
+    if len(terms) > 16 or any(len(t) > 256 or "\x00" in t for t in terms):
+        return {"ok": False, "error": "Use at most 16 short project search terms."}
+    settings = get_settings()
+    formats = tuple(ext for ext, enabled in (
+        ("docx", settings.word_revision_recall_enabled),
+        ("pdf", settings.pdf_revision_recall_enabled),
+    ) if enabled)
+    rows = await entries_repo.search_pilot_documents(
+        db, terms=terms, formats=formats, root_folder_id=roots[0].id, limit=limit + 1,
+    )
+    stages = {"project_search": _elapsed_ms(started)}
+    entries = {}
+    _merge_entries(entries, [_entry_row(e, f) for e, f, _ in rows[:limit]], "project_search")
+    for entry, _, path in rows[:limit]:
+        entries[entry.id]["folder_path"] = path
+    ids = list(entries)
+    started = time.monotonic()
+    hits = []
+    if ids and formats and len(terms) > 1:
+        hits = await search_passages(db, terms[1:], limit, formats=formats, candidate_ids=ids)
+        _merge_entries(entries, hits, "revision_text")
+        for hit in hits:
+            entry = entries[hit["entry_id"]]
+            entry["revision_read"] = hit["revision_read"]
+            entry["other_revision_reads"] = hit["other_revision_reads"]
+    stages["revision_text"] = _elapsed_ms(started)
+    ranked = score_recall_entries(list(entries.values()), text_terms=terms[1:])
+    ids = _candidate_entry_ids([], ranked, limit)
+    verify = _verification_batch(ids, [])
+    # No global notes or graph expansion can add an entry from another project.
+    return {
+        "resolved_tags": [], "unresolved_terms": [], "text_terms": terms, "notes": [],
+        "entries": ranked, "candidate_entry_ids": ids, "expansion_entry_ids": [],
+        "verify_entry_ids": verify, "limit": limit, "fetch_limit": limit + 1,
+        "project_folder_id": roots[0].id, "has_more": len(rows) > limit,
+        "count": {"notes": 0, "entries": len(ranked), "candidate_entry_ids": len(ids),
+                  "expansion_entry_ids": 0, "verify_entry_ids": len(verify)},
+        "trace": {"revision_text": len(hits), "stages_ms": stages, "degraded": [],
+                  "scoring": {"ranker": "project_literal"}, "rerank": {"enabled": False}},
     }
 
 

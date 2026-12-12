@@ -21,6 +21,19 @@ class WordEvidence:
         return self.row.kind if self.row else "native"
 
 
+def is_native_word_table(rev: Revision, row: SourceMapRow) -> bool:
+    # The verified native archive contains readable Markdown at this table pin.
+    # Other adapters may emit a placeholder and supply original cells separately.
+    return (
+        isinstance(rev.manifest.input, DocxInput)
+        and rev.manifest.parser.name == "library-native"
+        and row.kind == "table"
+        and isinstance(row.locator, DocxLocator)
+        and row.locator.table is not None
+        and row.table_id == f"table-{row.locator.table}"
+    )
+
+
 def verified_word_tables(rev: Revision):
     # Only this adapter asserts original Word table ordinals. E.g. AnyDoc tables
     # contain component geometry, not verified source ordinals.
@@ -50,6 +63,6 @@ def resolve_word_evidence(rev: Revision, evidence_id: str) -> WordEvidence | Non
                 return grid_cell(table, cell) if cell is not None else None
         return None
     row = next((r for r in rev.source_map if r.source_map_id == evidence_id), None)
-    if row is None or row.kind not in {"native", "ocr"}:
+    if row is None or (row.kind not in {"native", "ocr"} and not is_native_word_table(rev, row)):
         return None
     return WordEvidence(evidence_id, row.locator, rev.content[row.content_start:row.content_end], row.content_start, row)

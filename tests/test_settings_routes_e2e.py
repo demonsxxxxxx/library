@@ -204,9 +204,6 @@ async def _settings_routes_only_lifespan(_app):
     yield
 
 
-app.router.lifespan_context = _settings_routes_only_lifespan
-
-
 async def _create_schema() -> None:
     return None
 
@@ -217,7 +214,7 @@ async def test_optional_bearer_auth() -> None:
     get_settings.cache_clear()  # type: ignore[attr-defined]
     transport = ASGITransport(app=app)
     try:
-        async with app.router.lifespan_context(app):
+        async with _settings_routes_only_lifespan(app):
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
                 r = await c.get("/health")
                 assert r.status_code == 200, r.text
@@ -245,7 +242,7 @@ async def test_optional_bearer_auth() -> None:
 async def test_server_snapshot_no_secrets() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.get("/v1/settings/server")
             assert r.status_code == 200, r.text
@@ -286,7 +283,7 @@ async def test_server_snapshot_no_secrets() -> None:
 async def test_llm_get_masks_keys() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.get("/v1/settings/llm")
             assert r.status_code == 200, r.text
@@ -319,7 +316,7 @@ async def test_llm_get_masks_keys() -> None:
 async def test_put_writes_overlay_and_invalidates_cache() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -460,7 +457,7 @@ async def test_put_clear_with_none() -> None:
     _ensure_test_env()
     # First, plant the override that test 4 will clear.
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -474,7 +471,7 @@ async def test_put_clear_with_none() -> None:
             assert r.status_code == 200, r.text
 
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -494,7 +491,7 @@ async def test_put_clear_with_none() -> None:
 async def test_put_rejects_unknown_field() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -507,7 +504,7 @@ async def test_put_rejects_unknown_field() -> None:
 async def test_put_rejects_bad_provider() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -523,7 +520,7 @@ async def test_put_backup_round_trip() -> None:
     vision reflects only its explicit raw fields)."""
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -592,7 +589,7 @@ async def test_put_rejects_bad_backup_provider() -> None:
     """The generic `_provider` whitelist covers backup providers too."""
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -608,7 +605,7 @@ async def test_put_backup_clear_with_null() -> None:
     backup falls back to unconfigured (None) again."""
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -632,7 +629,7 @@ async def test_put_backup_clear_with_null() -> None:
 async def test_put_rejects_embedding_batch_above_ten() -> None:
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.put(
                 "/v1/settings/llm",
@@ -655,7 +652,7 @@ async def test_llm_test_profile_default_unconfigured() -> None:
     get_settings.cache_clear()  # type: ignore[attr-defined]
     try:
         transport = ASGITransport(app=app)
-        async with app.router.lifespan_context(app):
+        async with _settings_routes_only_lifespan(app):
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
                 r = await c.post("/v1/settings/llm/test?profile=default")
                 assert r.status_code == 200, r.text
@@ -694,7 +691,7 @@ async def test_llm_test_profile_default_returns_verdict() -> None:
     rs._probe_llm_profile = _fake_probe
     try:
         transport = ASGITransport(app=app)
-        async with app.router.lifespan_context(app):
+        async with _settings_routes_only_lifespan(app):
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
                 r = await c.post("/v1/settings/llm/test?profile=default")
                 assert r.status_code == 200, r.text
@@ -737,7 +734,7 @@ async def test_llm_models_endpoint_lists_models() -> None:
     rs._list_llm_models = _fake_list_models
     try:
         transport = ASGITransport(app=app)
-        async with app.router.lifespan_context(app):
+        async with _settings_routes_only_lifespan(app):
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
                 r = await c.post(
                     "/v1/settings/llm/models",
@@ -806,7 +803,7 @@ async def test_llm_models_validation_and_unconfigured_backup() -> None:
     backup short-circuits to ok:false. None of these needs a network call."""
     _ensure_test_env()
     transport = ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
+    async with _settings_routes_only_lifespan(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.post(
                 "/v1/settings/llm/models",

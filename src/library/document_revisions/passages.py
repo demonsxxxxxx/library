@@ -15,7 +15,7 @@ from library.repositories.entries import ACTIVE_LIFECYCLES
 
 from .archive import RevisionArchive
 from .models import DocumentRef, DocxInput, FigureLink, OfficeLocator, PdfInput, RevisionRef
-from .word_evidence import WordEvidence, grid_cell, verified_word_tables
+from .word_evidence import WordEvidence, grid_cell, is_native_word_table, verified_word_tables
 
 _TEXT = {"native", "ocr", "vision"}
 _MARKUP = re.compile(r"[\s|:\-#>*`+]+")
@@ -87,7 +87,7 @@ def _projection(rev):
         story = bool(getattr(loc, "word_part", None))
         if row.kind == "image":
             heading_by_figure[row.source_map_id] = " / ".join(headings.values())[:600] if anchored else ""
-        if row.kind not in _TEXT:
+        if row.kind not in _TEXT and not is_native_word_table(rev, row):
             continue
         body = rev.content[row.content_start:row.content_end]
         if not body or _MARKUP.fullmatch(body) or body.startswith("<!--"):
@@ -156,7 +156,8 @@ async def index_passages(db, entry, file):
     return True
 
 
-async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None, formats=("docx",)):
+async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None, formats=("docx",),
+                          candidate_ids=None):
     c = passages.c
     terms = list(dict.fromkeys(t.lower() for t in terms if 0 < len(t) <= 256))[:24]
     if not terms:
@@ -172,6 +173,10 @@ async def search_passages(db, terms, limit, *, entry_id=None, revision_id=None, 
     mask = sum(case((match, 1 << i), else_=0) for i, match in enumerate(body_matches))
     column_mask = sum(case((match, 1 << i), else_=0) for i, match in enumerate(column_matches))
     scope = [] if entry_id is None else [c.entry_id == entry_id, c.revision_id == revision_id]
+    if candidate_ids is not None:
+        if not candidate_ids:
+            return []
+        scope.append(c.entry_id.in_(candidate_ids))
     hits = (select(c.entry_id, c.revision_id, c.map_id, FileEntry.display_name, FileEntry.lifecycle,
                    File.kind, score.label("score"), mask.label("body_hits"), column_mask.label("column_hits"))
               .select_from(passages.join(FileEntry, FileEntry.id == c.entry_id)
