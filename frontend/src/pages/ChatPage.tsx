@@ -26,7 +26,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 
-import { cancelChat, streamChat } from "@/api/chatStream";
+import { streamChat, turnCancellation } from "@/api/chatStream";
 import { sessions, settings as settingsApi } from "@/api/client";
 import { SessionList } from "@/components/SessionList";
 import { TurnView, type Step, type Turn } from "@/components/TurnView";
@@ -52,7 +52,7 @@ import type {
 } from "@/types/api";
 
 interface LiveStream {
-  abort: AbortController;
+  cancel: ReturnType<typeof turnCancellation>;
   generation: number;
   turnIdx: number;
   mode: ChatMode;
@@ -242,14 +242,8 @@ export function ChatPage() {
   const stop = useCallback(() => {
     const { sessionId } = useChatSession.getState();
     if (!sessionId) return;
-    const live = liveStreams.get(sessionId);
-    if (live) {
-      live.abort.abort();
-      liveStreams.delete(sessionId);
-    }
-    void cancelChat(sessionId);
-    setStreaming(false);
-  }, [setStreaming]);
+    liveStreams.get(sessionId)?.cancel.request();
+  }, []);
 
   const send = useCallback(async () => {
     const text = input.trim();
@@ -279,11 +273,17 @@ export function ChatPage() {
     setTurns(nextTurns);
     setStreaming(true);
 
-    const abort = new AbortController();
     const gen = ++streamGeneration;
     const curIdx = nextTurns.length - 1;
     const live: LiveStream = {
-      abort,
+      cancel: turnCancellation((pending) => {
+        const cur = liveStreams.get(sid);
+        if (!cur || cur.generation !== gen || cur.turns[curIdx]?.done) return;
+        cur.turns = updateTurn(cur.turns, curIdx, (t) => ({
+          ...t, stopping: pending, stopFailed: !pending,
+        }));
+        if (useChatSession.getState().sessionId === sid) setTurns(cur.turns);
+      }),
       generation: gen,
       turnIdx: curIdx,
       mode: chatMode,
@@ -293,13 +293,13 @@ export function ChatPage() {
 
     try {
       await streamChat(sid, text, {
-        signal: abort.signal,
         mode: chatMode,
         images: imgs.length > 0 ? imgs : undefined,
         onEvent: (ev) => {
           const cur = liveStreams.get(sid);
           if (!cur || cur.generation !== gen) return;
           cur.turns = applyEventToTurnList(cur.turns, cur.turnIdx, ev, i18n);
+          if (ev.type === "conversation") cur.cancel.observe(cur.turns[cur.turnIdx].conversationId);
           if (useChatSession.getState().sessionId === sid) {
             setTurns(cur.turns);
             setStreaming(true);
@@ -310,7 +310,6 @@ export function ChatPage() {
         },
       });
     } catch (e: unknown) {
-      if (abort.signal.aborted) return;
       const cur = liveStreams.get(sid);
       if (cur && cur.generation === gen) {
         cur.turns = updateTurn(cur.turns, cur.turnIdx, (t) => ({
@@ -527,14 +526,18 @@ export function ChatPage() {
 
                 {/* Send / Stop Action Button — 44px h-11 standard */}
                 <div className="flex items-center gap-2">
+                  {streaming && turns.at(-1)?.stopFailed && (
+                    <span role="alert" className="text-xs text-danger">{i18n.chat.stopFailed}</span>
+                  )}
                   {streaming ? (
                     <button
                       type="button"
                       onClick={stop}
+                      disabled={turns.at(-1)?.stopping}
                       className="flex h-11 items-center gap-2 rounded-xl bg-danger/10 text-danger border border-danger/30 px-5 text-xs font-semibold hover:bg-danger hover:text-white active:scale-95 transition-all shadow-xs"
                     >
                       <Square size={13} fill="currentColor" />
-                      <span>{i18n.chat.stop}</span>
+                      <span>{turns.at(-1)?.stopping ? i18n.chat.stopping : i18n.chat.stop}</span>
                     </button>
                   ) : (
                     <button
