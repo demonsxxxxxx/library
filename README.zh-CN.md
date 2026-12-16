@@ -4,33 +4,64 @@
 > 设计文档: [DESIGN.md](DESIGN.md)
 > GUI 教程: [中文](docs/GUI_TUTORIAL.zh-CN.md) · [English](docs/GUI_TUTORIAL.md)
 
-**把你的 PDF、笔记、表格、日志和压缩包变成一个能读原文、会引用来源的私人
-AI 图书馆。**
+**Library 是一个本地优先的文档解析与检索引擎，供人和 AI 使用。**
 
-Library 是本地优先的个人研究 agent。它把杂乱的私有文件整理成一个可
-检索、可追溯的知识库:文件仍然放在普通文件夹里,AI 负责编目、打标签、
-建立关联;你提问时,agent 会先找材料,再读原文片段,最后给出带引用的回答。
+这是一个个人开发项目，首个大规模试点是部门公盘。即使不知道文件名，也可以从问题出发，
+在已入库的资料中查找证据，沿引用回到原文的具体页、段落或表格。
 
-[GUI 教程](docs/GUI_TUTORIAL.zh-CN.md) · [CLI 快速开始](#cli-快速开始) · [使用手册](USAGE.zh-CN.md) ·
-[设计文档](DESIGN.md)
+[架构](#架构) · [技术路线与进度](#技术路线与进度) · [立即试用](#立即试用) · [使用手册](USAGE.zh-CN.md) · [MCP](#mcp-server)
 
-![Library 宣传图](docs/images/library-promo.png)
+## 架构
 
-## 适合谁
+### 当前可用的两条数据路径
 
-- 你有很多 PDF、笔记、Office 文档、图片、表格、日志和压缩包,但它们分散
-  在不同文件夹里。
-- 你不想再把所有东西切块后丢进一个黑盒向量库,而是希望答案能回到原文。
-- 你需要既能快速查找,也能做更慢但更完整的溯源式研究报告。
-- 你想让本地文件保持可读、可备份、可迁移,而不是被锁进某个云端系统。
+```text
+上传 / 本地镜像 → 解析与归档 → 元数据、正文片段和原文位置
+  ├─ 直接检索 → 候选文件
+  └─ 调查问答 → 检索、读原文、按需补搜 → 带引用的回答
 
-## 它能做什么
+只读公盘 → 独立私有索引 → 公盘搜索（仅限索引所有者）
+```
 
-- 入库 text、Markdown、PDF、DOCX、图片、表格、日志和常见压缩包。
-- 用文件夹、catalog、tag、view、metadata、journal 和关系挖掘组织材料。
-- 默认走词法召回;需要时可开启 embedding、`sqlite-vec`、rerank 和证据配额。
-- 回答前读取原文的章节、页码、段落、行号、压缩包成员或表格切片。
-- 输出带引用的回答和报告,并把每轮调查写回 journal,供后续问题复用。
+**已入库文件**可用 `library search` 或 `GET /v1/search` 直接查找，默认查元数据，不经过 Agent。
+需要跨文件核实时，Agentic Search 可以根据原文线索继续查找。例如，“项目的供应商换过吗？”
+需要核对同一对象的历史资料和变更记录；仅找到两个供应商名称还不足以下结论。
+
+**[公盘索引](docs/SHARE-INDEX.md)** 由所有者手动刷新，可搜索 DOCX 和带文字层的 PDF 中提取的文本。
+试点另有定时刷新的文件清单，只记录路径、大小和修改时间。清单更新不代表正文已解析。
+聊天和 MCP 不能直接读取私有索引。
+
+### 目标架构：不同入口共用一套原文证据
+
+1. **解析**：只处理获准的文件，保留原件标识、修订、正文、表格、图片、位置映射和解析覆盖情况。
+2. **检索**：先限定可见范围和项目，再跨文档查找候选，进入文档后按章节、页或单元格读取上下文。
+3. **交付**：直接搜索返回命中位置，事实问答附上原文依据；只有证据缺失或冲突时才继续调查。达到预算后列出未核实项。
+
+### Agent 的职责与选型
+
+当前使用 [Python 运行时](src/library/agent/runtime.py) 调度工具、控制轮次并流式返回结果。
+权限检查、检索排序、原文定位和[引用校验](src/library/agent/citation_manifest.py)由 Library 负责，版本选择规则也留在检索层。
+外部 Agent 可通过 REST、CLI 或 MCP 直接检索和阅读，无需再启动一轮 Library 问答。
+
+后续若替换执行循环，**优先评估 [Pi Agent Core](https://github.com/earendil-works/pi/tree/main/packages/agent)**，
+只考虑其可嵌入内核，不引入完整编程助手。Pi 尚未接入。DeepSeek Harness 可作为外部调用方，Library 不依赖它。
+
+## 技术路线与进度
+
+“试点”指尚未合入 `main` 的功能。可选能力需单独配置。
+
+| 环节 | 已完成或可试用 | 未完成与验收重点 |
+| --- | --- | --- |
+| 1. 公盘同步 | 已支持只读索引和手动刷新。**试点**：保存授权、定时分批扫描、整轮发布清单并比对变化。 | 验证连续同步和中断恢复：失败时保留上次完整清单，本轮未见的文件不判定为已删除。 |
+| 2. 解析与定位 | 上传库支持 PDF、Office、图片等格式；可选 [WeKnora DocReader 和 OCR](docs/WEKNORA_INGEST.md)。支持按页、段落或表格回读。 | 在授权范围内把公盘变化接到解析队列，验证新增、覆盖和移走后引用仍指向正确修订。区分未解析、部分解析和查无结果。 |
+| 3. 项目与版本 | **试点**：[PR #13](https://github.com/demonsxxxxxx/library/pull/13) 按项目与阶段筛选两类 Word 表单，核对内部稿版本和字段标签位置。 | 扩展到通用文档分类和长期版本登记。分开记录文件修订、业务版本和用途；内部稿不能证明已递交。 |
+| 4. 检索 | 默认词法检索；可选 PDF / [Word 正文召回](docs/WORD_REVISION_RECALL.md)、向量召回和重排序，已有 RRF 排名融合。 | 参考 [QMD](https://github.com/tobi/qmd) 在跨文档搜索中按需扩词，参考 [PageIndex](https://github.com/VectifyAI/PageIndex) 沿章节树读长文档。验证表格和原页命中率。 |
+| 5. Agentic Search | Python 支持多轮检索、原文读取、引用校验和取消；已有 Web、CLI、REST 和 MCP 入口。 | 先让直接检索和调查问答复用同一套证据，再对照 Python 与 Pi 的效果、延迟和维护成本。 |
+| 6. 项目 Wiki | 已有目录、标签、关联和调查笔记。 | 构建项目主题页，按来源变化增量更新，结论保留原件引用和冲突记录。 |
+
+**下一步：验证一个项目从公盘到原文引用的完整流程。** 用不带文件名、路径和答案提示的真实问题，
+先测直接检索，再测多轮调查。记录目标原件是否命中、引文能否定位、证据不足时能否明确说明，以及首条结果耗时、总耗时和模型用量。
+评估 Pi 时固定文档、模型、工具和预算，同时验证取消与权限隔离。
 
 ## 立即试用
 
@@ -122,27 +153,6 @@ skill 只要调用 `library` CLI,也会继承这套发现逻辑。显式传入
 把这个文件夹整理成一份带引用的研究简报。
 ```
 
-## 和普通 RAG 的区别
-
-Library 不只是“取 top-k chunk 然后回答”。它会先用 journal、文件夹、
-catalog、tag、view、metadata 和 `recall_knowledge` 缩小范围,再按需合并
-词法召回、可选 embedding 召回、RRF 风格打分、可选 rerank 和 evidence 配额。
-最后 agent 会读取原文窗口,而不是只依赖预切 chunk。
-
-短问题可以走**快速**模式;需要覆盖率和交叉验证的问题可以走**深入**模式,
-保留完整 ReAct 调查循环。
-
-## 它怎么工作
-
-三个角色分工:
-
-- **图书馆员**: 离线批处理。入册新文件、归并同义 tag、重整 catalog。
-- **调查员**: 在线 agent。Plan -> 工具调用 -> 读原文 -> 带引用的答案。
-- **你**: 上传、整理文件夹、归档、删除。库是你的;AI 的工作产物独立存放。
-
-调查员的笔记本是真的一张表(`journal`),图书馆员后续重整时会读它。这个
-反馈回路让库越用越懂你的材料。
-
 ## CLI
 
 `library` 是 Claude-Code 风格的 REPL。`/` 开头是 slash 命令,其他
@@ -231,30 +241,22 @@ Raft 把 Paxos 拆成三个相对独立的子问题……
   [tokens in=3300 out=340 tools=2 llm_calls=3 4521ms]
 ```
 
-## 架构
+## 已入库文档的解析与检索
 
-**14 张表,4 层**:
+后台任务负责解析文件、整理目录和标签、维护索引。问答时，Agent 可以参考此前的调查笔记
+（`journal`），再回到原文核实。聊天中的“快速”和“深入”控制调查预算；即使选“快速”也可能调用模型。
+只想找文件时，用 `library search`。
 
-```
-audit_events                — 事件流(90 天滚动)
-sessions / conversations    — 容器 + 累计指标
-catalogs / views / tags /   — AI 内部:图书馆员的工作知识
-  tag_aliases / entry_tags /  (用户看不到这层)
-  entry_relations / journal
-folders / file_entries /    — 用户可见
-  files
-tasks / task_outcomes       — 基础设施
-```
+### 解析格式
 
-**任务队列 + ReAct 工具 + 8 条 ingest pipeline**:
-
-- text / pdf(含扫描件 OCR via VLM)/ image(VLM 缩放)
-- docx / spreadsheet / log(含 logrotate 变种)
-- archive(zip / tar.* / 7z / rar / .gz / .bz2 / .xz / iso / cab,50+ 种 via py7zz)
+- 文本、Markdown、代码和日志（含轮转日志）。
+- PDF 文字层和原页，按配置使用 OCR 或视觉模型处理扫描件与图片。
+- DOCX、PPTX（按幻灯片读取）、CSV、XLSX、Parquet 等文档和表格。
+- ZIP、TAR、7z、RAR 等压缩包，可按包内文件读取。
 
 ### 混合召回
 
-调查员现在优先用 `recall_knowledge` 做宽召回:
+调查问答优先用 `recall_knowledge` 查找候选材料：
 
 ```
 用户问题
@@ -262,6 +264,7 @@ tasks / task_outcomes       — 基础设施
       → resolve_tag
       → search_journal
       → search_metadata(tags/text)
+      → 可选 PDF / Word 正文片段召回
       → 可选 semantic recall
       → RRF 风格合并打分
       → 可选 rerank
@@ -304,7 +307,7 @@ journal 召回会在读取时校验引用 entry:如果旧笔记指向已删除 e
 
 ### 评测结论
 
-最新本地 SciFact 评测支持这个方向,但不把它包装成通用 SOTA:
+以下是本地 SciFact 数据集上的评测结果：
 
 - `library eval ablation-run` 可以输出 retrieval 组件消融矩阵,
   对比 metadata-only、relations、semantic recall、rerank 和 full recall
@@ -318,8 +321,7 @@ journal 召回会在读取时校验引用 entry:如果旧笔记指向已删除 e
 - 30 条端到端报告对比:ReAct 赢 26 条,one-shot RAG 赢 2 条,平 2 条,
   timeout 1 条。
 
-结论是:Library 可以宣传为“个人图书馆研究报告场景很强”,尤其适合需要
-溯源、引用和多步调查的问题;但完整 ReAct 流程有更高延迟和模型调用成本。
+这组报告对比的是 Python 多轮调查与单次 RAG。公盘试点的检索质量和 Pi 运行时的表现需要单独评测。
 
 ### Discovery(减少 agent 循环次数)
 
