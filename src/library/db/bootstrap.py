@@ -989,7 +989,7 @@ def bootstrap_baseline_sync(bind) -> None:
     revisions 0002+.
     """
     Base.metadata.create_all(bind=bind)
-    now = datetime.now(timezone.utc).isoformat()
+    catalog = Base.metadata.tables["catalogs"].c
     bind.execute(
         sa.text(
             "INSERT INTO catalogs (id, parent_id, name, summary, description, "
@@ -997,12 +997,16 @@ def bootstrap_baseline_sync(bind) -> None:
             "SELECT :id, NULL, :name, NULL, NULL, NULL, NULL, :is_system, "
             "NULL, :now, :now "
             "WHERE NOT EXISTS (SELECT 1 FROM catalogs WHERE id = :id)"
+        ).bindparams(
+            # asyncpg otherwise infers both text and varchar for the same id.
+            sa.bindparam("id", type_=catalog.id.type),
+            sa.bindparam("now", type_=catalog.created_at.type),
         ),
         {
             "id": INBOX_CATALOG_ID,
             "name": "_inbox",
             "is_system": True,
-            "now": now,
+            "now": datetime.now(timezone.utc),
         },
     )
 
@@ -1048,6 +1052,15 @@ def _ensure_agent_events(bind) -> None:
     Base.metadata.tables["agent_events"].create(bind=bind, checkfirst=True)
 
 
+def _widen_postgres_storage_key(bind) -> None:
+    """Keep existing mirror paths and constraints; SQLite ignores VARCHAR widths."""
+    if bind.dialect.name != "postgresql":
+        return
+    key = next(c for c in sa.inspect(bind).get_columns("files") if c["name"] == "storage_key")
+    if isinstance(key["type"], sa.VARCHAR) and key["type"].length is not None:
+        bind.execute(sa.text("ALTER TABLE files ALTER COLUMN storage_key TYPE TEXT"))
+
+
 # Ordered list of post-baseline shims. Each entry: (alembic-revision-id,
 # helper). Adding a new shim means: append to this list, drop a
 # corresponding `000X_*.py` revision in alembic/versions/ that calls the
@@ -1071,6 +1084,7 @@ POST_BASELINE_SHIMS: tuple[tuple[str, Callable[[Any], None]], ...] = (
     ("0016_scale_safety_indexes", _ensure_scale_safety_indexes),
     ("0017_cancelled_ingest_tasks", _ensure_cancelled_tasks),
     ("0018_revision_passages", lambda bind: Base.metadata.tables["revision_passages"].create(bind, checkfirst=True)),
+    ("0019_postgres_storage_key", _widen_postgres_storage_key),
 )
 
 ALEMBIC_HEAD_REVISION = POST_BASELINE_SHIMS[-1][0]

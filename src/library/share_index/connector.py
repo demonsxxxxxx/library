@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 VERSION = 1
+CATALOGUE_VERSION = 2
 MAX_HEADER = 16 * 1024
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SCAN_BYTES = 2 * 1024**3
@@ -70,12 +71,13 @@ def peer_uid(sock: socket.socket) -> int:
 
 
 class BrokerConnector:
-    def __init__(self, socket_path: str, source_id: str) -> None:
+    def __init__(self, socket_path: str, source_id: str, *, catalogue: bool = False) -> None:
+        self._version = CATALOGUE_VERSION if catalogue else VERSION
         self._socket_path = socket_path
         self._source_id = source_id
 
     @asynccontextmanager
-    async def connect(self, username: str, password: str) -> AsyncIterator[AsyncIterator[SourceFile]]:
+    async def connect(self, username: str, password: str) -> AsyncIterator[AsyncIterator[SourceFile] | CatalogueSession]:
         if open_unix_connection is None:
             raise ConnectorError("unavailable")
         writer = None
@@ -88,17 +90,20 @@ class BrokerConnector:
                     if peer_uid(writer.get_extra_info("socket")) != 0:
                         raise ConnectorError("unavailable")
                     writer.write(encode_header({
-                        "type": "open", "version": VERSION, "source_id": self._source_id,
+                        "type": "open", "version": self._version, "source_id": self._source_id,
                         "username": username, "password": password,
                     }))
                     del username, password
                     await writer.drain()
                     reply = await _read_header(reader, timeout=80)
-                if reply != {"type": "ready", "version": VERSION, "source_id": self._source_id}:
+                if reply != {"type": "ready", "version": self._version, "source_id": self._source_id}:
                     raise ConnectorError("unavailable")
             except (AttributeError, OSError, TimeoutError, ValueError):
                 raise ConnectorError("unavailable") from None
-            yield _files(reader)
+            if self._version == CATALOGUE_VERSION:
+                yield CatalogueSession(reader, writer)
+            else:
+                yield _files(reader)
         finally:
             if writer is not None:
                 writer.transport.abort()
@@ -147,3 +152,48 @@ async def _files(reader: asyncio.StreamReader) -> AsyncIterator[SourceFile]:
         if entries > MAX_ENTRIES or source_bytes > MAX_SCAN_BYTES:
             raise ConnectorError("limit")
         yield SourceFile(path, await _read_exact(reader, size) if size is not None else None, mtime_ns)
+
+
+class CatalogueSession:
+    """Directory-only IPC. The trusted broker never accepts file/read requests."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader = reader
+        self.writer = writer
+        self.entries = 0
+
+    async def listing(self, path: str) -> list[tuple[str, bool, int, int]]:
+        if path and not valid_path(path):
+            raise ConnectorError("source_read")
+        self.writer.write(encode_header({"type": "list", "path": path}))
+        await self.writer.drain()
+        rows = []
+        while True:
+            head = await _read_header(self.reader)
+            if head.get("type") == "listed":
+                if type(head.get("entries")) is not int or head["entries"] != len(rows):
+                    raise ConnectorError("source_read")
+                self.entries += len(rows)
+                return rows
+            name, folder = head.get("name"), head.get("directory")
+            size, modified = head.get("size"), head.get("modified")
+            if (
+                head.get("type") != "entry" or type(folder) is not bool or not isinstance(name, str)
+                or not name or name in {".", ".."} or any(c in name for c in "/\\:\x00")
+                or type(size) is not int or not 0 <= size < 2**63 or (folder and size != 0)
+                or type(modified) is not int or not -(2**65) < modified < 2**65
+                or len(rows) >= MAX_ENTRIES
+            ):
+                raise ConnectorError("source_read")
+            child = f"{path}/{name}" if path else name
+            # An unusual basename can be listed but must never become an openable directory.
+            if not valid_path(child.replace("\x7f", "_") if not folder else child):
+                raise ConnectorError("source_read")
+            rows.append((child, folder, size, modified))
+
+    async def finish(self) -> None:
+        self.writer.write(encode_header({"type": "finish"}))
+        await self.writer.drain()
+        done = await _read_header(self.reader)
+        if type(done.get("entries")) is not int or done != {"type": "done", "entries": self.entries}:
+            raise ConnectorError("source_read")

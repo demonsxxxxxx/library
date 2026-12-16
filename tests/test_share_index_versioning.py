@@ -8,6 +8,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from library.share_index.extract import ExtractError, extract
+from library.share_index.catalogue import CatalogueStore
 from library.share_index.store import Derived, IndexStore
 
 
@@ -15,6 +16,16 @@ def _publish_text(store: IndexStore):
     assert store.begin("complete")
     assert store.phase("complete", "publishing")
     assert store.publish("complete", [Derived("a.docx", "v1", 1, 100, 1, "Current text")], 0)
+
+
+@pytest.mark.parametrize("first, second", [(IndexStore, CatalogueStore), (CatalogueStore, IndexStore)])
+def test_saved_access_cannot_cross_index_modes(tmp_path, first, second):
+    store = first(tmp_path, "same-label")
+    assert store.begin("run") and store.phase("run", "scanning")
+    assert store.activate_grant("run", b"fixture", 1)
+    with pytest.raises(ValueError, match="separate private directory"):
+        second(tmp_path, "same-label")
+    assert first(tmp_path, "same-label").grant_status() == ("active", 1)
 
 
 def test_restart_marks_run_interrupted_without_clearing_index(tmp_path):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import sqlite3
 import sys
+from contextlib import asynccontextmanager
 from json import loads
 from pathlib import Path
 from typing import BinaryIO
@@ -12,13 +13,27 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from library.config import get_settings
+from library.config import Settings, get_settings
+from library.share_index.catalogue import CatalogueStore
 from library.share_index.connector import BrokerConnector
+from library.share_index.grant import OwnerGrant
 from library.share_index.memory import require_protected_process
 from library.share_index.service import RunUnavailable, ShareIndexer
 from library.share_index.store import IndexStore
 
-router = APIRouter(prefix="/share-index", tags=["share-index"])
+
+@asynccontextmanager
+async def _lifespan(_app):
+    settings = get_settings()
+    if _enabled(settings) and settings.share_index_key_file and settings.share_index_account:
+        _owner_service(settings)
+    try:
+        yield
+    finally:
+        await stop_share_index()
+
+
+router = APIRouter(prefix="/share-index", tags=["share-index"], lifespan=_lifespan)
 _service: ShareIndexer | None = None
 _binding: tuple | None = None
 _lease: BinaryIO | None = None
@@ -92,38 +107,77 @@ def _matches_origin(request: Request, origin: str) -> bool:
         return False
 
 
+def _enabled(settings: Settings) -> bool:
+    return bool(
+        settings.share_index_owner_only and settings.library_api_token and settings.share_index_origin
+        and settings.share_index_source_id and settings.share_index_source_label
+        and Path(settings.share_index_socket).is_absolute()
+    )
+
+
 async def _authorized(request: Request) -> ShareIndexer:
     settings = get_settings()
     token = settings.library_api_token
-    if not (
-        settings.share_index_owner_only and token and settings.share_index_origin
-        and settings.share_index_source_id and settings.share_index_source_label
-        and Path(settings.share_index_socket).is_absolute()
-    ):
+    if not _enabled(settings):
         raise HTTPException(404, "disabled")
     if not _matches_origin(request, settings.share_index_origin):
         raise HTTPException(403, "private_origin_required")
     if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()):
         raise HTTPException(401, "unauthorized")
-    global _service, _binding, _lease
-    binding = (
+    # An old tab must never authorize or clear a different source after a cutover.
+    if (settings.share_index_catalogue and request.method != "GET"
+            and request.headers.get("x-share-source") != settings.share_index_source_id):
+        raise HTTPException(412, "source_changed", headers=_PRIVATE_HEADERS)
+    return _owner_service(settings)
+
+
+def _owner_binding(settings: Settings) -> tuple:
+    return (
         settings.library_home, settings.share_index_source_id,
         settings.share_index_socket, settings.share_index_source_label,
-        settings.share_index_isolated_memory,
+        settings.share_index_isolated_memory, settings.share_index_key_file,
+        settings.share_index_account, settings.share_index_origin, settings.share_index_catalogue,
     )
+
+
+def _check_grant_policy() -> None:
+    settings = get_settings()
+    if not _enabled(settings) or _owner_binding(settings) != _binding:
+        raise OSError("owner binding changed")
+    _check_secret_memory_policy()
+
+
+def _owner_service(settings: Settings) -> ShareIndexer:
+    global _service, _binding, _lease
+    binding = _owner_binding(settings)
     if _service is None:
         lease = None
         try:
             _check_secret_memory_policy()
-            directory = Path(binding[0]) / "private-share-index"
+            directory = Path(settings.library_home) / "private-share-index"
             lease = _acquire_lease(directory)
-            store = IndexStore(directory, binding[1])
+            if settings.share_index_catalogue:
+                store = CatalogueStore(directory, settings.share_index_source_id)
+                connector = BrokerConnector(settings.share_index_socket, store.source, catalogue=True)
+            else:
+                store = IndexStore(directory, settings.share_index_source_id)
+                connector = BrokerConnector(settings.share_index_socket, store.source)
+            grant = None
+            if settings.share_index_key_file and settings.share_index_account:
+                grant = OwnerGrant(
+                    Path(settings.share_index_key_file), directory.parent, store.source,
+                    settings.share_index_origin, settings.share_index_account,
+                )
+            else:
+                store.pause_grant()
             _service = ShareIndexer(
-                store, BrokerConnector(binding[2], binding[1]), binding[3], isolated_memory=binding[4],
+                store, connector, settings.share_index_source_label,
+                isolated_memory=settings.share_index_isolated_memory, grant=grant, check_memory=_check_grant_policy,
             )
             _binding = binding
             _lease = lease
-        except (OSError, sqlite3.Error):
+            _service.schedule()
+        except (OSError, ValueError, sqlite3.Error):
             if lease is not None:
                 lease.close()
             raise HTTPException(503, "unavailable") from None
@@ -161,8 +215,15 @@ async def status(service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
     return _private(service.status())
 
 
-@router.post("/runs")
-async def start_run(request: Request, service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+def _rejected(exc: RunUnavailable) -> HTTPException:
+    code = {
+        "cooldown": 429, "disabled": 404, "invalid_request": 400,
+        "grant_unavailable": 503, "reauthorize": 412, "busy": 409,
+    }[exc.code]
+    return HTTPException(code, exc.code, headers=_PRIVATE_HEADERS)
+
+
+async def _connect(request: Request, service: ShareIndexer, *, remember: bool) -> JSONResponse:
     try:
         _check_secret_memory_policy()
     except OSError:
@@ -175,9 +236,43 @@ async def start_run(request: Request, service: ShareIndexer = Depends(_authorize
     ):
         raise HTTPException(400, "invalid_request")
     try:
-        return _private(service.start(username, password), 202)
+        return _private(service.start(username, password, remember=remember), 202)
     except RunUnavailable as exc:
-        raise HTTPException(429 if exc.code == "cooldown" else 409, exc.code) from None
+        raise _rejected(exc) from None
+
+
+@router.post("/runs")
+async def start_run(request: Request, service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    return await _connect(request, service, remember=False)
+
+
+@router.post("/authorization")
+async def save(request: Request, service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    if service.grant is None:
+        raise HTTPException(404, "disabled")
+    return await _connect(request, service, remember=True)
+
+
+@router.post("/sync")
+async def sync(service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    try:
+        return _private(service.sync_now(), 202)
+    except RunUnavailable as exc:
+        raise _rejected(exc) from None
+
+
+@router.post("/pause")
+async def pause(service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    if service.grant is None:
+        raise HTTPException(404, "disabled")
+    return _private(await service.pause())
+
+
+@router.delete("/authorization")
+async def revoke(service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    if service.grant is None and service.store.grant_status()[0] == "empty":
+        raise HTTPException(404, "disabled")
+    return _private(await service.pause(revoke=True))
 
 
 @router.delete("/index")

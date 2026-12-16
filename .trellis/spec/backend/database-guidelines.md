@@ -50,17 +50,28 @@ stable without deleting or reassigning existing data.
 
 ## Query Patterns
 
-<!-- How should queries be written? Batch operations? -->
+PostgreSQL metadata search has a partial expression GIN index per table. Match
+live entry and file IDs separately, using the exact expressions from
+`_ensure_postgres_metadata_fts_indexes`. In particular description is cast to
+TEXT, not VARCHAR. Combining both vector predicates directly across the join
+can force tokenization of every live row. Check both the query plan and literal
+CJK matches when changing these predicates.
 
-(To be filled by the team)
+Use the same filter for counts and pages. Match standalone ASCII identifiers
+in titles even next to Han characters; do not treat an ASCII suffix as a
+boundary. Prefer those hits and literal CJK title hits before LIMIT, then
+use a stable entry-ID tie-breaker. A filename match is not proof of a
+document's project membership, version or approval status.
 
 ---
 
 ## Migrations
 
-<!-- How to create and run migrations -->
-
-(To be filled by the team)
+Register schema changes in both POST_BASELINE_SHIMS and an Alembic revision
+that calls the same idempotent helper. The baseline creates current models,
+so an existing installation may already have the target column type. Never
+shorten a stored mirror key on downgrade. Bind repeated seed parameters to
+their column types so asyncpg does not infer conflicting types.
 
 ---
 
