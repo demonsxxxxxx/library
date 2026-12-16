@@ -4,41 +4,79 @@
 > Detailed design: [DESIGN.md](DESIGN.md)
 > GUI setup guide: [English](docs/GUI_TUTORIAL.md) · [中文](docs/GUI_TUTORIAL.zh-CN.md)
 
-**Turn your PDFs, notes, spreadsheets, logs, and archives into a private AI
-library that answers from original sources.**
+**Library is a local-first document parsing and retrieval engine for people and AI agents.**
 
-Library is a local-first research agent for people with messy private
-knowledge bases. It keeps your files in a normal folder tree, builds useful
-library metadata around them, and makes the agent read the relevant original
-file windows before it writes a cited answer.
+This personal project started with a familiar problem: you know what you need
+to check, but not which project file to open. Library can find files directly
+or investigate a question across ingested documents, citing the page, paragraph,
+or table behind an answer. A departmental file share is the first large-scale pilot.
 
-[GUI setup guide](docs/GUI_TUTORIAL.md) · [CLI quickstart](#cli-quickstart) · [Usage guide](USAGE.md) ·
-[Design notes](DESIGN.md)
+[Architecture](#architecture) · [Roadmap and status](#roadmap-and-status) · [Try it](#try-it) · [Usage guide](USAGE.md) · [MCP](#mcp-server)
 
-![Library promotional hero](docs/images/library-promo-en.png)
+## Architecture
 
-## Why Use It
+### Two data paths today
 
-- You have research papers, meeting notes, PDFs, tables, logs, screenshots, and
-  archives that do not fit cleanly into one app.
-- You want answers that cite the source material instead of a black-box vector
-  search layer over chunks.
-- You need both quick lookups and slower investigation-style reports over the
-  same private library.
-- You want local-first storage: the default `mirror` backend keeps your library
-  as readable files under `LIBRARY_HOME/library`.
+```text
+Uploads / local mirror → parse and archive → metadata, passages and source locations
+  ├─ Direct search → matching files
+  └─ Investigation → retrieve, read, follow leads → cited answer
 
-## What It Does
+Read-only share → isolated private index → owner-only share search
+```
 
-- Ingests text, Markdown, PDFs, DOCX, images, spreadsheets, logs, and archives.
-- Organizes material with folders, catalogs, tags, views, metadata, journals,
-  and relation mining.
-- Recalls candidates with lexical search by default, plus optional embeddings,
-  `sqlite-vec`, reranking, and source quotas.
-- Reads original sections, pages, lines, archive members, or table slices before
-  answering.
-- Produces cited answers and reports, then writes durable investigation notes
-  that future turns can recall.
+**Find an ingested file** with `library search` or `GET /v1/search`. Both search
+metadata by default and bypass the agent. Use agentic search when the next query
+depends on what the first source says. For example, “Did the supplier change?”
+calls for comparing records for the same item over time. Finding two supplier
+names alone doesn't establish a change.
+
+**The [share index](docs/SHARE-INDEX.md) is separate.** The owner refreshes it
+manually to search text extracted from DOCX and text-layer PDFs. A separate
+pilot periodically lists paths, sizes and modification times without parsing
+file contents. Neither chat nor MCP reads the private index.
+
+### Target architecture: shared evidence across clients
+
+1. **Parse** only authorized files. Keep source identity, revision, text, tables,
+   figures, location mappings and parsing coverage together.
+2. **Retrieve** within the caller's permissions and project scope. Find candidate
+   documents, then read the relevant sections, pages or cells in context.
+3. **Deliver** source locations for direct searches and cited evidence for factual
+   answers. Investigate further only when evidence is missing or conflicting.
+   Report unresolved questions when the budget runs out.
+
+### Agent runtime decision
+
+The [Python runtime](src/library/agent/runtime.py) schedules tool calls, limits
+turns and streams events. Library handles access checks, ranking, source locations
+and [citation validation](src/library/agent/citation_manifest.py). Version selection
+also belongs in the retrieval layer.
+External agents can search and read through REST, CLI or MCP without starting
+a second investigation.
+
+If we replace the loop, **[Pi Agent Core](https://github.com/earendil-works/pi/tree/main/packages/agent)
+is the first candidate**. We would embed the core, not the coding assistant.
+Pi is not integrated today. DeepSeek Harness is a possible external client, not a dependency.
+
+## Roadmap and status
+
+Features marked **Pilot** have not been merged into `main`. Optional features require configuration.
+
+| Area | Implemented or in pilot | Still to do and verify |
+| --- | --- | --- |
+| 1. Share sync | Read-only indexing with manual refresh. **Pilot:** saved access, scheduled scans in batches and change detection after each complete scan. | Verify repeated scans and recovery after interruptions. Keep the last complete result on failure. A missing path alone does not prove deletion. |
+| 2. Parsing and source locations | PDF, Office and image pipelines for uploads, optional [WeKnora DocReader and OCR](docs/WEKNORA_INGEST.md), and page, paragraph or table reads. | Route authorized share changes to parsing. Test citations after additions, replacements and moves. Distinguish unparsed or partial files from a search with no matches. |
+| 3. Projects and versions | **Pilot:** [PR #13](https://github.com/demonsxxxxxx/library/pull/13) selects internal drafts by project and stage and locates field labels for two Word forms. | Extend classification and version history across document types. Track revisions, business versions and intended use separately. A draft is not proof of submission. |
+| 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. | Evaluate [QMD](https://github.com/tobi/qmd)-style selective query expansion across files and [PageIndex](https://github.com/VectifyAI/PageIndex)-style section navigation within long documents. Measure table and page hits. |
+| 5. Agentic search | Multi-turn search, source reads, citation checks and cancellation in Python. Web, CLI, REST and MCP entry points. | Share the same evidence between direct search and investigation. Compare Python and Pi on quality, latency and maintenance cost. |
+| 6. Project wiki | Catalogs, tags, relationships and investigation notes. | Build topic pages and update them as sources change, preserving original references and conflicting evidence. |
+
+**Next milestone: trace a question from one authorized project share back to the original.**
+Use natural questions without filenames, paths or answer hints. Measure direct retrieval
+first, then multi-turn investigation. Check source hits, citation locations, handling of
+insufficient evidence, time to first result, total latency and model usage. Compare Pi
+with Python using the same documents, model, tools and budget; test cancellation and access isolation.
 
 ## Try It
 
@@ -127,20 +165,15 @@ Summarize the spreadsheet, then cite the rows used for the conclusion.
 Turn this folder into a cited research brief.
 ```
 
-## How It Differs From Plain RAG
-
-Library is not just "retrieve top-k chunks and answer." The agent can recall
-prior investigations, inspect structured metadata, follow related entries, read
-original source windows, and correct its search path before writing. Quick mode
-keeps this bounded for short lookups; Deep mode keeps the full ReAct
-investigation loop when coverage matters more than latency.
-
 ## The Retrieval Funnel
+
+This is the investigation path for ingested documents. Quick and Deep are chat
+budgets; even Quick can call a model. Use `library search` for a direct lookup.
 
 ```text
 user question
   -> plan
-  -> recall_knowledge            # journal + metadata + optional semantic recall
+  -> recall_knowledge            # journal + metadata + optional passage / semantic recall
   -> search_metadata/list_folder # focused follow-up over names, summaries, tags
   -> read_entries_metadata       # sections, extra, related entries
   -> discover/related entries    # graph-based neighbours
@@ -174,6 +207,7 @@ include them.
 - `pdf`: text-layer PDF, long-PDF page windows, PDF page labels, scanned-PDF OCR fallback when a vision profile is configured.
 - `image`: image indexing and description when a vision profile is configured.
 - `docx`: Word documents.
+- `pptx`: slide text, tables and speaker notes, with slide-range reads.
 - `spreadsheet`: CSV, TSV, JSON, XLSX, Parquet and related table formats.
 - `log`: logs and logrotate variants.
 - `archive`: zip, tar, 7z, rar, gz, bz2, xz, iso, cab and other py7zz-supported containers.
@@ -278,13 +312,8 @@ Latest local validation on SciFact 300:
 - A 30-query end-to-end report comparison favored the full ReAct workflow over
   one-shot RAG in 26/30 cases, with 2 one-shot RAG wins, 2 ties, and 1 timeout.
 
-These results support Library's current positioning: for quick lookups it
-behaves like a hybrid RAG system, while the full ReAct workflow is a slower
-deep-investigation path that can produce better source-grounded reports.
-They should not be read as a claim of general benchmark SOTA: the dataset is
-small, the comparison target is a local one-shot RAG baseline, and final
-quality still depends on model behavior, ingest quality, and available
-evidence.
+The report comparison used a local one-shot baseline on SciFact. The share
+pilot and Pi runtime need separate evaluation.
 
 ## CLI Surface
 
