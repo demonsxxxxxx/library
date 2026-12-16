@@ -270,6 +270,13 @@ def test_postgres_metadata_fts_query_uses_tsvector_and_cjk_like() -> None:
     assert "ILIKE" in sql
     assert "ts_rank_cd" in sql
     assert "coalesce_" not in sql
+    # The partial expression indexes require live rows and a TEXT description.
+    # Matching a joined OR instead would retokenize both entire tables.
+    assert "file_entries.id IN (SELECT file_entries.id" in sql
+    assert "files.id IN (SELECT files.id" in sql
+    assert "coalesce(CAST(files.description AS TEXT), '')" in sql
+    assert "files.deleted_at IS NULL" in sql
+    assert "file_entries.deleted_at IS NULL" in sql
 
 
 def test_postgres_metadata_fts_bootstrap_creates_expression_gin_indexes(

@@ -306,10 +306,15 @@ def _sqlite_metadata_match(search: _MetadataTextSearch):
 
 def _postgres_metadata_match(search: _MetadataTextSearch):
     tsquery = _postgres_metadata_tsquery(search)
-    return or_(
-        _postgres_entry_metadata_tsvector().op("@@")(tsquery),
-        _postgres_file_metadata_tsvector().op("@@")(tsquery),
-    )
+    # Match each live table separately so PostgreSQL can use both partial GIN
+    # indexes. OR across a joined row otherwise tokenizes every file at read time.
+    entries = select(FileEntry.id).where(
+        _live_entry(), _postgres_entry_metadata_tsvector().op("@@")(tsquery),
+    ).correlate(None)
+    files = select(File.id).where(
+        _live_file(), _postgres_file_metadata_tsvector().op("@@")(tsquery),
+    ).correlate(None)
+    return or_(FileEntry.id.in_(entries), File.id.in_(files))
 
 
 def _postgres_metadata_tsquery(search: _MetadataTextSearch):
@@ -329,14 +334,15 @@ def _postgres_entry_metadata_tsvector():
 def _postgres_file_metadata_tsvector():
     return func.to_tsvector(
         _POSTGRES_TEXT_SEARCH_CONFIG,
-        _concat_text(File.summary, cast(File.description, String), File.extra, File.original_ext),
+        _concat_text(File.summary, cast(File.description, Text), File.extra, File.original_ext),
     )
 
 
 def _concat_text(*values):
-    expr = func.coalesce(cast(values[0], String), _SQL_EMPTY_TEXT)
+    # Match the exact types of the expression indexes created by bootstrap.
+    expr = func.coalesce(values[0], _SQL_EMPTY_TEXT)
     for value in values[1:]:
-        expr = expr + _SQL_SPACE_TEXT + func.coalesce(cast(value, String), _SQL_EMPTY_TEXT)
+        expr = expr + _SQL_SPACE_TEXT + func.coalesce(value, _SQL_EMPTY_TEXT)
     return expr
 
 

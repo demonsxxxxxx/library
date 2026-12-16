@@ -108,7 +108,8 @@ class File(Base, IdMixin, TimestampMixin):
         ),
     )
 
-    storage_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    # A mirror key includes every parent directory, not just the basename.
+    storage_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     # NOT unique: mirror backend has dedup OFF and intentionally creates
     # multiple file rows with the same sha256 (one per upload, even of
     # the same bytes to different folders). Local backend still enforces
