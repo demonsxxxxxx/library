@@ -57,6 +57,12 @@ TEXT, not VARCHAR. Combining both vector predicates directly across the join
 can force tokenization of every live row. Check both the query plan and literal
 CJK matches when changing these predicates.
 
+Use the same filter for counts and pages. Match standalone ASCII identifiers
+in titles even next to Han characters; do not treat an ASCII suffix as a
+boundary. Prefer those hits and literal CJK title hits before LIMIT, then
+use a stable entry-ID tie-breaker. A filename match is not proof of a
+document's project membership, version or approval status.
+
 ---
 
 ## Migrations

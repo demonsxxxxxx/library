@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -254,7 +255,7 @@ def test_postgres_metadata_fts_query_uses_tsvector_and_cjk_like() -> None:
     search = entries_repo._MetadataTextSearch(  # noqa: SLF001
         dialect="postgresql",
         fts_query='"transformer"',
-        like_terms=("数据",),
+        like_terms=("数据", "B组"),
     )
     stmt = (
         select(FileEntry.id)
@@ -267,7 +268,7 @@ def test_postgres_metadata_fts_query_uses_tsvector_and_cjk_like() -> None:
     assert "to_tsvector" in sql
     assert "websearch_to_tsquery" in sql
     assert "@@" in sql
-    assert "ILIKE" in sql
+    assert " LIKE " in sql and " ILIKE " in sql
     assert "ts_rank_cd" in sql
     assert "coalesce_" not in sql
     # The partial expression indexes require live rows and a TEXT description.
@@ -277,6 +278,35 @@ def test_postgres_metadata_fts_query_uses_tsvector_and_cjk_like() -> None:
     assert "coalesce(CAST(files.description AS TEXT), '')" in sql
     assert "files.deleted_at IS NULL" in sql
     assert "file_entries.deleted_at IS NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_postgres_identifier_is_bounded_in_count_and_rank_before_limit():
+    class Capture:
+        bind = SimpleNamespace(dialect=postgresql.dialect())
+
+        async def execute(self, statement):
+            self.sql = statement.compile(dialect=self.bind.dialect)
+            return SimpleNamespace(all=lambda: [], scalar_one=lambda: 0)
+
+    db = Capture()
+    filters = dict(text="EX123B", lifecycle=["active"], folder_one="scope")
+    await entries_repo.count_filtered(db, **filters)
+    where = str(db.sql).split("WHERE", 1)[1].strip()
+    assert "file_entries.folder_id =" in where and "file_entries.lifecycle IN" in where
+    assert "file_entries.display_name ~*" in where
+    assert "(^|[^A-Za-z0-9])EX123B([^A-Za-z0-9]|$)" in db.sql.params.values()
+    await entries_repo.search_filtered(db, **filters, offset=5, limit=10)
+    sql = str(db.sql)
+    assert sql.split("WHERE", 1)[1].split("ORDER BY")[0].strip() == where
+    order = sql.split("ORDER BY")[1]
+    assert order.index("display_name ~*") < order.index("updated_at DESC") < order.index("LIMIT")
+    assert "file_entries.id" in order and "ts_rank_cd" not in sql
+
+    await entries_repo.search_filtered(db, text=["EX123B", "信息表", "EX12.*"])
+    order = str(db.sql).split("ORDER BY")[1]
+    assert order.index("display_name ~*") < order.index("display_name ILIKE") < order.index("ts_rank_cd")
+    assert order.count("display_name ~*") == 1
 
 
 def test_postgres_metadata_fts_bootstrap_creates_expression_gin_indexes(

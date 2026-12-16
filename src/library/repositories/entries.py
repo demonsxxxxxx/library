@@ -6,6 +6,7 @@ instead of writing inline `select()` statements.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -64,6 +65,7 @@ class _MetadataTextSearch:
     dialect: str
     fts_query: str
     like_terms: tuple[str, ...] = ()
+    identifiers: tuple[str, ...] = ()
 
 
 def _folder_clause(folder_id: str | None):
@@ -195,18 +197,16 @@ def _escape_like_term(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _metadata_like_clauses(terms: Sequence[str]):
+def _metadata_like_clauses(terms: Sequence[str], *, postgres: bool = False):
     clauses = []
     for term in _metadata_like_terms(list(terms)):
         like = f"%{_escape_like_term(term)}%"
-        clauses.extend((
-            File.summary.ilike(like, escape="\\"),
-            cast(File.description, String).ilike(like, escape="\\"),
-            File.extra.ilike(like, escape="\\"),
-            File.original_ext.ilike(like, escape="\\"),
-            FileEntry.extra.ilike(like, escape="\\"),
-            FileEntry.display_name.ilike(like, escape="\\"),
-        ))
+        # Avoid folding large descriptions for CJK literals without case.
+        caseless = postgres and _contains_cjk(term) and term.lower() == term.upper()
+        for field in (FileEntry.display_name, File.summary, FileEntry.extra,
+                      File.extra, File.original_ext, cast(File.description, String)):
+            match = field.like if caseless else field.ilike
+            clauses.append(match(like, escape="\\"))
     return clauses
 
 
@@ -222,7 +222,12 @@ async def _metadata_fts_query(
     dialect = db.bind.dialect.name
     if dialect == "postgresql":
         like_terms = tuple(_metadata_postgres_like_terms(terms))
-        return _MetadataTextSearch(dialect="postgresql", fts_query=query, like_terms=like_terms)
+        identifiers = tuple(
+            term for term in _metadata_like_terms(terms)
+            if len(term) >= _MIN_TRIGRAM_FTS_TERM_LEN and re.fullmatch(r"[A-Za-z]+[0-9]+[A-Za-z]*", term)
+        )
+        return _MetadataTextSearch(dialect="postgresql", fts_query=query,
+                                   like_terms=like_terms, identifiers=identifiers)
     if dialect != "sqlite":
         return None
     like_terms = tuple(_metadata_short_like_terms(terms))
@@ -247,12 +252,6 @@ async def _metadata_fts_query(
 
 def _apply_metadata_fts_filter(stmt, search: _MetadataTextSearch):
     return stmt.where(_metadata_fts_filter_clause(search))
-
-
-def _apply_metadata_fts_join(stmt, search: _MetadataTextSearch):
-    if search.dialect == "sqlite":
-        stmt = stmt.join(_ENTRY_METADATA_FTS, _ENTRY_METADATA_FTS.c.entry_id == FileEntry.id)
-    return stmt.where(_metadata_fts_join_clause(search))
 
 
 def _metadata_fts_ordering(search: _MetadataTextSearch):
@@ -284,17 +283,7 @@ def _metadata_fts_filter_clause(search: _MetadataTextSearch):
         ))
     elif search.dialect == "postgresql":
         clauses.append(_postgres_metadata_match(search))
-    clauses.extend(_metadata_like_clauses(search.like_terms))
-    return or_(*clauses) if len(clauses) > 1 else clauses[0]
-
-
-def _metadata_fts_join_clause(search: _MetadataTextSearch):
-    clauses = []
-    if search.dialect == "sqlite":
-        clauses.append(_sqlite_metadata_match(search))
-    elif search.dialect == "postgresql":
-        clauses.append(_postgres_metadata_match(search))
-    clauses.extend(_metadata_like_clauses(search.like_terms))
+    clauses.extend(_metadata_like_clauses(search.like_terms, postgres=search.dialect == "postgresql"))
     return or_(*clauses) if len(clauses) > 1 else clauses[0]
 
 
@@ -302,6 +291,30 @@ def _sqlite_metadata_match(search: _MetadataTextSearch):
     return literal_column(ENTRY_METADATA_FTS_TABLE).op("MATCH")(
         bindparam("metadata_fts_query", search.fts_query)
     )
+
+
+def _identifier_title_match(term: str):
+    # A Han character can immediately follow a code. A Latin suffix or another
+    # digit denotes a different identifier. Only ASCII identifiers reach here.
+    return FileEntry.display_name.regexp_match(
+        f"(^|[^A-Za-z0-9]){term}([^A-Za-z0-9]|$)", flags="i",
+    )
+
+
+def _postgres_title_ordering(search: _MetadataTextSearch):
+    codes = [_identifier_title_match(term) for term in search.identifiers]
+    names = [FileEntry.display_name.icontains(term, autoescape=True)
+             for term in search.like_terms if _contains_cjk(term)]
+    for group in (codes, names):
+        if group:
+            yield sum(case((hit, 1), else_=0) for hit in group).desc()
+    # Repetition of a single identifier in the description adds no specificity.
+    # Skip reconstructing both full vectors for every file in a large project.
+    if not (len(codes) == 1 and search.fts_query == _quote_fts_phrase(search.identifiers[0])
+            and not search.like_terms):
+        yield _metadata_fts_ordering(search)
+    yield FileEntry.updated_at.desc()
+    yield FileEntry.id
 
 
 def _postgres_metadata_match(search: _MetadataTextSearch):
@@ -314,7 +327,8 @@ def _postgres_metadata_match(search: _MetadataTextSearch):
     files = select(File.id).where(
         _live_file(), _postgres_file_metadata_tsvector().op("@@")(tsquery),
     ).correlate(None)
-    return or_(FileEntry.id.in_(entries), File.id.in_(files))
+    return or_(FileEntry.id.in_(entries), File.id.in_(files),
+               *(_identifier_title_match(term) for term in search.identifiers))
 
 
 def _postgres_metadata_tsquery(search: _MetadataTextSearch):
@@ -670,8 +684,12 @@ async def search_filtered(
         if _sqlite_mixed_fts_like_search(metadata_search):
             stmt = _apply_metadata_fts_filter(stmt, metadata_search)
             stmt = stmt.order_by(FileEntry.updated_at.desc())
+        elif metadata_search.dialect == "postgresql":
+            stmt = _apply_metadata_fts_filter(stmt, metadata_search)
+            stmt = stmt.order_by(*_postgres_title_ordering(metadata_search))
         else:
-            stmt = _apply_metadata_fts_join(stmt, metadata_search)
+            stmt = stmt.join(_ENTRY_METADATA_FTS, _ENTRY_METADATA_FTS.c.entry_id == FileEntry.id)
+            stmt = stmt.where(_sqlite_metadata_match(metadata_search))
             stmt = stmt.order_by(
                 _metadata_fts_ordering(metadata_search),
                 FileEntry.updated_at.desc(),
