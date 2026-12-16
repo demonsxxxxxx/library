@@ -31,10 +31,11 @@ depends on what the first source says. For example, â€œDid the supplier change?â
 calls for comparing records for the same item over time. Finding two supplier
 names alone doesn't establish a change.
 
-**The [share index](docs/SHARE-INDEX.md) is separate.** The owner refreshes it
-manually to search text extracted from DOCX and text-layer PDFs. A separate
-pilot periodically lists paths, sizes and modification times without parsing
-file contents. Neither chat nor MCP reads the private index.
+**The [share index](docs/SHARE-INDEX.md) is separate.** The default mode searches
+text extracted from DOCX and text-layer PDFs. For a large tree, the operator can
+choose a file catalogue that lists paths, sizes and modification times without
+reading file contents. Refresh once or opt in to saved access for a refresh every
+30 minutes. Neither chat nor MCP reads the private index.
 
 ### Target architecture: shared evidence across clients
 
@@ -65,7 +66,7 @@ Features marked **Pilot** have not been merged into `main`. Optional features re
 
 | Area | Implemented or in pilot | Still to do and verify |
 | --- | --- | --- |
-| 1. Share sync | Read-only indexing with manual refresh. **Pilot:** saved access, scheduled scans in batches and change detection after each complete scan. | Verify repeated scans and recovery after interruptions. Keep the last complete result on failure. A missing path alone does not prove deletion. |
+| 1. Share sync | Manual or scheduled read-only refresh. The catalogue publishes changes after all batches finish and retains the last complete result on failure. | Validate coverage for each new source. A path missing from a listing does not establish deletion. |
 | 2. Parsing and source locations | PDF, Office and image pipelines for uploads, optional [WeKnora DocReader and OCR](docs/WEKNORA_INGEST.md), and page, paragraph or table reads. | Route authorized share changes to parsing. Test citations after additions, replacements and moves. Distinguish unparsed or partial files from a search with no matches. |
 | 3. Projects and versions | **Pilot:** [PR #13](https://github.com/demonsxxxxxx/library/pull/13) selects internal drafts by project and stage and locates field labels for two Word forms. | Extend classification and version history across document types. Track revisions, business versions and intended use separately. A draft is not proof of submission. |
 | 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. | Evaluate [QMD](https://github.com/tobi/qmd)-style selective query expansion across files and [PageIndex](https://github.com/VectifyAI/PageIndex)-style section navigation within long documents. Measure table and page hits. |

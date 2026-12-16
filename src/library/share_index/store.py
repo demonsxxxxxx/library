@@ -19,6 +19,8 @@ class Derived:
 
 
 class IndexStore:
+    _catalogue = False
+
     def __init__(self, directory: Path, source: str) -> None:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = directory / "index.sqlite3"
@@ -37,12 +39,23 @@ class IndexStore:
 
     def _initialize(self) -> None:
         with self._transaction() as db:
+            # A text-mode restart must not re-use a catalogue's saved grant.
+            if not self._catalogue and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='catalogue_status'"
+            ).fetchone():
+                raise ValueError("Use a separate private directory for the text index")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS state (
                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                     source TEXT NOT NULL, run_id TEXT, phase TEXT NOT NULL, error TEXT,
                     last_success TEXT, indexed INTEGER NOT NULL DEFAULT 0,
                     unchanged INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS saved_grant (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    envelope BLOB NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('active','paused','blocked')),
+                    due REAL, CHECK((state='active') = (due IS NOT NULL))
                 );
                 CREATE TABLE IF NOT EXISTS documents (
                     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
@@ -69,6 +82,8 @@ class IndexStore:
             # Rebinding discards the previous current generation, rather than exposing
             # old paths under the new source identity.
             if not self._bound(db):
+                db.execute("PRAGMA secure_delete=ON")
+                db.execute("DELETE FROM saved_grant")
                 db.execute("DELETE FROM documents")
                 db.execute("""
                     UPDATE state SET source=?, run_id=NULL, phase='idle', error=NULL,
@@ -94,6 +109,52 @@ class IndexStore:
             if row is None:
                 raise RuntimeError("share index binding changed")
             return dict(row)
+
+    def grant_status(self) -> tuple[str, float | None]:
+        with self._transaction() as db:
+            row = db.execute("""
+                SELECT g.state,g.due FROM saved_grant g JOIN state s ON s.source=?
+            """, (self.source,)).fetchone()
+            return (row[0], row[1]) if row else ("empty", None)
+
+    def reserve_grant(self) -> bytes | None:
+        # Fence BEFORE trying AD, even if the process dies before the broker
+        # reports a denial. A verified connection is required to re-arm it.
+        with self._transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._bound(db):
+                raise RuntimeError("share index binding changed")
+            row = db.execute("SELECT envelope FROM saved_grant WHERE state!='blocked'").fetchone()
+            if not row:
+                return None
+            db.execute("UPDATE saved_grant SET state='blocked',due=NULL")
+            return row[0]
+
+    def activate_grant(self, run_id: str, envelope: bytes, due: float) -> bool:
+        with self._transaction() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            return db.execute("""
+                INSERT OR REPLACE INTO saved_grant(singleton,envelope,state,due)
+                SELECT 1,?,'active',? FROM state WHERE source=? AND run_id=? AND phase='scanning'
+            """, (envelope, due, self.source, run_id)).rowcount == 1
+
+    def pause_grant(self, *, revoke: bool = False, run_id: str | None = None) -> None:
+        with self._transaction() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if not self._bound(db):
+                raise RuntimeError("share index binding changed")
+            # A late broker ready must not be able to restore a revoked grant.
+            # Fence the active run and its authorization in the same commit.
+            if run_id is not None:
+                db.execute("""
+                    UPDATE state SET phase='interrupted',error='interrupted',run_id=NULL
+                    WHERE run_id=? AND phase IN ('connecting','scanning','publishing')
+                """, (run_id,))
+            if revoke:
+                db.execute("DELETE FROM saved_grant")
+            else:
+                db.execute("UPDATE saved_grant SET state='paused',due=NULL WHERE state='active'")
 
     def begin(self, run_id: str) -> bool:
         with self._transaction() as db:
@@ -143,12 +204,16 @@ class IndexStore:
             """, (datetime.now(timezone.utc).isoformat(), len(rows) - unchanged, unchanged, skipped))
             return True
 
+    def _clear_rows(self, db) -> None:
+        db.execute("DELETE FROM documents")
+
     def clear(self) -> None:
         with self._transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             if not self._bound(db):
                 raise RuntimeError("share index binding changed")
-            db.execute("DELETE FROM documents")
+            db.execute("UPDATE saved_grant SET state='paused',due=NULL WHERE state='active'")
+            self._clear_rows(db)
             db.execute("""
                 UPDATE state SET phase='idle',run_id=NULL,error=NULL,last_success=NULL,
                     indexed=0,unchanged=0,skipped=0
