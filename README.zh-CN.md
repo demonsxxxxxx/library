@@ -54,7 +54,7 @@
 | --- | --- | --- |
 | 1. 公盘同步 | 支持手动或定时只读刷新。清单分批扫描，整轮完成后才发布变化，失败时保留上次完整清单。 | 接入新目录时核对可见范围；本轮未见的文件不能直接判定为已删除。 |
 | 2. 解析与定位 | 上传库支持 PDF、Office、图片等格式；可选 [WeKnora DocReader 和 OCR](docs/WEKNORA_INGEST.md)。支持按页、段落或表格回读。 | 在授权范围内把公盘变化接到解析队列，验证新增、覆盖和移走后引用仍指向正确修订。区分未解析、部分解析和查无结果。 |
-| 3. 项目与版本 | **试点**：[PR #13](https://github.com/demonsxxxxxx/library/pull/13) 按项目与阶段筛选两类 Word 表单，核对内部稿版本和字段标签位置。 | 扩展到通用文档分类和长期版本登记。分开记录文件修订、业务版本和用途；内部稿不能证明已递交。 |
+| 3. 项目与版本 | **试点**：在本机[分析命名规律](docs/CATALOGUE_DISCOVERY.md)，按项目、地区与交付阶段[登记和检索当前稿](docs/PROJECT_QUEUE_POC.md)，[核对两类 Word 表单的字段位置](docs/PROJECT_FORM_PILOT.md)。 | 识别用途不明的目录，分开保存业务版本记录与文件修订。内部稿不能证明已递交。 |
 | 4. 检索 | 默认词法检索；可选 PDF / [Word 正文召回](docs/WORD_REVISION_RECALL.md)、向量召回和重排序，已有 RRF 排名融合。 | 参考 [QMD](https://github.com/tobi/qmd) 在跨文档搜索中按需扩词，参考 [PageIndex](https://github.com/VectifyAI/PageIndex) 沿章节树读长文档。验证表格和原页命中率。 |
 | 5. Agentic Search | Python 支持多轮检索、原文读取、引用校验和取消；已有 Web、CLI、REST 和 MCP 入口。 | 先让直接检索和调查问答复用同一套证据，再对照 Python 与 Pi 的效果、延迟和维护成本。 |
 | 6. 项目 Wiki | 已有目录、标签、关联和调查笔记。 | 构建项目主题页，按来源变化增量更新，结论保留原件引用和冲突记录。 |

@@ -865,8 +865,14 @@ class PdfPipeline(Pipeline):
         return revision
 
     async def _read_revision_segment(self, file_row, coverage, args, storage) -> SegmentResult:
+        from library.document_revisions.pdf_review import reviewed_artwork_pages
+
         try:
             revision = await asyncio.to_thread(self._load_indexed_revision, file_row, coverage)
+            reviewed = await asyncio.to_thread(
+                reviewed_artwork_pages, Path(get_settings().library_home),
+                revision.manifest.ref, revision.manifest.coverage,
+            )
         except (OSError, ValueError, TypeError, AttributeError):
             return SegmentResult(error="Indexed PDF revision missing or invalid; reprocess this file.")
 
@@ -889,13 +895,16 @@ class PdfPipeline(Pipeline):
             if resolved_page is None:
                 return SegmentResult(error="page_label is missing or ambiguous in the original PDF; use physical page_start.")
 
-        result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels, resolved_page)
+        result = await asyncio.to_thread(self._slice_revision_text, file_row, revision, args, labels, resolved_page,
+                                         reviewed=reviewed)
         question = (args.get("question") or "").strip()
         # The fallback sends a contiguous window. Do not resend image-only, figure
         # or blank pages merely because a neighboring page lacks a transcription.
         if (question and _has_pdf_page_scope(args) and not (args.get("pattern") or "").strip()
                 and result.extras.get("archived_transcription") == "unavailable"
-                and not any(result.extras.get(key) for key in ("figure_pages", "blank_pages", "image_only_pages"))):
+                and not any(result.extras.get(key) for key in (
+                    "figure_pages", "blank_pages", "image_only_pages", "reviewed_artwork_pages",
+                ))):
             visual = await self._answer_with_vlm(
                 file_row=file_row, question=question, storage=storage, pdf_bytes=body,
                 args={"page_start": result.extras["page_start"], "page_end": result.extras["page_end"]},
@@ -925,6 +934,7 @@ class PdfPipeline(Pipeline):
 
     def _slice_revision_text(
         self, file_row, revision: Revision, args, labels: list[str], resolved_page: int | None,
+        *, reviewed: frozenset[int] = frozenset(),
     ) -> SegmentResult:
         from library.document_revisions.models import PdfLocator
 
@@ -970,7 +980,10 @@ class PdfPipeline(Pipeline):
             if pattern:
                 extras["search_truncated"] = True
         page_stats = stats.pages[first - 1:last]
-        extras["failed_pages"] = [pg.page for pg in page_stats if pg.status == "failed"]
+        artwork_pages = [pg.page for pg in page_stats if pg.page in reviewed]
+        if artwork_pages:
+            extras["reviewed_artwork_pages"] = artwork_pages
+        extras["failed_pages"] = [pg.page for pg in page_stats if pg.status == "failed" and pg.page not in reviewed]
         figure_pages = [pg.page for pg in page_stats if pg.figure_only]
         if figure_pages:
             extras["figure_pages"] = figure_pages
@@ -991,8 +1004,11 @@ class PdfPipeline(Pipeline):
                 snippets[row.locator.page - first].append(revision.content[row.content_start:row.content_end])
         pages = ["\n\n".join(parts) for parts in snippets]
         if not any(page.strip() for page in pages):
-            if len(figure_pages) + len(image_only_pages) + len(blank_pages) == len(page_stats):
-                if image_only_pages:
+            if len(figure_pages) + len(image_only_pages) + len(blank_pages) + len(artwork_pages) == len(page_stats):
+                if artwork_pages:
+                    extras.update(archived_transcription="reviewed_artwork",
+                                  note="Packaging artwork was reviewed; see the original pages.")
+                elif image_only_pages:
                     extras.update(archived_transcription="image_only",
                                   note="Page images are archived; no text was recognized. View the original pages.")
                 elif figure_pages:

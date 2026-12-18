@@ -225,3 +225,26 @@ async def test_only_enabled_auto_chat_bypasses_planning(pilot, monkeypatch, mode
     response = await pilot.post(f"/v1/chat/{sid}", json={"query": QUESTION, "mode": mode})
     assert "ordinary planner" in response.text
     planner.assert_awaited_once()
+
+async def test_combined_project_and_natural_followups(pilot):
+    path = "/进行中/EX123B（中国BLA）/项目交付/内部撰写版本"
+    ids = {}
+    for kind in ("研制", "生产"):
+        ids[kind], _ = await _upload(pilot, kind, "V3", path=path + "/V3",
+                                     title=f"药品{kind}情况信息表", suffix="-20260506")
+    for other in (path.replace("123B", "123"), path.replace("BLA", "IND"),
+                  path.replace("内部撰写版本", "客户反馈"), path + "/已递交版"):
+        await _upload(pilot, "研制", "V9", path=other)
+    sid = await _session(pilot)
+    question = "我要写 EX123B 中国 BLA，研制和生产情况信息表应该用哪版？"
+    chosen = await _chat(pilot, sid, question)
+    assert chosen.count("内部撰写版 V3") == 2 and "V9" not in chosen
+    assert all(item["entry_id"] in chosen for item in ids.values())
+    assert "递交凭证" in await _chat(pilot, sid, "那已经递交的是哪版？")
+    production = await _chat(pilot, sid, "这次写生产表，在哪一格查是哪家单位负责生产？")
+    assert ids["生产"]["entry_id"] in production and "第1张表第1行第2列" in production
+    assert "private-value" not in production and ids["研制"]["entry_id"] not in production
+    development = await _chat(pilot, sid, "这次写研制表，报材料的单位在正文哪里填？")
+    assert ids["研制"]["entry_id"] in development and "无法核实具体单元格" in development
+    missing = await _chat(pilot, sid, "这次写研制表，拟填写的注册地址从哪里核对？")
+    assert "未找到" in missing and "entry:" not in missing

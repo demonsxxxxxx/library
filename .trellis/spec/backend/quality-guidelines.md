@@ -101,6 +101,11 @@ For background WeKnora PDF ingest, a DocReader subprocess timeout can resume
 through the existing bounded shard pipeline, even with proactive sharding off.
 Keep the subprocess deadline and original page numbering. Resume verified
 shards for the same delivery instead of retrying the whole-file parse again.
+An operator-confirmed packaging-artwork review is separate from parser evidence
+and applies only to the verified source revision. Preserve the archived pages
+and raw failure records; exclude the reviewed pages from unresolved failures
+and automatic visual fallback.
+
 If DocReader opens an original PDF but pypdf cannot resolve its root when
 preparing OCR input, use the bounded shard path to rebuild parse copies. Reject
 encrypted originals before PDFium writes a shard, including files opened with

@@ -15,7 +15,9 @@ from library.repositories import task_outcomes as outcomes_repo
 from library.services.ingest_status import mark_file_failed_for_dead_ingest_task
 from library.tasks import handlers as _handlers_pkg  # noqa: F401  (register)
 from library.tasks.ingest_guard import IngestCancelled
-from library.tasks.kinds import KIND_PERIODIC_TICK, LLM_DEPENDENT_KINDS, get_handler
+from library.tasks.kinds import (
+    KIND_PERIODIC_TICK, KIND_SOURCE_DERIVE, KIND_SOURCE_REFRESH, LLM_DEPENDENT_KINDS, get_handler,
+)
 from library.tasks.usage import (
     bind_accumulator, unbind_accumulator, UsageCounters,
 )
@@ -50,6 +52,7 @@ class TaskRunner:
         self._static_settings = settings is not None
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}"
         self._stop = asyncio.Event()
+        self._source_check_at = 0.0
         self._loop_task: asyncio.Task[None] | None = None
         self._inflight: set[asyncio.Task[None]] = set()
         # A process may reclaim a task while the coroutine from an expired
@@ -149,6 +152,14 @@ class TaskRunner:
                 except asyncio.TimeoutError:
                     pass
                 continue
+            if getattr(settings, "source_sync_enabled", False) and time.monotonic() >= self._source_check_at:
+                from library.tasks.handlers.source_sync import dispatch_due
+                self._source_check_at = time.monotonic() + 60
+                try:
+                    await dispatch_due(_now())
+                except Exception as exc:
+                    # Never expose share paths or block the existing queue on a scan failure.
+                    log.error("Source schedule unavailable (%s)", type(exc).__name__)
             try:
                 claimed = await self._claim_batch(available)
             except Exception:
@@ -191,9 +202,8 @@ class TaskRunner:
                 now=now,
                 limit=limit,
                 exclude_kinds=(
-                    ()
-                    if settings.worker_scheduler_enabled
-                    else (KIND_PERIODIC_TICK,)
+                    (() if settings.worker_scheduler_enabled else (KIND_PERIODIC_TICK,))
+                    + (() if settings.source_sync_enabled else (KIND_SOURCE_REFRESH, KIND_SOURCE_DERIVE))
                 ),
             )
             if not rows:

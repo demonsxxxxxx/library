@@ -62,6 +62,8 @@ KIND_REFRESH_ENTRY_EXTRA = "refresh_entry_extra"
 KIND_REFRESH_SEMANTIC_FILE = "refresh_semantic_file"
 KIND_REBUILD_SEMANTIC_INDEX = "rebuild_semantic_index"
 KIND_WEBDAV_PUBLISH = "webdav_publish"
+KIND_SOURCE_REFRESH = "source_refresh"
+KIND_SOURCE_DERIVE = "source_derive"
 
 # Audit retention (audit_events + task_outcomes in one kind) -----------------
 KIND_PRUNE = "prune"
@@ -98,6 +100,8 @@ DEFAULT_PRIORITIES: Mapping[str, int] = {
     KIND_REFRESH_SEMANTIC_FILE: 255,
     KIND_REBUILD_SEMANTIC_INDEX: 255,
     KIND_WEBDAV_PUBLISH: 180,
+    KIND_SOURCE_REFRESH: 110,
+    KIND_SOURCE_DERIVE: 185,
     KIND_PRUNE: 260,
     KIND_PERIODIC_TICK: 300,
 }

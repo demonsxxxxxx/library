@@ -42,7 +42,7 @@ from library.config import get_settings
 get_settings.cache_clear()  # type: ignore[attr-defined]
 
 from library.db.engine import get_engine, get_session_factory
-from library.db.models import AuditEvent, Base
+from library.db.models import AuditEvent, Base, File, FileEntry
 from library.db.models.tasks import Task
 from library.repositories import tasks as tasks_repo
 from library.tasks.handlers.periodic_tick import (
@@ -156,6 +156,14 @@ async def main():
     # Insert a fake "stuck" running task with expired lease.
     async with factory() as s:
         now = _now()
+        # An orphaned ingest must be cancelled, not recovered. Give the two
+        # deliveries live entries so this exercises retry and exhaustion.
+        for index, fid in enumerate(("stub-id", "stub-id-2")):
+            s.add(File(id=fid, storage_key=fid, sha256=str(index) * 64, size_bytes=1,
+                       ingest_status="processing", created_at=now, updated_at=now))
+            await s.flush()
+            s.add(FileEntry(id=new_id(), file_id=fid, display_name=fid, lifecycle="active",
+                            created_at=now, updated_at=now))
         stuck = Task(
             id=new_id(),
             kind="ingest_file",

@@ -150,6 +150,62 @@ async def test_scan_with_no_ocr_text_is_catalogued_and_read_without_vision(tmp_p
     vision.assert_not_awaited()
 
 
+async def test_operator_review_keeps_parser_failure_but_excludes_artwork_from_pending_pages(tmp_path, monkeypatch):
+    from library.api import routes_pdf_revisions as routes
+    from library.document_revisions.pdf_review import record_reviewed_artwork, reviewed_artwork_pages
+    from test_pdf_document_revision import FIXTURES
+
+    data, doc, ctx = _source()
+    uri = "images/source_page_1.jpg"
+    content = f"![scan]({uri})"
+    export = WExport.model_validate(dict(
+        source_sha256=doc.sha256, parser_commit=WEKNORA_COMMIT, runtime_versions={}, has_native_text=[False],
+        document=dict(content=content,
+                      images={uri: base64.b64encode((FIXTURES / "source_page_2.jpg").read_bytes()).decode()},
+                      source_blocks=[dict(start=0, end=len(content), locator=dict(type="pdf", page=1))],
+                      metadata=dict(page_count=1, scanned_page_count=1, text_page_count=0,
+                                    image_source_types=f'{{"{uri}":"scanned_pdf"}}')),
+    ))
+    archive = RevisionArchive(tmp_path)
+
+    def build():
+        return build_pdf_revision(data, document=doc, filename="fixture.pdf", archive=archive,
+                                  parser=lambda _: export, enabled=True,
+                                  paddle_pages={1: OcrPage(warnings=("paddle_ocr_no_text",))})
+
+    ref = build()
+    with pytest.raises(ValueError, match="failed PDF pages"):
+        record_reviewed_artwork(tmp_path, ref, [2], allowed={ref})
+    record_reviewed_artwork(tmp_path, ref, [1], allowed={ref})
+    original = archive.read(ref, allowed={ref})
+    assert original.manifest.coverage.failed == (1,)
+    fresh = build()
+    assert not reviewed_artwork_pages(tmp_path, fresh, original.manifest.coverage)
+    view = archive.read_pdf_page(ref, 1, allowed={ref})
+    assert view["coverage"]["status"] == "failed" and [s["kind"] for s in view["segments"]] == ["image"]
+
+    settings = SimpleNamespace(library_home=tmp_path)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(routes, "_verify_archived_view", AsyncMock(return_value="verified"))
+    monkeypatch.setattr(routes, "_manifest", AsyncMock(return_value=(original.manifest, None, archive)))
+    monkeypatch.setattr(routes, "_read", AsyncMock(return_value=(original, None, archive)))
+    assert (await routes.page_view(doc.entry_id, ref.revision_id, 1))["review_disposition"] == "packaging_artwork"
+    overview = await routes.view(doc.entry_id, ref.revision_id)
+    assert overview["unresolved_failed_pages"] == [] and overview["coverage"].failed == (1,)
+
+    pipeline = pdf.PdfPipeline()
+    monkeypatch.setattr(pdf, "get_settings", lambda: settings)
+    vision = AsyncMock(side_effect=AssertionError("reviewed artwork must not trigger visual fallback"))
+    monkeypatch.setattr(pipeline, "_answer_with_vlm", vision)
+    row = SimpleNamespace(id=doc.file_id, sha256=doc.sha256, size_bytes=len(data), storage_key=ctx.storage_key,
+                          description={"coverage": {"revision_id": str(ref.revision_id),
+                                                    "parser": original.manifest.parser.name}})
+    result = await pipeline.read_segment(file_row=row, args={"page_start": 1, "question": "Inspect"}, storage=None)
+    assert result.error is None and result.text == ""
+    assert result.extras["reviewed_artwork_pages"] == [1] and result.extras["failed_pages"] == []
+    vision.assert_not_awaited()
+
+
 @pytest.mark.parametrize("error", [TimeoutExpired(["docreader"], 30), ValueError("invalid export")])
 async def test_only_docreader_timeout_enters_fallback_when_proactive_sharding_is_disabled(tmp_path, monkeypatch, error):
     data, doc, ctx = _source()
