@@ -28,6 +28,7 @@ from library.document_revisions.layout import Layout, LayoutPage, local_layout
 from library.document_revisions.models import Coverage, DocumentRef, RevisionRef
 from library.document_revisions.paddle_ocr import recognize_pages
 from library.document_revisions.pdf import VisionReply, build_pdf_revision
+from library.document_revisions.pdf_review import reviewed_artwork_pages
 from library.document_revisions.sharded_ingest import verify_pdf_stream
 from library.document_revisions.weknora import WeKnoraBuiltin, project_pages
 from library.llm import ChatMessage, ChatRequest, ImageBlock, TextBlock, get_chat_client
@@ -243,7 +244,13 @@ async def view(entry_id: str, rid: UUID4):
         if figure := revision.figure_link(row):
             segment["figure"] = figure
         segments.append(segment)
-    return {"revision_id": rid, "coverage": revision.manifest.coverage, "layout": revision.layout,
+    manifest = revision.manifest
+    reviewed = await to_thread.run_sync(
+        reviewed_artwork_pages, Path(get_settings().library_home), manifest.ref, manifest.coverage,
+    )
+    return {"revision_id": rid, "coverage": manifest.coverage, "layout": revision.layout,
+            "reviewed_artwork_pages": sorted(reviewed),
+            "unresolved_failed_pages": sorted(set(manifest.coverage.failed) - reviewed),
             "segments": segments, "original_verification": original_verification}
 
 
@@ -262,9 +269,13 @@ async def page_view(entry_id: str, rid: UUID4, page: int):
     ref = manifest.ref
     try:
         value = await to_thread.run_sync(lambda: archive.read_pdf_page(ref, page, allowed={ref}))
+        reviewed = await to_thread.run_sync(
+            reviewed_artwork_pages, Path(get_settings().library_home), ref, manifest.coverage,
+        )
     except (FileNotFoundError, ValueError):
         raise HTTPException(404, "No verified archive content for this page") from None
-    return {"revision_id": rid, **value, "original_verification": original_verification}
+    return {"revision_id": rid, **value, "original_verification": original_verification,
+            "review_disposition": "packaging_artwork" if page in reviewed else None}
 
 
 @router.get("/{rid}/assets/{asset_id}")

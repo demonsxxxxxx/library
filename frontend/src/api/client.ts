@@ -247,6 +247,7 @@ export type PdfRegion = {kind: string; text: string; caption: string;
 export type PdfRevisionMeta = {revision_id: string; total_pages: number};
 export type PdfRevisionPage = {revision_id: string;
   original_verification?: "verified" | "not_checked";
+  review_disposition?: "packaging_artwork" | null;
   coverage: {page: number; engine: string; status: string; warnings: string[]};
   layout: {complete: boolean; warning: string | null; regions: PdfRegion[]} | null;
   segments: {page: number; kind: string; asset_ids: string[]; text: string}[]};

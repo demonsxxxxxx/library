@@ -26,9 +26,10 @@ acknowledges that scanning is complete; Library then publishes the new index.
   requires signing, encryption, and a read-only kernel CIFS mount. An operator
   can explicitly select `--dialect 3.0` for a verified legacy target; there is no
   negotiation fallback to an older dialect. Access Based Enumeration may silently
-  hide objects. If a refresh does not list a previously indexed path, Library
-  leaves the last index unchanged. Confirm file and permission changes before
-  clearing the index and rebuilding.
+  hide objects. If a path disappears, the text index refuses to replace its
+  last complete result. A completed metadata catalogue lists only visible
+  files and counts missing paths as not seen. Check permissions before
+  treating a file as deleted.
 - Use a Linux host with Python 3.11+, systemd with `Type=exec`, `PrivateMounts`
   and per-service resource controls, and a `mount.cifs`/kernel pair that can
   show the required options and exact subtree binding in `/proc/self/mountinfo`.
@@ -80,6 +81,14 @@ browser. Credentials containing control characters and leading ASCII spaces
 in passwords are rejected for compatibility with the mount helper's file format.
 Do not work around this by passing a password in command arguments.
 
+For [optional saved access](SHARE-INDEX.md#enable-unattended-refresh-on-a-private-instance), pin `--username` to the configured account. Saving access alone does not change the broker protocol, approved subtree, limits or unmount checks. Only the private API reads the independent key. The broker never receives the key or stores an authorization.
+
+### Metadata-only catalogue for a large tree
+
+Use `--catalogue` with `--username` and `SHARE_INDEX_CATALOGUE=true` on the private API. Never combine this with `--file`. Use a separate socket directory and a new source ID, key and private volume for each new scope. Keep the old index isolated and pause it before switching. The API and broker must switch together: metadata IPC v2 rejects v1 requests, including submissions from stale clients. It accepts only directory listings below the pinned root, never an original-file read. It uses the same mount verification as v1.
+
+Each direct directory is bounded to 5,000 children. The API checkpoints groups of up to 128 directories. At 70 seconds it requests a clean unmount before using saved access for the next connection. Each session must acknowledge the exact entry count after unmount. A failed session keeps the previous published catalogue; a new run starts a new generation. A full run has a 30-minute deadline. The next scheduled refresh is measured from the beginning of the run, not from each new connection. If a queued directory disappears or the broker detects a change during enumeration, a saved-access run discards the incomplete generation and restarts once at the root within the same deadline. A second change fails the run. No retry is made for denied access, unverified mounts or generic read failures. The source tree is not a point-in-time filesystem snapshot. Changes to a previously enumerated directory can appear on the next run.
+
 ### Isolated single-file acceptance on a legacy host
 
 Keep the default host checks for the sample systemd units. On a legacy host, the
@@ -113,8 +122,9 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    is absent from the normal host/API mount namespaces. Do not perform a write
    probe on the real share.
 2. Submit the run through the configured owner-authenticated origin and close the browser. Verify
-   the row is searchable and only derived text, source metadata, and index
-   remain on persistent volumes. Check no original or password appears in
+   the row is searchable and the one-time run retains only derived text, source metadata and the index.
+   For a saved grant also verify the encrypted envelope, restart without opening a browser,
+   then pause, revoke and confirm no further connections occur. Check no original or plaintext password appears in
    service arguments, environment, diagnostics, caches, or swap. The socket
    protocol's `done` frame is sent only after successful unmount and removal of
    the mountpoint. An incomplete stream must not publish a new generation.
@@ -129,7 +139,7 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    If effective SMB options, direct server access, mountinfo checks, or host
    policy fail, leave indexing disabled and report the failed precondition.
 
-To roll back, turn off `SHARE_INDEX_OWNER_ONLY`, stop the socket and any active
+To roll back, remove any saved authorization before disabling the feature. Then turn off `SHARE_INDEX_OWNER_ONLY`, stop the socket and any active
 broker instance, and restart the private API. This leaves ordinary uploads and
 their storage alone. Use Library's clear action while enabled to remove visible
 derived data, or handle the dedicated index store under the operator's backup

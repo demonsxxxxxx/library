@@ -39,6 +39,8 @@ from library.tasks.kinds import (
     KIND_TAG_QUALITY,
     KIND_VET_RELATIONS,
     KIND_WEBDAV_PUBLISH,
+    KIND_SOURCE_REFRESH,
+    KIND_SOURCE_DERIVE,
     PERIODIC_INTERVALS,
     registered_kinds,
 )
@@ -64,6 +66,9 @@ EXPECTED_PERIODIC = {
 # Kinds that legitimately are NOT periodic. Listed explicitly so adding a new
 # kind forces a conscious choice (does it go in EXPECTED_PERIODIC or here?).
 EXPECTED_NON_PERIODIC = {
+    # The source-only schedule runs without global or model maintenance.
+    KIND_SOURCE_REFRESH,
+    KIND_SOURCE_DERIVE,
     "reflect_turn",
     "ingest_file",
     # Bulk reprocessing is an explicit user dispatcher; it pages and enqueues

@@ -234,7 +234,7 @@ export function SettingsPage() {
           )}
 
           {shareStatus && (activeTab === "share-index" || activeTab === "all") && (
-            <Section icon={Database} title={t.settings.shareIndex.title} subtitle={t.settings.shareIndex.subtitle}>
+            <Section icon={Database} title={t.settings.shareIndex.title} subtitle={shareStatus.catalogue ? t.settings.shareIndex.catalogue : t.settings.shareIndex.subtitle}>
               <ShareIndexPanel initial={shareStatus} />
             </Section>
           )}

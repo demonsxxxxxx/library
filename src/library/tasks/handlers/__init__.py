@@ -10,6 +10,7 @@ from library.tasks.handlers import bulk_reprocess_files  # noqa: F401
 from library.tasks.handlers import delete_storage_object  # noqa: F401
 from library.tasks.handlers import mine_relations  # noqa: F401
 from library.tasks.handlers import periodic_tick  # noqa: F401
+from library.tasks.handlers import source_sync  # noqa: F401
 from library.tasks.handlers import propose_views  # noqa: F401
 from library.tasks.handlers import prune  # noqa: F401
 from library.tasks.handlers import purge_deleted_files  # noqa: F401

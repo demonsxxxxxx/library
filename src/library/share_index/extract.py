@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import runpy
 import sys
@@ -12,6 +13,9 @@ from pathlib import Path, PurePosixPath
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_TEXT_BYTES = 512 * 1024
 PARSER_REVISION = 2
+# Only source_sync DOCX recovery changed. Neither shared PDF nor Share Search
+# fingerprints should invalidate successful text for a header-image repair.
+SOURCE_WORD_REVISION = 3
 SUPPORTED_SUFFIXES = frozenset({".docx", ".pdf"})
 
 
@@ -36,7 +40,49 @@ def _limits() -> None:
             resource.setrlimit(kind, (limit, limit))
 
 
-def _extract(body: bytes, suffix: str) -> bytes:
+def _pdf_profile(reader) -> bytes:
+    """Bounded page map; no original text, image pixels or OCR leave the child."""
+    helper = Path(__file__).resolve().parents[1] / 'document_revisions' / 'pdf_blank.py'
+    blank_structure = runpy.run_path(str(helper))['_blank_structure']
+    pages = []
+    for page in reader.pages:
+        try:
+            if (page.extract_text() or '').replace('\x00', '').strip():
+                pages.append('text')
+                continue
+            blank, needs_render = blank_structure(page)
+            if blank and not needs_render:
+                pages.append('blank')
+                continue
+            # A resource alone does not prove that a page drew an image.
+            content = page.get_contents()
+            resources = page.get('/Resources', {})
+            if hasattr(resources, 'get_object'):
+                resources = resources.get_object()
+            objects = resources.get('/XObject', {})
+            if hasattr(objects, 'get_object'):
+                objects = objects.get_object()
+            image = content is not None and any(
+                op == b'INLINE IMAGE' or (op == b'Do' and args and args[0] in objects
+                and objects[args[0]].get_object().get('/Subtype') == '/Image')
+                for args, op in content.operations
+            )
+            pages.append('image' if image else 'review')
+        except MemoryError:
+            raise
+        except Exception:
+            pages.append('error')
+    if not pages:
+        raise ExtractError('parse')
+    return json.dumps(pages).encode('ascii')
+
+
+def _extract(body: bytes, suffix: str, *, source_sync: bool = False, repair_only: bool = False,
+             pdf_profile: bool = False) -> bytes:
+    if pdf_profile and (not source_sync or suffix != '.pdf'):
+        raise ExtractError('not_applicable')
+    if repair_only and (not source_sync or suffix != ".docx"):
+        raise ExtractError("not_applicable")
     if len(body) > MAX_FILE_BYTES:
         raise ExtractError("limit")
     if suffix == ".pdf":
@@ -44,9 +90,13 @@ def _extract(body: bytes, suffix: str) -> bytes:
 
         reader = PdfReader(io.BytesIO(body))
         if reader.is_encrypted:
-            raise ExtractError("parse")
+            raise ExtractError("encrypted" if source_sync else "parse")
+        if source_sync and len(reader.pages) > 200:
+            raise ExtractError("long")
         if len(reader.pages) > 500:
             raise ExtractError("limit")
+        if pdf_profile:
+            return _pdf_profile(reader)
 
         def pdf_chunks():
             pending_warnings: list[tuple[str, str]] = []
@@ -85,11 +135,33 @@ def _extract(body: bytes, suffix: str) -> bytes:
         from docx import Document
         from docx.table import Table
 
+        if source_sync:
+            # The child runs with -I. Use only the adjacent, packaged readers.
+            helpers = Path(__file__).resolve().parents[1] / "document_revisions"
+            guard = runpy.run_path(str(helpers / "encrypted_input.py"))
+            try:
+                guard["reject_encrypted_input"](body, "docx")
+            except guard["EncryptedDocument"]:
+                raise ExtractError("encrypted") from None
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             members = archive.infolist()
             if len(members) > 2048 or sum(member.file_size for member in members) > 48 * 1024 * 1024:
                 raise ExtractError("limit")
-        doc = Document(io.BytesIO(body))
+        if not repair_only:
+            try:
+                doc = Document(io.BytesIO(body))
+            except KeyError as exc:
+                if not source_sync or exc.args != ("There is no item named 'word/NULL' in the archive",):
+                    raise
+                repair_only = True
+        if repair_only:
+            # Historical failures only record 'parse'. Check that the relationship
+            # really is a missing side image before processing the body.
+            repair = runpy.run_path(str(helpers / "word_body.py"))
+            copy, repaired = repair["word_without_headers_and_footers"](body, repair_only=True)
+            if not repaired:
+                raise ExtractError("not_applicable")
+            doc = Document(io.BytesIO(copy))
 
         def docx_blocks():
             for n, block in enumerate(doc.iter_inner_content(), 1):
@@ -112,13 +184,19 @@ def _extract(body: bytes, suffix: str) -> bytes:
     return bytes(out).rstrip()
 
 
-async def extract(path: str, body: bytes, *, isolated_memory: bool = False) -> str:
+async def extract(
+    path: str, body: bytes, *, isolated_memory: bool = False, source_sync: bool = False,
+    repair_only: bool = False, pdf_profile: bool = False,
+) -> str:
     suffix = PurePosixPath(path).suffix.lower()
     if len(body) > MAX_FILE_BYTES:
         raise ExtractError("limit")
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-B", __file__, suffix,
         *(["--isolated-memory"] if isolated_memory else []),
+        *(["--source-sync"] if source_sync else []),
+        *(["--repair-only"] if repair_only else []),
+        *(["--pdf-profile"] if pdf_profile else []),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         env={key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ},
@@ -136,6 +214,10 @@ async def extract(path: str, body: bytes, *, isolated_memory: bool = False) -> s
                 pass
             # Drain closed subprocess transports, including when the run was cancelled.
             await proc.communicate()
+    if repair_only and proc.returncode == 6:
+        raise ExtractError("not_applicable")
+    if source_sync and proc.returncode in (4, 5):
+        raise ExtractError("encrypted" if proc.returncode == 4 else "long")
     if proc.returncode != 0:
         raise ExtractError("limit" if proc.returncode == 3 or proc.returncode < 0 else "parse")
     if len(text) > MAX_TEXT_BYTES:
@@ -145,14 +227,19 @@ async def extract(path: str, body: bytes, *, isolated_memory: bool = False) -> s
 
 def _main() -> int:
     try:
-        if sys.argv[2:] == ["--isolated-memory"]:
+        if "--isolated-memory" in sys.argv[2:]:
             # The worker runs under -I; import only the adjacent, packaged helper.
             runpy.run_path(str(Path(__file__).with_name("memory.py")))["protect_process"]()
         _limits()
         body = sys.stdin.buffer.read(MAX_FILE_BYTES + 1)
-        sys.stdout.buffer.write(_extract(body, sys.argv[1]))
+        if "--source-sync" in sys.argv[2:]:
+            sys.stdout.buffer.write(_extract(body, sys.argv[1], source_sync=True,
+                                             repair_only="--repair-only" in sys.argv[2:],
+                                             pdf_profile="--pdf-profile" in sys.argv[2:]))
+        else:
+            sys.stdout.buffer.write(_extract(body, sys.argv[1]))
     except ExtractError as exc:
-        return 3 if exc.code == "limit" else 2
+        return {"limit": 3, "encrypted": 4, "long": 5, "not_applicable": 6}.get(exc.code, 2)
     except MemoryError:
         return 3
     except Exception:  # noqa: BLE001 — do not log file content or parser exceptions.

@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     share_index_socket: str = ""
     share_index_source_id: str = ""
     share_index_source_label: str = ""
+    share_index_catalogue: bool = False
+    # Configure the fixed broker account and a key file, never a password.
+    share_index_account: str = Field(default="", repr=False)
+    share_index_key_file: str = Field(default="", repr=False)
+    # Dedicated owner-local source. Empty scope means metadata only.
+    source_sync_enabled: bool = False
+    source_sync_root: str = Field(default="", repr=False)
+    source_sync_scope: str = Field(default="", repr=False)
     library_api_host: str = "127.0.0.1"
     library_api_port: int = 8000
     # Opt-in ingest archival of native PDF/DOCX, independent of the PDF viewer and LLM.

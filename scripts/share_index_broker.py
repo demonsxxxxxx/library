@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from library.share_index.connector import (
-    FRAME, MAX_ENTRIES, MAX_FILE_BYTES, MAX_HEADER, MAX_SCAN_BYTES, SUPPORTED_SUFFIXES,
+    CATALOGUE_VERSION, FRAME, MAX_ENTRIES, MAX_FILE_BYTES, MAX_HEADER, MAX_SCAN_BYTES, SUPPORTED_SUFFIXES,
     VERSION, ConnectorError, decode_header, encode_header, peer_uid, valid_path,
 )
 
@@ -41,10 +41,16 @@ class Target:
     file: str | None = None
     username: str | None = None
     isolated_memory: bool = False
+    catalogue: bool = False
+
+    @property
+    def version(self) -> int:
+        return CATALOGUE_VERSION if self.catalogue else VERSION
 
     def __post_init__(self) -> None:
         if (
-            not self.share or "/" in self.share or not valid_path(self.share)
+            (self.catalogue and (self.file is not None or not self.username))
+            or not self.share or "/" in self.share or not valid_path(self.share)
             or not valid_path(self.subtree) or "," in self.subtree + self.share
             or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", self.domain)
             or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", self.source_id)
@@ -93,13 +99,21 @@ def _read_exact(sock: socket.socket, count: int) -> bytes:
 def _credentials(sock: socket.socket, target: Target) -> tuple[str, str]:
     if peer_uid(sock) != target.client_uid:
         raise ConnectorError("unavailable")
+    msg = _receive(sock)
+    return _validate_credentials(msg, target)
+
+
+def _receive(sock: socket.socket) -> dict:
     size, = FRAME.unpack(_read_exact(sock, FRAME.size))
     if not 0 < size <= MAX_HEADER:
         raise ConnectorError("limit")
-    msg = decode_header(_read_exact(sock, size))
+    return decode_header(_read_exact(sock, size))
+
+
+def _validate_credentials(msg: dict, target: Target) -> tuple[str, str]:
     if (
         set(msg) != {"type", "version", "source_id", "username", "password"}
-        or msg["type"] != "open" or type(msg["version"]) is not int or msg["version"] != VERSION
+        or msg["type"] != "open" or type(msg["version"]) is not int or msg["version"] != target.version
         or msg["source_id"] != target.source_id
     ):
         raise ConnectorError("unavailable")
@@ -332,6 +346,51 @@ class Scan:
         self.sock.sendall(body)
 
 
+def _list_directories(sock: socket.socket, root: int) -> int:
+    """v2: enumerate direct children only. Never open an original or accept a new root."""
+    dev = os.fstat(root).st_dev
+    total = 0
+    while True:
+        request = _receive(sock)
+        if request == {"type": "finish"}:
+            return total
+        path = request.get("path")
+        if (set(request) != {"type", "path"} or request["type"] != "list"
+                or not isinstance(path, str) or (path and not valid_path(path))
+                or len(PurePosixPath(path).parts) > MAX_DEPTH):
+            raise ConnectorError("source_read")
+        fd = os.dup(root)
+        try:
+            for part in PurePosixPath(path).parts:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                if os.fstat(fd).st_dev != dev:
+                    raise ConnectorError("source_read")
+            before = os.fstat(fd)
+            count = 0
+            with os.scandir(fd) as children:
+                for child in children:
+                    info = child.stat(follow_symlinks=False)
+                    directory = stat.S_ISDIR(info.st_mode)
+                    if info.st_dev != dev or not (directory or stat.S_ISREG(info.st_mode)):
+                        raise ConnectorError("source_read")
+                    count += 1
+                    if count > MAX_ENTRIES:
+                        raise ConnectorError("limit")
+                    _send(sock, type="entry", name=child.name, directory=directory,
+                          size=0 if directory else info.st_size, modified=info.st_mtime_ns)
+            _unchanged(before, os.fstat(fd))
+            _send(sock, type="listed", entries=count)
+            total += count
+        except FileNotFoundError:
+            # A previously queued directory or one of its children disappeared.
+            # Abort this enumeration; only a fresh listing can establish its replacement.
+            raise ConnectorError("source_changed") from None
+        finally:
+            os.close(fd)
+
+
 def _serve(sock: socket.socket, target: Target, scratch: Path) -> None:
     if target.isolated_memory:
         _isolated_memory_policy(scratch)
@@ -387,7 +446,9 @@ def _mount_and_scan(sock: socket.socket, target: Target, scratch: Path) -> int:
         _verify_mount(point, target, _mountinfo())
         root = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            _send(sock, type="ready", version=VERSION, source_id=target.source_id)
+            _send(sock, type="ready", version=target.version, source_id=target.source_id)
+            if target.catalogue:
+                return _list_directories(sock, root)
             scan = Scan(sock)
             if target.file is None:
                 scan.walk(root, "", os.fstat(root).st_dev)
@@ -443,6 +504,7 @@ def _main() -> None:
     parser.add_argument("--server-name")
     parser.add_argument("--file")
     parser.add_argument("--username")
+    parser.add_argument("--catalogue", action="store_true")
     parser.add_argument("--isolated-memory", action="store_true")
     arguments = vars(parser.parse_args())
     scratch = arguments.pop("scratch")
