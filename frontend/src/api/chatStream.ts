@@ -137,9 +137,42 @@ export async function cancelChat(conversationId: string): Promise<void> {
     `${getBaseUrl()}/v1/conversations/${encodeURIComponent(conversationId)}/cancel`,
     { method: "POST", headers: authHeaders() },
   );
-  if (!response.ok && response.status !== 404) {
+  if (!response.ok) {
     throw new Error(`chat cancellation failed: ${response.status}`);
   }
+  const body = await response.json();
+  if (body.conversation_id !== conversationId || body.cancelled !== true) {
+    throw new Error("The server did not confirm cancellation of this turn.");
+  }
+}
+
+// One controller per live POST. A user may press Stop before the first SSE frame.
+// Keep consuming the stream until the server records a terminal event.
+export function turnCancellation(onChange: (pending: boolean) => void) {
+  let id: string | undefined;
+  let pending = false;
+  let sent = false;
+  function dispatch() {
+    if (!id || !pending || sent) return;
+    sent = true;
+    void cancelChat(id).catch(() => {
+      pending = sent = false;
+      onChange(false);
+    });
+  }
+  return {
+    request() {
+      if (pending) return;
+      pending = true;
+      onChange(true);
+      dispatch();
+    },
+    observe(conversationId?: string) {
+      if (!conversationId || id) return;
+      id = conversationId;
+      dispatch();
+    },
+  };
 }
 
 function indexOfDelim(s: string): number {
