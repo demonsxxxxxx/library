@@ -46,6 +46,10 @@ acknowledges that scanning is complete; Library then publishes the new index.
 
 ## Install the broker separately from the Library API
 
+For a containerized, isolated catalogue, use the [private Compose guide](../scripts/deploy/private/README.md).
+It packages the existing broker and a dedicated owner router. The systemd
+instructions below are an alternative. Never run two listeners for one socket.
+
 The trusted administrator installs the reviewed Library package, including
 `library.share_index.connector`, into a **root-owned** Python virtual
 environment such as `/opt/library-broker`. Copy the broker program from

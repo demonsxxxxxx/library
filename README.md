@@ -18,11 +18,12 @@ or table behind an answer. A departmental file share is the first large-scale pi
 ### Two data paths today
 
 ```text
-Uploads / local mirror → parse and archive → metadata, passages and source locations
+Uploads / local mirror → parse and archive → SQLite or PostgreSQL + files and revisions
   ├─ Direct search → matching files
   └─ Investigation → retrieve, read, follow leads → cited answer
 
-Read-only share → isolated private index → owner-only share search
+Read-only share → broker → private SQLite catalogue → owner-only path search
+  └─ Approved PDF / DOCX → DocReader → optional PDF completion → private text search
 ```
 
 **Find an ingested file** with `library search` or `GET /v1/search`. Both search
@@ -50,7 +51,14 @@ can turn a candidate into evidence by reopening the authorized, current revision
 This pilot does not connect the private share to WeKnora Server. Regular search
 does not require a running WeKnora service.
 
-### Shared evidence across clients
+### From a search hit to an original
+
+Share search uses the published snapshot. It returns relative paths and, for
+PDF text hits, physical page numbers when available. Open the original with
+current share permissions. Switching the main database to PostgreSQL does not
+move the private catalogue or make it available to chat.
+
+For uploaded documents:
 
 1. **Parse** only authorized files. Keep source identity, revision, text, tables,
    figures, location mappings and parsing coverage together.
@@ -75,22 +83,26 @@ Pi is not integrated today. DeepSeek Harness is a possible external client, not 
 
 ## Roadmap and status
 
-Features marked **Pilot** have not been merged into `main`. Optional features require configuration.
+**Pilot** means the code ships in this repository but has limited validation.
+**Optional** features require configuration. Check the running deployment for enabled features.
 
 | Area | Implemented or in pilot | Still to do and verify |
 | --- | --- | --- |
-| 1. Share sync | Manual or scheduled read-only refresh. The catalogue publishes changes after all batches finish and retains the last complete result on failure. | Validate coverage for each new source. A path missing from a listing does not establish deletion. |
-| 2. Parsing and source locations | The share queue uses DocReader for PDF and DOCX and reuses results by content and parser revision. Uploads also support Office files, images, optional OCR and page, paragraph or table reads. | Compare real share samples with uploads. Verify revision changes, text hits and source locations before deciding which historical results to rebuild. |
+| 1. Share sync | Manual or scheduled read-only refresh. Full scans publish a generation. Incremental refresh publishes acknowledged directory listings and preserves the rest. | Check directory coverage for each source. A path missing from a listing does not establish deletion. |
+| 2. Parsing and source locations | The share queue reuses PDF and DOCX results by content and reader revision. Optional PDF completion allows two requests in flight and checkpoints in physical page order. Uploads support page, paragraph and table reads. | Count paths, distinct PDFs and pages needing review separately. Check scanned tables, mixed pages, captions and size limits against originals. |
 | 3. Projects and versions | **Pilot:** [Discover naming patterns](docs/CATALOGUE_DISCOVERY.md), [register and search current drafts](docs/PROJECT_QUEUE_POC.md) by project, region and delivery phase, and [verify labels in two Word forms](docs/PROJECT_FORM_PILOT.md). | Resolve ambiguous folders and retain business version history separately from file revisions. A draft is not proof of submission. |
 | 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. [WeKnora retrieval pilot](docs/WEKNORA_RETRIEVAL_PILOT.md) for paired uploads. | Verify keyword and vector retrieval separately. Measure exact source locations and stale-version rejection before changing the default. |
 | 5. Agentic search | Multi-turn search, source reads, citation checks and cancellation in Python. Web, CLI, REST and MCP entry points. | Share the same evidence between direct search and investigation. Compare Python and Pi on quality, latency and maintenance cost. |
 | 6. Project wiki | Catalogs, tags, relationships and investigation notes. | Build topic pages and update them as sources change, preserving original references and conflicting evidence. |
 
-**Next milestone: trace a question from one authorized project share back to the original.**
-Use natural questions without filenames, paths or answer hints. Measure direct retrieval
-first, then multi-turn investigation. Check source hits, citation locations, handling of
-insufficient evidence, time to first result, total latency and model usage. Compare Pi
-with Python using the same documents, model, tools and budget; test cancellation and access isolation.
+**Verify retrieval:** search for a phrase inside a scanned table on the share and
+open the reported page. For uploads, ask natural questions without filenames or
+version hints. Check the project, revision, citation and response when evidence
+is insufficient. See the [retrieval checks](docs/SEARCH_ACCEPTANCE.md).
+
+**Release:** the [private deployment guide](scripts/deploy/private/README.md)
+includes a Compose reference, configuration example and rollback checks. Check
+listing, extraction and OCR retries independently before switching builds.
 
 ## Try It
 
@@ -206,8 +218,9 @@ remain available for focused follow-up and debugging.
 Metadata text search is indexed in both supported database modes. SQLite uses
 the local FTS5 trigram table; Postgres uses native `to_tsvector` /
 `websearch_to_tsquery` expression GIN indexes over file and entry metadata.
-Chinese short terms that are too small for trigram tokenization are preserved
-with a bounded LIKE fallback in mixed metadata queries.
+Literal matching supplements the indexes for short Chinese queries. PostgreSQL
+prioritizes project identifiers and CJK title hits before pagination. Verify the
+project and revision on the original even when a title ranks first.
 Journal recall also validates referenced entries at read time. If a prior
 note points at a deleted entry or a file reprocessed after the note was
 written, the note is kept for audit but marked stale and ranked behind current

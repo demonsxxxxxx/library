@@ -1,0 +1,180 @@
+# Single-owner Linux installation. Inspect the private paths before changing services.
+x-build: &build
+  context: ../../..
+  dockerfile: scripts/deploy/private/Dockerfile
+  args:
+    REVISION: "${REVISION:?set the reviewed commit}"
+    LIBRARY_RUNTIME: "${LIBRARY_RUNTIME:?pinned application runtime}"
+    BROKER_RUNTIME: "${BROKER_RUNTIME:?pinned broker runtime}"
+    WEB_RUNTIME: "${WEB_RUNTIME:?pinned nginx runtime}"
+
+x-reader: &reader
+  DOCUMENT_INGEST_PARSER: weknora
+  PDF_REVISION_WEKNORA_SOURCE: /opt/weknora-pinned
+  PDF_REVISION_WEKNORA_PYTHON: /opt/docreader-venv/bin/python
+
+x-isolation: &isolation
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    core: 0
+    memlock: -1
+  pids_limit: 48
+
+services:
+  library-pg:
+    image: "${POSTGRES_IMAGE:?use the approved PostgreSQL 17 image}"
+    user: "999:999"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 256m
+    mem_limit: 3g
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=32m"]
+    environment:
+      PGDATA: /var/lib/postgresql/data
+    entrypoint: [/usr/lib/postgresql/17/bin/postgres]
+    command: [-D, /var/lib/postgresql/data, -c, listen_addresses=,
+              -c, unix_socket_directories=/run/library-pg, -c, unix_socket_permissions=0777,
+              -c, shared_preload_libraries=]
+    volumes:
+      - {type: bind, source: "${PG_DATA:?}", target: /var/lib/postgresql/data, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/pg", target: /run/library-pg, bind: {create_host_path: false}}
+    healthcheck:
+      test: [CMD, /usr/lib/postgresql/17/bin/pg_isready, -h, /run/library-pg, -U, library_app, -d, library]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  api:
+    build: {<<: *build, target: app}
+    image: "local/library-app:${REVISION:?}"
+    user: "1001:1001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits: {core: 0}
+    mem_limit: 6g
+    memswap_limit: 6g
+    depends_on:
+      library-pg: {condition: service_healthy}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        LIBRARY_API_TOKEN="$$(cat /secrets/api-token)"
+        test -n "$$LIBRARY_API_TOKEN"
+        export LIBRARY_API_TOKEN
+        exec library serve --host 0.0.0.0 --port 8092
+    environment:
+      <<: *reader
+      LIBRARY_HOME: /var/lib/library
+      DB_BACKEND: postgres
+      POSTGRES_DSN: postgresql+asyncpg://library_app@/library?host=/run/library-pg
+      PGPASSFILE: /run/pgpass
+      STORAGE_BACKEND: mirror
+      RUNTIME_SCHEMA_BOOTSTRAP_ENABLED: 'false'
+      WORKER_ENABLED: 'true'
+      WORKER_SCHEDULER_ENABLED: 'false'
+      SEMANTIC_RECALL_ENABLED: 'false'
+      SHARE_INDEX_OWNER_ONLY: 'false'
+      LIBRARY_PRIVATE_OCR_RELAY: "${OCR_RELAY:-0}"
+      PDF_REVISION_PADDLE_OCR_ENDPOINT: "${PADDLE_ENDPOINT:?internal layout URL}"
+    volumes:
+      - {type: bind, source: "${KEYS:?}/api.env", target: /opt/release/.env, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${MAIN_HOME:?}", target: /var/lib/library, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/pg", target: /run/library-pg, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/ocr", target: /run/library-ocr, bind: {create_host_path: false}}
+      - {type: bind, source: "${KEYS:?}/pgpass", target: /run/pgpass, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${KEYS:?}/api-token", target: /secrets/api-token, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${API_READER:?}", target: /opt/weknora-pinned, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: [CMD, python, -B, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8092/ready', timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      retries: 8
+
+  share-broker:
+    <<: *isolation
+    build: {<<: *build, target: broker}
+    image: "local/library-broker:${REVISION:?}"
+    user: "0:0"
+    cap_add: [SYS_ADMIN, CHOWN]
+    network_mode: bridge
+    security_opt: ["no-new-privileges:true", "label=type:${BROKER_TYPE:?approved host SELinux type}"]
+    mem_limit: 192m
+    memswap_limit: 192m
+    tmpfs:
+      - /run:rw,nosuid,nodev,noexec,size=2m
+    command: [--server, "${SMB_IP:?}", --server-name, "${SMB_SERVER:?}", --share, "${SMB_SHARE:?}",
+              --subtree, "${SMB_SUBTREE:?}", --domain, "${SMB_DOMAIN:?}", --source-id, "${SOURCE_ID:?}",
+              --dialect, "${DIALECT:?}", --username, "${ACCOUNT:?}", --isolated-memory, --catalogue,
+              --body-root, "${BODY_ROOT:?}", --body-branch, "${BRANCH_ONE:?}", --body-branch, "${BRANCH_TWO:?}"]
+    volumes:
+      - {type: bind, source: "${SOCKETS:?}/broker", target: /ipc, bind: {create_host_path: false}}
+    healthcheck:
+      test: [CMD, test, -S, /ipc/broker.sock]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  share-index:
+    <<: *isolation
+    image: "local/library-app:${REVISION:?}"
+    user: "1001:1001"
+    network_mode: none
+    entrypoint: [python, -B, /opt/release/serve_share_index.py]
+    mem_limit: 3g
+    memswap_limit: 3g
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    depends_on:
+      share-broker: {condition: service_healthy}
+      api: {condition: service_healthy}
+    environment:
+      <<: *reader
+      LIBRARY_HOME: /data-private
+      SHARE_INDEX_OWNER_ONLY: 'true'
+      SHARE_INDEX_ISOLATED_MEMORY: 'true'
+      SHARE_INDEX_CATALOGUE: 'true'
+      SHARE_INDEX_ORIGIN: "${OWNER_ORIGIN:?}"
+      SHARE_INDEX_SOURCE_ID: "${SOURCE_ID:?}"
+      SHARE_INDEX_SOURCE_LABEL: "${SOURCE_LABEL:?}"
+      SHARE_INDEX_ACCOUNT: "${ACCOUNT:?}"
+      SHARE_INDEX_SOCKET: /ipc/broker.sock
+      SHARE_INDEX_BODY_PLAN: /run/body-plan.json
+      SHARE_INDEX_KEY_FILE: /secrets/share-grant.key
+      LIBRARY_PRIVATE_OCR_QUEUE: "${OCR_QUEUE:-0}"
+    volumes:
+      - {type: bind, source: "${PRIVATE_HOME:?}", target: /data-private, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/web", target: /web, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/broker", target: /ipc, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${SOCKETS:?}/ocr", target: /run/library-ocr, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${KEYS:?}/api-token", target: /secrets/api-token, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${KEYS:?}/share-grant.key", target: /secrets/share-grant.key, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${BODY_PLAN:?}", target: /run/body-plan.json, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${INDEX_READER:?}", target: /opt/weknora-pinned, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: [CMD, test, -S, /web/index.sock]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  web:
+    build: {<<: *build, target: gateway}
+    image: "local/library-web:${REVISION:?}"
+    user: "1001:1001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    ports: ["${WEB_BIND:?}:${WEB_PORT:?}:8091"]
+    volumes:
+      - {type: bind, source: "${SOCKETS:?}/web", target: /run/share-index, read_only: true, bind: {create_host_path: false}}
+    depends_on:
+      share-index: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:8091/ready]
+      interval: 10s
+      timeout: 5s
+      retries: 6

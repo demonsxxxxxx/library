@@ -1,0 +1,12 @@
+**
+!src/library/**
+!tools/*.py
+!alembic/**
+!alembic.ini
+!frontend/dist/**
+!scripts/share_index_broker.py
+!scripts/deploy/private/*.py
+!scripts/deploy/private/nginx.conf
+**/__pycache__
+**/*.pyc
+**/.env*

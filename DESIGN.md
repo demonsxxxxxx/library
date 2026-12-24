@@ -1,7 +1,24 @@
 # Library Design
 
-Library is a local-first research agent for a private heterogeneous
-knowledge base. It is built around five commitments:
+Library is a local-first document parsing and retrieval engine. A user can
+find and open a file without an LLM. The Python agent adds multi-step
+investigation for uploaded material. It is one client of the engine.
+
+## Where a document goes
+
+| Source | What persists | How to verify a hit |
+| --- | --- | --- |
+| Upload or mirror | Main database (SQLite or PostgreSQL), original storage, revision archives and optional passages | Open the authorized entry and its current revision. Follow a page, paragraph or cell reference. |
+| Private SMB catalogue | Separate owner-only SQLite database: published paths, grants, jobs, derived text and FTS | Search by relative path or `::phrase`. Open the source with current SMB permissions at the reported physical page. |
+| Owner-local project tools | A separate inventory and optional scoped derivatives under the operator's private state directory | Recheck live sources under the OS account. A catalogue entry does not register an upload. |
+
+The [pinned WeKnora reader](docs/WEKNORA_INGEST.md) can serve all three paths.
+Sharing the parser does not share credentials, indexes or citations. The
+[WeKnora Server retrieval pilot](docs/WEKNORA_RETRIEVAL_PILOT.md) is an optional
+experiment on paired uploads. It supplies candidates, never final citations.
+Neither regular search nor local parsing requires that server.
+
+The following principles apply to investigations over the upload library:
 
 1. **Structured retrieval before raw reading**: the agent narrows candidates through journals, folders, catalogs, tags, views, summaries, extra fields, high-level recall, and relation discovery before opening source files.
 2. **Persistent investigation memory**: completed turns write compact journal entries. Future turns search those entries before repeating work.
@@ -9,13 +26,12 @@ knowledge base. It is built around five commitments:
 4. **Optional semantic assistance, not vector-first control**: embeddings, `sqlite-vec`, and reranking can improve recall when configured, but they sit behind the structured funnel rather than replacing it.
 5. **Original-source verification**: answers are expected to cite source entries and, when possible, exact quotes or physical PDF pages.
 
-This document describes current code behavior. It is not a product roadmap.
-
 ## 1. Retrieval Model
 
-Library deliberately avoids a vector-first design. The core retrieval path
-is a funnel, with `recall_knowledge` as the preferred first-pass tool for broad
-material location:
+Direct `GET /v1/search` and `library search` query upload metadata by default.
+PDF and Word passage recall have separate switches. Private SMB searches
+go to the owner-only Share Index router, never through the following tool loop.
+For a broad investigation the preferred first pass is `recall_knowledge`:
 
 ```text
 question
@@ -55,11 +71,11 @@ Text search in metadata paths uses compact metadata fields and the local
 metadata search implementation; it is separate from embedding search.
 SQLite uses an FTS5 trigram virtual table over entry/file metadata. Postgres
 uses native `to_tsvector` / `websearch_to_tsquery` expressions backed by GIN
-indexes on `file_entries` and `files`, so remote deployments do not fall back
-to unindexed metadata `ILIKE` scans for normal lexical search. Short CJK terms
-that are too small for trigram tokenization are ORed back into metadata search
-with bounded `LIKE` clauses, preserving Chinese two-character query recall
-without replacing the FTS path.
+indexes on `file_entries` and `files`. Literal matches supplement full-text search,
+including short CJK terms on SQLite and CJK substrings on PostgreSQL. These
+predicates can cost more than an indexed token match. PostgreSQL prioritizes
+identifier boundaries and CJK title hits before pagination. A ranking boost
+does not establish project scope or prove that a document is current.
 Embedding recall is optional and never reuses chat, vision, or ingest keys.
 
 ### 1.2 Capability Boundary
@@ -292,7 +308,7 @@ Database-backed async queue. It supports:
 - leases and heartbeats
 - active deduplication through `dedup_key`
 
-No external broker is required.
+The task queue uses the database directly. The SMB mount broker only provides read-only source access.
 
 #### `task_outcomes`
 
@@ -334,27 +350,71 @@ Long text and PDF handling is windowed.
 
 Ingest may index only a prefix or chunked section map for very large PDFs. Coverage metadata records partial indexing.
 
-### 3.2 Scanned PDFs and Images
+### 3.2 Upload revisions, scanned PDFs and images
 
-Vision is optional. If configured:
+`DOCUMENT_INGEST_PARSER=weknora` selects the pinned v0.9.1 DocReader for
+PDF and Office uploads. The worker verifies the upstream modules. Library
+maps the result to physical pages or Word locations and archives coverage.
+The Word path removes section headers and footers from an in-memory copy;
+body images and their references stay linked to the original. Other upload
+parser configurations remain available independently.
 
-- image ingest can ask a vision model for descriptions;
-- PDF ingest can describe embedded figures;
-- scanned PDFs can fall back to full per-page OCR. A deployment may still
-  configure an explicit OCR page cap, but the default is uncapped so stored
-  OCR text does not silently lose later pages.
+The [upload OCR adapter](docs/PDF-PADDLE-OCR.md) selects pages with no usable
+text or only a matching page number on a scan, excluding confirmed blanks.
+This differs from the mixed-region policy below. A caption printed in the
+source is evidence; a generated description is not a transcription. Inspect
+page coverage before treating a missing search hit as absence of content.
 
 The macOS sample parser uses local Apple Vision to transcribe PDF pages that have no extractable text layer. Native upload revisions can select the same backend with `PDF_REVISION_APPLE_VISION_ENABLED=true`. PDFium checks for embedded text before rendering a page. Image-only pages with text recovered by OCR carry a partial coverage status and an OCR source-map row pointing to the original physical page. A failed recognition keeps its page number and reason. [Local sample and output format](docs/SHARE-INDEX.md#pilot-a-local-word-and-pdf-sample)
 
 ### 3.3 Private company-share parsing
 
-The private Share Index reads an approved SMB subtree through a read-only broker. Its current extractor stores relative paths and derived text from DOCX and text-layer PDFs. The upload pipeline has separate, configurable revision parsers. Enabling one for uploads does not add it to the share extractor. [Share Index](docs/SHARE-INDEX.md) · [Upload parser configuration](docs/WEKNORA_INGEST.md)
+The [Share Index](docs/SHARE-INDEX.md) serves a single owner. Its router
+holds an exclusive lease on the private store. Only an explicit saved grant
+enables unattended access. The broker mounts an approved subtree read-only,
+then acknowledges release before the index publishes the results.
 
-The proposed full-share workflow inventories paths, parses files in bounded batches, and verifies each immutable revision against its source. The first milestone is a complete inventory with a recorded outcome per file and known gaps per format. Later, path-scoped indexes and knowledge wikis can consume those revisions independently. [Batch design and acceptance criteria](.trellis/tasks/11-19-document-revision-pipeline/design.md#74-公盘全量解析)
+1. **List.** A full scan publishes a complete generation. Incremental scans
+   update only the directories covered by an acknowledged batch. A missing
+   path is not proof of deletion. Listing alone needs no parser.
+2. **Extract.** The broker and the operator plan constrain the eligible
+   branches. The catalogue reads PDF and DOCX originals in bounded batches
+   through the pinned DocReader. It keeps a job per path and shares derived
+   text by digest, format and parser revision within the private source.
+   It excludes legacy results from current matching. The separate preview
+   mode does not run catalogue OCR.
+3. **Complete PDFs when enabled.** A protected child checks physical pages.
+   A native page without images needs no OCR. On mixed pages, the worker
+   masks everything outside candidate image regions. Blank, photo and
+   review classifications are heuristics. Only selected JPEG rasters go
+   over a local socket to the API's fixed internal Paddle layout endpoint.
+   No original PDF, path or share credentials accompany them. The relay
+   disables secondary image-block OCR, chart and seal recognition.
+4. **Publish.** Up to two requests can overlap. The queue commits pages in
+   order. An interruption can repeat an uncommitted page, never advance
+   past a gap. The merged transcript and FTS become searchable together at
+   document completion. Pausing or revoking access hides body matches.
+
+Use `GET /v1/share-index` to check listing state, `parsing.counts` (paths)
+and `parsing.ocr.counts` (distinct PDFs) separately. A ready path can still
+need OCR. A text-free page can be a photo, a scan or a failed extraction.
+Track limits and errors separately from successful completions. See the
+[broker and OCR contract](docs/SHARE-INDEX-BROKER.md#private-pdf-completion).
+
+### 3.4 Project scope and business versions
+
+The [project register](docs/PROJECT_QUEUE_POC.md) groups candidate files by
+project, phase and role. A business version describes intended use; the
+digest identifies content and a parser revision describes its extraction.
+The [Word form pilot](docs/PROJECT_FORM_PILOT.md) checks the winning title
+and pins the selected source for follow-ups. A conflict or unreadable
+latest draft cannot justify silently selecting an older copy. An internal
+draft does not prove submission. Auto chat checks registered uploads only.
 
 ## 4. Agent Runtime
 
-Each turn has two LLM phases.
+When enabled, the scoped form selector may answer an eligible Auto turn
+before planning. The general Python investigation loop uses two LLM phases.
 
 ### 4.1 Plan Phase
 
@@ -653,6 +713,12 @@ This preserves personal worker intent. Shared deployments may enable background 
 - Long documents must be read through targeted windows.
 
 ## 12. Deployment Shapes
+
+The [private Compose reference](scripts/deploy/private/README.md) separates
+the web gateway, main API, PostgreSQL, private index and broker. The API and
+index exchange OCR requests over a restricted socket. Only the broker mounts
+SMB. Compare effective code and mounts when upgrading; an image label alone
+cannot identify a process running mounted Python modules.
 
 Embedded default:
 
