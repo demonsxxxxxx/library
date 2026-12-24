@@ -101,7 +101,10 @@ async def lifespan(app: FastAPI):
         log.exception("backend startup failed")
         raise
     try:
-        yield
+        from library.share_index.ocr_relay import private_ocr_socket
+
+        async with private_ocr_socket(settings):
+            yield
     finally:
         log.info("backend shutdown starting")
         await stop_share_index()

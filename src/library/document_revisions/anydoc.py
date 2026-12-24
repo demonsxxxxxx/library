@@ -12,7 +12,6 @@ from ._anydoc_worker import ANYDOC_VERSION, MAX_OUTPUT, check_package
 from .anydoc_source import Original, norm, signature
 from .archive import sha256
 from .models import DocumentCoverage, ParserStamp, TableData
-from .native import ParsedDocument
 from .table_data import TableGrid
 
 
@@ -135,6 +134,8 @@ def map_md(result, md, source, *, emit=None):
 
 
 def parse_anydoc(data, *, document, filename, format, python, worker=run_worker):
+    from .native import ParsedDocument
+
     if sha256(data) != document.sha256:
         raise ValueError("mismatched Office original")
     check_package(data, format)

@@ -362,3 +362,89 @@ async def test_truncated_or_invalid_stream_never_completes(monkeypatch, stream, 
         async with conn.connect("user", "secret") as files:
             _ = [row async for row in files]
     assert writer.closed
+
+
+async def test_catalogue_metadata_and_unmount_receipt(monkeypatch):
+    ready = encode_header({"type": "ready", "version": 2, "source_id": "v1"})
+    entry = {"type": "entry", "name": "odd\x7f.pdf", "directory": False, "size": 1 << 32,
+             "modified": -11637568811298830500}
+    stream = ready + encode_header(entry) + encode_header({"type": "listed", "entries": 1})
+    _, writer = _connect_fake(monkeypatch, stream + encode_header({"type": "done", "entries": 1}))
+    conn = BrokerConnector("/run/test.sock", "v1", catalogue=True)
+    async with conn.connect("fixture", "test") as session:
+        assert await session.listing("approved") == [("approved/odd\x7f.pdf", False, 1 << 32, entry["modified"])]
+        await session.finish()
+    assert writer.closed and writer.data[-1] == encode_header({"type": "finish"})
+    for broken in (stream, stream + encode_header({"type": "done", "entries": 2}),
+                   ready + encode_header({**entry, "name": "../other"})):
+        _connect_fake(monkeypatch, broken)
+        with pytest.raises(ConnectorError):
+            async with conn.connect("fixture", "test") as session:
+                await session.listing("approved")
+                await session.finish()
+
+
+async def test_scoped_reads_require_matching_metadata_and_receipt(monkeypatch):
+    ready = encode_header({"type": "ready", "version": 2, "source_id": "v1"})
+    file = {"type": "file", "path": "scope/a.pdf", "size": 3, "mtime_ns": 52}
+    missing = encode_header({"type": "unavailable", "path": "scope/b.pdf"})
+    done = encode_header({"type": "done", "entries": 2})
+    conn = BrokerConnector("/run/test.sock", "v1", catalogue=True)
+    _connect_fake(monkeypatch, ready + encode_header(file) + b"abc" + missing + done)
+    async with conn.connect("fixture", "test") as session:
+        assert await session.read_selected("scope/a.pdf", 3, 52) == b"abc"
+        assert await session.read_selected("scope/b.pdf", 1, 42) is None
+        await session.finish()
+    for change in ({"size": 2}, {"mtime_ns": 51}, {"path": "other.pdf"}):
+        _connect_fake(monkeypatch, ready + encode_header({**file, **change}) + b"abc" + done)
+        with pytest.raises(ConnectorError):
+            async with conn.connect("fixture", "test") as session:
+                await session.read_selected("scope/a.pdf", 3, 52)
+
+
+def test_catalogue_does_not_grant_body_access_by_default(broker, target, tmp_path):
+    pinned = replace(target, username="fake_user", catalogue=True)
+    with pytest.raises(ValueError):
+        replace(pinned, body_root="active", body_branch=("data",))
+    scope = connector.BodyScope("active", ("data",))
+    req = {"type": "read", "path": "active/Alpha/data/doc.pdf", "size": 1, "modified": 1}
+    with (tmp_path / "test").open("wb") as root:
+        with pytest.raises(ConnectorError):
+            broker._list_directories(FakeSocket(req), root.fileno())
+        with pytest.raises(ConnectorError):
+            broker._list_directories(FakeSocket({**req, "path": "active/Alpha/admin/doc.pdf"}), root.fileno(), scope)
+
+
+def test_catalogue_is_operator_pinned_and_does_not_accept_v1(broker, target, monkeypatch, tmp_path):
+    monkeypatch.setattr(broker, "peer_uid", lambda _: target.client_uid)
+    with pytest.raises(ValueError):
+        replace(target, catalogue=True)
+    approved = replace(target, username="fake_user", catalogue=True)
+    with pytest.raises(ConnectorError):
+        broker._credentials(FakeSocket(_request()), approved)
+    assert broker._credentials(FakeSocket(_request(version=2)), approved)[0] == "fake_user"
+    with (tmp_path / "test").open("wb") as root:
+        for path in ("..", "dir/../private", "/root", "bad\\root"):
+            with pytest.raises(ConnectorError):
+                broker._list_directories(FakeSocket({"type": "list", "path": path}), root.fileno())
+
+
+def test_catalogue_disappearing_directory_is_not_a_permission_failure(broker, monkeypatch, tmp_path):
+    class FileOps:
+        O_RDONLY = O_DIRECTORY = O_NOFOLLOW = 0
+        fstat = staticmethod(os.fstat)
+        dup = staticmethod(os.dup)
+        close = staticmethod(os.close)
+
+        def open(self, *args, **kwargs):
+            raise self.error
+
+    ops = FileOps()
+    monkeypatch.setattr(broker, 'os', ops)
+    with (tmp_path / 'root').open('wb') as root:
+        ops.error = FileNotFoundError()
+        with pytest.raises(ConnectorError, match='^source_changed$'):
+            broker._list_directories(FakeSocket({'type': 'list', 'path': 'moved'}), root.fileno())
+        ops.error = PermissionError()
+        with pytest.raises(PermissionError):
+            broker._list_directories(FakeSocket({'type': 'list', 'path': 'denied'}), root.fileno())

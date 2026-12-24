@@ -26,9 +26,10 @@ acknowledges that scanning is complete; Library then publishes the new index.
   requires signing, encryption, and a read-only kernel CIFS mount. An operator
   can explicitly select `--dialect 3.0` for a verified legacy target; there is no
   negotiation fallback to an older dialect. Access Based Enumeration may silently
-  hide objects. If a refresh does not list a previously indexed path, Library
-  leaves the last index unchanged. Confirm file and permission changes before
-  clearing the index and rebuilding.
+  hide objects. If a path disappears, the text index refuses to replace its
+  last complete result. A completed metadata catalogue lists only visible
+  files and counts missing paths as not seen. Check permissions before
+  treating a file as deleted.
 - Use a Linux host with Python 3.11+, systemd with `Type=exec`, `PrivateMounts`
   and per-service resource controls, and a `mount.cifs`/kernel pair that can
   show the required options and exact subtree binding in `/proc/self/mountinfo`.
@@ -80,6 +81,62 @@ browser. Credentials containing control characters and leading ASCII spaces
 in passwords are rejected for compatibility with the mount helper's file format.
 Do not work around this by passing a password in command arguments.
 
+For [optional saved access](SHARE-INDEX.md#enable-unattended-refresh-on-a-private-instance), pin `--username` to the configured account. Saving access alone does not change the broker protocol, approved subtree, limits or unmount checks. Only the private API reads the independent key. The broker never receives the key or stores an authorization.
+
+### Metadata-only catalogue for a large tree
+
+Use `--catalogue` with `--username` and `SHARE_INDEX_CATALOGUE=true` on the private API. Never combine this with `--file`. Use a separate socket directory and a new source ID, key and private volume for each new scope. Keep the old index isolated and pause it before switching. The API and broker must switch together: metadata IPC v2 rejects v1 requests, including submissions from stale clients. By default v2 accepts only directory listings below the pinned root. It uses the same mount verification as v1.
+
+Each direct directory is bounded to 5,000 children. The API checkpoints groups of up to 128 directories. At 70 seconds it requests a clean unmount before using saved access for the next connection. Each session must acknowledge the exact entry count after unmount. A failed session keeps the previous published catalogue; a new run starts a new generation. A full run has a 30-minute deadline. The next scheduled refresh is measured from the beginning of the run, not from each new connection. If a queued directory disappears or the broker detects a change during enumeration, a saved-access run discards the incomplete generation and restarts once at the root within the same deadline. A second change fails the run. No retry is made for denied access, unverified mounts or generic read failures. The source tree is not a point-in-time filesystem snapshot. Changes to a previously enumerated directory can appear on the next run.
+
+### Opt in to selected text extraction
+
+Both the text index and selected catalogue extraction use the pinned WeKnora DocReader PDF and DOCX modules from [upload ingest](WEKNORA_INGEST.md). Set `PDF_REVISION_WEKNORA_PYTHON` and `PDF_REVISION_WEKNORA_SOURCE` to absolute paths on the private service. Verify that the service user can read the pinned sources under the container's security policy. Startup checks the source modules before opening the index. Give each container its own read-only source mount if private security labels differ. Do not relabel another service's mount. Metadata-only listings do not require a reader.
+
+The private child runs offline. Its normal output is bounded text with physical PDF page anchors. The optional completion pass below can also render selected rasters into a private pipe. Reader revision 4 has no fallback parser. The selected catalogue reports completed results from older parsers as `legacy` and excludes them from current matching and reuse. They remain separate until a source changes or an operator explicitly rebuilds it.
+
+On the isolated catalogue broker only, add `--body-root active --body-branch data --body-branch deliverables`. The directory immediately below the root is the project. Mount a read-only JSON file on the private API and point `SHARE_INDEX_BODY_PLAN` to it. For a single-project trial use:
+
+    {"root":"active","branches":["data","deliverables"],"project":"Example","workers":1}
+
+The broker enforces the exact root and branch names independently; the private queue selects the pilot project. Reads and listings cannot mix on one connection. After checking the pilot's results, change the plan's project to JSON null and restart the private API when idle. This preserves unchanged results and admits other projects under the same root and branches. Do not change source ID or account to switch stages.
+
+The scheduler needs active saved access and a published listing. Batches start up to 96 reads within a 52-second window. A due listing takes priority between batches. The broker uses one verified mount at a time. Each batch needs a matching release receipt before publication. A pre-ready failure blocks automatic login attempts.
+
+The optional `workers` setting (integer 1–4, default 1) limits isolated parser subprocesses, not mount connections. First attempts use up to 512 MiB of address space, 18 CPU seconds and 25 elapsed seconds per child. Previously attempted jobs run separately from fresh work and never overlap a listing. Protected retries use at most two children with 1 GiB, 40 CPU seconds and 55 elapsed seconds each. Keep the parent, buffered inputs and SQLite within the existing 3 GiB no-swap budget. The higher budget does not relax the package, page or text-size checks. Changing only the worker count does not invalidate completed jobs.
+
+Private PDF extraction uses the metadata phase of the pinned WeKnora `PDFParser._route_locked` under its PDFium lock. It does not materialize scanned JPEGs or create the streaming reader's temporary PDF. For image-dominant pages, only an unfiltered visible layer qualifies for supplemental layout extraction. If hidden or off-page glyphs were filtered, leave that scan for review rather than indexing residual characters. For image classification, inspect PDF drawing operators with byte operands before attempting Unicode blank-page analysis. On a DocReader upgrade, retest the private routing, glyph filtering, layout and source-locator helpers as well as the upload reader.
+
+**Operator-assisted OCR reuse:** `tools/share_pdf_revision.py` runs only for an approved, byte-identical PDF already available as an upload. The upload-side `project` command accepts an explicit revision or `auto`. Automatic selection verifies the latest fully OCR-backed revision and renews older figure mappings through the configured internal PaddleOCR service. Do not redirect the derived text to disk. Pipe it locally to the protected `receive` command, with the private listener stopped and the exclusive lease held. The receiver checks the current grant, policy, published generation, a unique matching path, the original and the broker release. In auto mode it can also resolve a pending retry if re-reading and parsing confirms no usable text. It never replaces a live transcript. This command is not a background OCR service and does not cover share-only originals.
+
+With multiple workers and a matching published generation, a normal refresh can interleave short body reads between listing slices. These reads take up to eight seconds to start files and accept at most 96 MiB per slice. After release, parsing can overlap the next listing. Results are committed between slices against the original published generation, with the same scan ID and an active grant. A restarted listing or a refresh nearing its deadline takes priority over further body reads. Pause or revoke cancels outstanding work.
+
+New generations drop absent paths and invalidate changed size, modification time or parser revision. A replacement with identical size and modification time is not detected. Unavailable and failed reads get at most one more extraction attempt on reconciliation. Removing the plan and the broker options disables new reads; use Clear index to remove online data.
+
+### Private PDF completion
+
+Use only with authorization for the existing internal Paddle layout endpoint. Set `LIBRARY_PRIVATE_OCR_RELAY=1` on the main API with the enabled, operator-pinned `PDF_REVISION_PADDLE_OCR_ENDPOINT` (private IP, path `/layout-parsing`). Mount a dedicated directory at `/run/library-ocr` on the API (read/write) and on the protected catalogue (read-only, network disabled). Use the same non-root UID, directory mode 0700, socket mode 0600, no extra swap, disabled core dumps and no request capture. Do not expose the socket to the web container or share either database. Test a synthetic raster over the socket before enabling `LIBRARY_PRIVATE_OCR_QUEUE=1` on the catalogue. There is no public relay route.
+
+New ready and text-free PDFs join automatically. Backfill existing results with `library.share_index.ocr_queue.enroll(db, rowid)` for a canary or `enroll(db)` for the current reader in an operator-controlled private transaction. Check active access, matching plan and publication before enrollment. The scheduler prioritizes listings and native work. It reopens one authorized reference per digest, checks size, modification time and content, and waits for the release acknowledgement. A protected child renders at most four candidate pages or 32 inspected pages per pass. Mixed-page masks retain visible image regions. Raster screening is heuristic, not proof of blankness. A page containing a figure may go through layout detection; image-block OCR, chart and seal recognition are disabled. Only the visible raster goes to the server-selected layout endpoint; no path, credentials or PDF. Never forward OCR data to a model or store raw images.
+
+The private database checkpoints accepted pages. Text and FTS switch together when the whole document finishes. An interrupted in-flight page can be retried. Monitor `parsing.ocr.counts`: `enriched` added text, `checked` retained text, `no_text` found no searchable text, `reused` retained verified prior coverage. Review errors separately. `layout_pages` counts accepted responses, not transport attempts. Test the owner search with a share-only scan and compare its physical page to the original; do not infer table accuracy from a hit. Pause or revoke through the existing owner controls. Removing the flags stops new OCR; existing derived hits remain in the private catalogue.
+
+The catalogue and the API relay each allow at most two private OCR requests in flight. A render pass can still supply four candidate pages. Only raster requests use a slot. The catalogue commits results in physical page order, so a later response cannot move the checkpoint past a failed page. After interruption, a page that returned but was not committed can be requested again. Check the API log for the private OCR peak and the owner status for accepted pages. This is separate from the number of DocReader workers.
+
+### Incremental scheduled listings for a large source
+
+In the existing private body plan, add `"incremental": true` to process one bounded slice every ten minutes. This is opt-in. The first saved run on an empty catalogue also uses a slice. Manual **Sync now** on a populated catalogue still requests the original full refresh and has the same 30-minute deadline. Scheduled slices resume from the private database after restart. They do not require a change in the broker, account or source.
+
+The root, project and selected business folder entries, plus directories with recent changes, get priority. Other due directories are interleaved to catch edits that do not update a parent timestamp. Quiet directories become due after a day. The interval is a scheduling target, not a freshness guarantee. A slice selects at most 2,048 directories and stops starting listings after 70 seconds or 16,384 accumulated entries. Only complete direct listings with an acknowledged release update their paths. Other directories retain their previous observations. When a directory disappears mid-read, its parent is scheduled for confirmation. An empty root cannot replace the current catalogue.
+
+The owner status endpoint reports `refresh.slices`, `refresh.unchecked` and `refresh.due`. The latest success time and change counts describe the last slice, not the entire tree. Content is identified by source digest, parser revision and format within this private store. Each visible path remains a separate job. Changes in previously inspected directories are interleaved with the initial backlog. The final reference removal deletes the shared text and its search entry.
+
+**Upgrade:** Opening an existing catalogue with body extraction enabled migrates its legacy path-based text and FTS records, even when incremental scheduling is disabled. Before deploying, pause and verify idle, preserve the matched code, private catalogue and recovery instructions, and rehearse on a private copy. The migration streams rows in one transaction, compares all legacy rows against jobs and checks the new FTS index before deleting the old rows. Inconsistent rows stop migration. Streaming avoids materializing a second copy of all text on a small temporary filesystem. The separate text-only service is unaffected.
+
+**Rollback:** Rolling back the code alone cannot reconstruct the per-path index. Pause sync, confirm that the broker has released the source, stop the indexer and back up the current private database. On a separate offline copy of that paused database, run `python tools/share_content_rollback.py /absolute/path/to/copy-directory` with the current release and its memory protections. The directory must contain a standalone `index.sqlite3`. The tool streams ready paths into the old index and checks the count and FTS before removing the shared text and scheduling tables. Validate jobs, paths, text and search with the previous release before installing the converted database and matching previous plan together. Preserve the current permissions and paused grant. Never restore a historical grant into an active scheduler.
+
+Run `python -m tools.catalogue_scale NEW_PRIVATE_DIRECTORY` to exercise 500,000 synthetic metadata records with real SQLite transactions, a reopen and a targeted delta. It does not measure SMB transfer or parsing throughput.
+
 ### Isolated single-file acceptance on a legacy host
 
 Keep the default host checks for the sample systemd units. On a legacy host, the
@@ -113,8 +170,9 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    is absent from the normal host/API mount namespaces. Do not perform a write
    probe on the real share.
 2. Submit the run through the configured owner-authenticated origin and close the browser. Verify
-   the row is searchable and only derived text, source metadata, and index
-   remain on persistent volumes. Check no original or password appears in
+   the row is searchable and the one-time run retains only derived text, source metadata and the index.
+   For a saved grant also verify the encrypted envelope, restart without opening a browser,
+   then pause, revoke and confirm no further connections occur. Check no original or plaintext password appears in
    service arguments, environment, diagnostics, caches, or swap. The socket
    protocol's `done` frame is sent only after successful unmount and removal of
    the mountpoint. An incomplete stream must not publish a new generation.
@@ -129,7 +187,7 @@ DNS name; the mount must still report the pinned peer and precise subtree.
    If effective SMB options, direct server access, mountinfo checks, or host
    policy fail, leave indexing disabled and report the failed precondition.
 
-To roll back, turn off `SHARE_INDEX_OWNER_ONLY`, stop the socket and any active
+To roll back, remove any saved authorization before disabling the feature. Then turn off `SHARE_INDEX_OWNER_ONLY`, stop the socket and any active
 broker instance, and restart the private API. This leaves ordinary uploads and
 their storage alone. Use Library's clear action while enabled to remove visible
 derived data, or handle the dedicated index store under the operator's backup

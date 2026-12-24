@@ -15,6 +15,7 @@ from library.document_revisions import _weknora_office_worker as worker
 from library.document_revisions import weknora_office as office
 from library.document_revisions.archive import RevisionArchive, sha256
 from library.document_revisions.models import DocumentRef
+from library.share_index.extract import ExtractError, extract
 
 
 def _png(image):
@@ -60,6 +61,11 @@ async def test_null_image_in_excluded_word_story_does_not_fail_body(tmp_path, mo
     data = _broken_image_edge(_save(doc), f'word/_rels/{side}1.xml.rels')
     with pytest.raises(KeyError, match='word/NULL'):
         Document(io.BytesIO(data))
+    text = await extract('fixture.docx', data, source_sync=True)
+    assert 'Searchable original paragraph' in text and 'Searchable table cell' in text
+    assert await extract('fixture.docx', data, source_sync=True, repair_only=True) == text
+    with pytest.raises(ExtractError, match='parse'):
+        await extract('fixture.docx', data)
 
     def parse_copy(copy, fmt, *_):
         with ZipFile(io.BytesIO(copy)) as package:
@@ -91,6 +97,44 @@ async def test_non_matching_docx_corruption_is_not_repaired(monkeypatch, missing
         data = _broken_image_edge(_save(doc), 'word/_rels/header1.xml.rels', b'media/unknown.png')
     with pytest.raises(KeyError, match='word/(NULL|media/unknown.png)'):
         await _run_parser(data, run_worker=lambda *_: pytest.fail('Broken input was accepted'), monkeypatch=monkeypatch)
+    with pytest.raises(ExtractError, match='parse'):
+        await extract('fixture.docx', data, source_sync=True)
+    with pytest.raises(ExtractError, match='not_applicable'):
+        await extract('fixture.docx', data, source_sync=True, repair_only=True)
+
+
+async def test_legacy_word_retry_verifies_digest_and_never_replaces_other_results(tmp_path, monkeypatch):
+    from library.source_catalog import sync
+    from library.source_catalog.manifest import Inventory
+
+    doc = Document()
+    doc.add_paragraph('Verified first paragraph')
+    doc.sections[0].header.paragraphs[0].add_run().add_picture(io.BytesIO(_png(Image.new('RGB', (8, 8), 'red'))))
+    data = _broken_image_edge(_save(doc), 'word/_rels/header1.xml.rels')
+    root = tmp_path / 'source'
+    folder = root / 'project'
+    folder.mkdir(parents=True)
+    (folder / 'recover.docx').write_bytes(data)
+    (folder / 'changed.docx').write_bytes(data)
+    worker = sync.SourceSync(Inventory(root, tmp_path / 'state'), 'project')
+    async def legacy(path, data, **kwargs):
+        return await extract(path, data)
+    with monkeypatch.context() as previous:
+        previous.setattr(sync, 'DOCREADER_REVISION', 2)
+        previous.setattr(sync, 'extract', legacy)
+        worker.refresh(day='01', owner='legacy')
+        assert await worker.derive_one() == await worker.derive_one() == 'parse'
+    original_read = worker.inv.read
+    def changed(item, limit):
+        result = original_read(item, limit)
+        return result if item.path.endswith('recover.docx') else result[:-1] + b'x'
+    monkeypatch.setattr(worker.inv, 'read', changed)
+    assert await worker.retry_word_images() == {'candidates': 2, 'changed': 1, 'ready': 1}
+    assert await worker.retry_word_images() == {'candidates': 1, 'changed': 1}
+    assert worker.find('Verified first paragraph') == ['project/recover.docx']
+    with worker.inv.connection() as db:
+        assert sorted(tuple(r) for r in db.execute('SELECT parser,status FROM source_revision')) == [
+            (2, 'parse'), (2, 'parse'), (sync.DOCREADER_REVISION, 'ready')]
 
 
 async def test_worker_compacts_exact_word_media_roundtrip_without_raising_output_limit(tmp_path, monkeypatch):

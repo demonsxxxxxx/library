@@ -359,6 +359,11 @@ async def has_inflight_for_kind(db: AsyncSession, kind: str) -> bool:
     return row is not None
 
 
+async def latest_scheduled_start(db: AsyncSession, kind: str) -> datetime | None:
+    """Include failed starts so an unavailable source does not cause a tight loop."""
+    return await db.scalar(select(func.max(Task.started_at)).where(Task.kind == kind))
+
+
 async def last_done_at_for_kind(
     db: AsyncSession, kind: str,
 ) -> datetime | None:

@@ -117,14 +117,14 @@ class Original:
         return value
 
     def word(self, data):
-        from library.pipelines.docx import _embedded_image_rids
-
         doc = Document(io.BytesIO(data))
         paragraphs = doc.paragraphs
         paragraph_ids = {para._p: i for i, para in enumerate(paragraphs, 1)}
         if self.locate_textboxes:
             self._word_textboxes(doc.element.body)
         def pictures(el, loc):
+            from library.pipelines.docx import _embedded_image_rids
+
             for rid in _embedded_image_rids(el):
                 part = doc.part.related_parts.get(rid)
                 if part is not None:

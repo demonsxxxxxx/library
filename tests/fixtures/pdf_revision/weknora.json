@@ -1,6 +1,6 @@
 {
   "source_sha256": "442a8dce1a56bdddad7de294b1b57648d0b73be1507361e9e10d14478c20ba5e",
-  "parser_commit": "7d064bc3a259f87634840199f565ec4dd644ba1e",
+  "parser_commit": "71c32af9273482e0dad013d0e3bea2f4d719516c",
   "runtime_versions": {
     "pypdfium2": "5.15.2",
     "Pillow": "13.0.0",

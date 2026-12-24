@@ -142,14 +142,14 @@ def _jpeg(encoded: str | None) -> bytes | None:
     return data
 
 
-def project_pages(result: WExport, *, source_sha256: str) -> tuple[WPage, ...]:
+def project_pages(result: WExport, *, source_sha256: str, page_limit: int = MAX_PDF_PAGES) -> tuple[WPage, ...]:
     """Use W physical page anchors, not phrase matching or the image label alone."""
     if result.source_sha256 != source_sha256 or result.parser_commit != WEKNORA_COMMIT:
         raise ValueError("docreader output belongs to a different source or parser revision")
     doc = result.document
     meta = doc.metadata
     total = len(result.has_native_text)
-    if not 1 <= total <= MAX_PDF_PAGES or total != meta.page_count:
+    if not 1 <= total <= page_limit or total != meta.page_count:
         raise ValueError("docreader page count disagrees with the PDF")
     tags = meta.image_source_types
     if doc.images.keys() - tags.keys():

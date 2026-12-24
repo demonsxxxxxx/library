@@ -7,7 +7,7 @@ from docx import Document
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from library.share_index.extract import PARSER_REVISION, ExtractError, extract
+from library.share_index.extract import DOCREADER_REVISION, ExtractError, extract
 
 
 def _add_text_page(writer: PdfWriter, text: str) -> None:
@@ -58,7 +58,7 @@ async def test_mixed_pdf_keeps_text_and_reports_each_page_gap():
     text = await extract("mixed.pdf", _pdf_bytes(writer))
 
     assert isinstance(text, str)
-    assert PARSER_REVISION == 2
+    assert DOCREADER_REVISION > 3  # Never reuse the old text-only output.
     assert "[Page 1]\nfirst page searchable text" in text
     assert "[Page 2]\n[Warning: text extraction failed]" in text
     assert "[Page 3]\n[Warning: no extractable text]" in text
@@ -80,6 +80,38 @@ async def test_pdf_with_only_page_extraction_failures_keeps_parse_error():
 
     with pytest.raises(ExtractError, match="parse"):
         await extract("broken-page.pdf", _pdf_bytes(writer))
+
+
+@pytest.mark.parametrize("password", ["", "fixture"])
+async def test_encrypted_trailer_stops_before_optional_provider(monkeypatch, password):
+    from pypdf import PdfReader
+
+    from library.document_revisions.encrypted_input import EncryptedDocument, reject_encrypted_input
+    from library.share_index.docreader import _project
+
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    writer.encrypt(password)
+    data = _pdf_bytes(writer)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Encrypted contents must never reach the provider")
+
+    monkeypatch.setattr(PdfReader, "_handle_encryption", unexpected)
+    with pytest.raises(EncryptedDocument):
+        reject_encrypted_input(data, "pdf")
+    with pytest.raises(EncryptedDocument):
+        _project(None, ".pdf", data, pdf_profile=True)
+    with pytest.raises(ExtractError, match="encrypted"):
+        await extract("encrypted.pdf", data, source_sync=True)
+    with pytest.raises(ExtractError, match="parse"):
+        await extract("encrypted.pdf", data)
+
+
+async def test_marker_in_normal_text_does_not_count_as_an_encrypted_trailer():
+    writer = PdfWriter()
+    _add_text_page(writer, "a reference to /Encrypt")
+    assert "/Encrypt" in await extract("plain.pdf", _pdf_bytes(writer), source_sync=True)
 
 
 async def test_legacy_docx_extraction_is_unchanged():

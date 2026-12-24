@@ -20,14 +20,16 @@ from library.config import get_settings
 
 from ._weknora_worker import MAX_PDF_BYTES
 from .archive import ASSET_SCHEME
-from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, LayoutPage, Region, under_figure
+from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, LayoutPage, Region, caption_pairs, table_group
 from .models import NormalizedBox
 from .pdf_blank import verified_blank_pages
 from .table_data import Cell, TableGrid
-from .weknora import WPage, recover_native_pages, usable_page_text
+from .weknora import WImage, WPage, recover_native_pages, usable_page_text
 
 BACKEND = "paddle-layout-v1"
-PAGE_SELECTION = "missing-usable-page-text-v2"
+PAGE_SELECTION = "missing-usable-page-text-v3"
+_FOLIO = re.compile(r"(?:第\s*|page\s*)?(\d+)\s*(?:页|(?:/|of)\s*\d+)?", re.I)
+_CENTERED = re.compile(r'(?m)^[ \t]*<div style="text-align: center;">([^<>\r\n]*)</div>[ \t]*(?=\r?$)')
 _BATCH_PAGES = 4
 _MAX_REPLY_BYTES = 32 * 1024 * 1024
 _MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -87,13 +89,23 @@ def reuse_layout_without_markdown(page: OcrPage) -> tuple[str, bool]:
     return "\n\n".join(snippets), incomplete
 
 
-def candidate_pages(pages: Sequence[WPage], *, recovered: dict[int, str]) -> tuple[int, ...]:
-    # A native layer is not sufficient when neither extractor produces usable text.
-    return tuple(
-        p.number for p in pages
-        if p.number not in recovered
-        and not any(isinstance(part, str) and usable_page_text(part) for part in p.parts)
-    )
+def candidate_pages(
+    pages: Sequence[WPage], *, recovered: dict[int, str], page_offset: int = 0,
+) -> tuple[int, ...]:
+    selected = []
+    for page in pages:
+        text = recovered.get(page.number) or "\n".join(
+            part for part in page.parts if isinstance(part, str) and usable_page_text(part)
+        )
+        # A printed page number on a full scan is not a transcript. Do not use
+        # a length threshold: even short native labels can be meaningful.
+        folio = _FOLIO.fullmatch(text.strip())
+        if not text or (
+            folio and folio[1].lstrip("0") == str(page_offset + page.number)
+            and any(isinstance(part, WImage) and part.scanned for part in page.parts)
+        ):
+            selected.append(page.number)
+    return tuple(selected)
 
 
 class PdfRootUnreadable(PdfReadError):
@@ -205,13 +217,43 @@ def _image(value: str) -> bytes:
         return converted.getvalue()
 
 
+def scan_table_figure(report: OcrPage, scan: WImage) -> OcrFigure | None:
+    """Use one crop of the original scan for a caption shared by adjacent grids."""
+    if not scan.scanned or not scan.jpeg or not report.layout or report.figures:
+        return None
+    group = table_group(report.layout.regions)
+    if group is None:
+        return None
+    rect, caption = group
+    label = caption.text.strip()
+    start = report.text.find(label)
+    if start < 0 or report.text.count(label) != 1:
+        return None
+    before = report.text[:start].rstrip()
+    end = start + len(label)
+    if (report.text[:start].rsplit("\n", 1)[-1].strip()
+            or not before.endswith("</table>") or before.count("</table>") < 2
+            or report.text[end:].split("\n", 1)[0].strip()):
+        return None
+    # The verified WeKnora scan and Paddle's boxes share the physical page axes.
+    # The crop is evidence only; it is never sent for another OCR pass.
+    with Image.open(io.BytesIO(scan.jpeg), formats=["JPEG"]) as source:
+        bounds = tuple(round(v * side) for v, side in zip(rect, source.size * 2))
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            return None
+        out = io.BytesIO()
+        with source.crop(bounds) as crop:
+            crop.convert("RGB").save(out, "JPEG", quality=92)
+    return OcrFigure(out.getvalue(), rect, caption.bbox, start, end)
+
+
 def _figures(raw, text, regions, images, width, height) -> tuple[OcrFigure, ...]:
     """Cross-check crop keys, exact transcript spans and unambiguous layout pairs."""
     links = {}
     for link in _IMAGE_TARGET.finditer(raw):
         links.setdefault(link[1] or link[2], []).append(link.end())
     figure_regions = [r for r in regions if r.kind in FIGURE_REGION_KINDS and r.bbox is not None]
-    captions = [r for r in regions if r.kind in CAPTION_REGION_KINDS and r.bbox is not None and r.text.strip()]
+    pairs = caption_pairs(regions)
     lines = {}
     offset = 0
     for line in text.splitlines(keepends=True):
@@ -220,7 +262,7 @@ def _figures(raw, text, regions, images, width, height) -> tuple[OcrFigure, ...]
             start = offset + len(line) - len(line.lstrip())
             lines.setdefault(label, []).append((start, start + len(label)))
         offset += len(line)
-    caption_counts = Counter(c.text.strip() for c in captions)
+    caption_counts = Counter(c.text.strip() for c in regions if c.is_caption())
     result = []
     for key, image in images.items():
         match = _CROP_KEY.fullmatch(key) if isinstance(key, str) else None
@@ -229,13 +271,11 @@ def _figures(raw, text, regions, images, width, height) -> tuple[OcrFigure, ...]
         rect = _box([int(v) for v in match.groups()[1:]], width, height)
         if rect is None or sum(r.kind == match[1] and r.bbox == rect for r in figure_regions) != 1:
             continue
-        candidates = [c for c in captions if under_figure(rect, c.bbox)]
-        if len(candidates) != 1:
+        cap = pairs.get(rect)
+        if cap is None:
             continue
-        cap = candidates[0]
         label = cap.text.strip()
-        if (sum(under_figure(r.bbox, cap.bbox) for r in figure_regions) != 1
-                or caption_counts[label] != 1 or len(spans := lines.get(label, [])) != 1):
+        if caption_counts[label] != 1 or len(spans := lines.get(label, [])) != 1:
             continue
         start, end = spans[0]
         # Require the Markdown to name the exact crop next to this caption too.
@@ -254,7 +294,6 @@ def _page(result: dict, physical: int) -> OcrPage:
     if (not isinstance(raw, str) or len(raw) > _MAX_MARKDOWN or "\x00" in raw
             or ASSET_SCHEME in raw.lower()):
         raise ValueError("invalid OCR Markdown")
-    text = _EMPTY_IMAGE_DIV.sub("", _IMAGE_LINKS.sub("", raw)).strip()
     warnings = []
     layout = result.get("prunedResult") or {}
     width, height = layout.get("width"), layout.get("height")
@@ -279,6 +318,12 @@ def _page(result: dict, physical: int) -> OcrPage:
                     warnings.append("paddle_ocr_table_grid_needs_review")
             box = _box(block.get("block_bbox"), width, height)
             regions.append(Region(kind=kind, bbox=box, text=content, caption="", grid=grid))
+    # Strip Paddle's centering wrapper only from standalone, confirmed caption
+    # lines. Use the same transcript for adjacency checks and source offsets.
+    captions = {r.text.strip() for r in regions if r.is_caption()}
+    if captions:
+        raw = _CENTERED.sub(lambda m: m[1] if m[1].strip() in captions else m[0], raw)
+    text = _EMPTY_IMAGE_DIV.sub("", _IMAGE_LINKS.sub("", raw)).strip()
     images = {}
     incoming = md.get("images") or {}
     if not isinstance(incoming, dict) or len(incoming) > _MAX_IMAGES:
@@ -301,6 +346,7 @@ def _page(result: dict, physical: int) -> OcrPage:
 
 async def _request(
     client: httpx.AsyncClient, data: bytes, pages: tuple[int, ...], *, endpoint: str | None = None,
+    private_raster: bool = False,
 ) -> dict[int, OcrPage]:
     if endpoint is None:
         endpoint = get_settings().pdf_revision_paddle_ocr_endpoint.strip()
@@ -310,6 +356,11 @@ async def _request(
         return {n: OcrPage(warnings=("paddle_ocr_slice_too_large",)) for n in pages}
     payload = {"file": base64.b64encode(data).decode("ascii"), "fileType": 0,
                "visualize": False, "restructurePages": False}
+    if private_raster:
+        if len(pages) != 1:
+            raise ValueError("Expected one selected raster")
+        payload.update(fileType=1, useLayoutDetection=True, useOcrForImageBlock=False,
+                       useChartRecognition=False, useSealRecognition=False)
     try:
         async with asyncio.timeout(100), client.stream("POST", endpoint, json=payload) as response:
             response.raise_for_status()
@@ -323,7 +374,8 @@ async def _request(
             return {n: OcrPage(warnings=("paddle_ocr_service_rejected",)) for n in pages}
         result = reply["result"]
         outputs = result["layoutParsingResults"]
-        total = result["dataInfo"]["numPages"]
+        info = result["dataInfo"]
+        total = 1 if private_raster and info.get("width") and info.get("height") else info["numPages"]
         if type(total) is not int or total != len(pages) or not isinstance(outputs, list) or len(outputs) != total:
             return {n: OcrPage(warnings=("paddle_ocr_page_count_mismatch",)) for n in pages}
         reports = {}
@@ -344,10 +396,10 @@ async def _request(
 
 async def recognize_pages(
     pdf: bytes, pages: Sequence[WPage], *, before_send: Callable[[], Awaitable[None]],
-    endpoint: str | None = None,
+    endpoint: str | None = None, page_offset: int = 0,
 ) -> dict[int, OcrPage]:
     recovered = await asyncio.to_thread(recover_native_pages, pdf, tuple(pages))
-    selected = candidate_pages(pages, recovered=recovered)
+    selected = candidate_pages(pages, recovered=recovered, page_offset=page_offset)
     if selected:
         blank = await asyncio.to_thread(verified_blank_pages, pdf, pages)
         selected = tuple(n for n in selected if n not in blank)

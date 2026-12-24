@@ -1,0 +1,465 @@
+"""Bounded derived-only work on a published private catalogue. No mirror or agent writes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+
+from library.document_revisions._weknora_worker import WEKNORA_COMMIT
+
+from .connector import BodyScope, CatalogueSession, ConnectorError, valid_path
+from .content import initialize_content
+from .extract import DOCREADER_REVISION, MAX_TEXT_BYTES, ExtractError, extract
+
+
+@dataclass(frozen=True)
+class Plan:
+    scope: BodyScope
+    project: str | None = None
+    workers: int = 1
+    incremental: bool = False
+
+    def __post_init__(self):
+        if type(self.incremental) is not bool:
+            raise ValueError("Invalid incremental mode")
+        if type(self.workers) is not int or not 1 <= self.workers <= 4:
+            raise ValueError("Invalid extraction parallelism")
+
+    @classmethod
+    def read(cls, filename: str):
+        raw = json.loads(Path(filename).read_text(encoding="utf-8"))
+        scope = BodyScope(raw["root"], tuple(raw["branches"]))
+        project = raw["project"]
+        if project is not None and (not valid_path(project) or "/" in project):
+            raise ValueError("Invalid project selector")
+        return cls(scope, project, raw.get("workers", 1), raw.get("incremental", False))
+
+    def accepts(self, path, size):
+        return self.scope.accepts(path, size) and (
+            self.project is None or path.startswith(self.scope.root + "/" + self.project + "/")
+        )
+
+    @property
+    def key(self):
+        return json.dumps(
+            [
+                self.scope.root,
+                self.scope.branches,
+                self.project,
+                WEKNORA_COMMIT,
+                DOCREADER_REVISION,
+            ]
+        )
+
+
+class BodyQueue:
+    def __init__(self, store, plan):
+        self.store = store
+        self.plan = plan
+        self.ocr = None
+        self.active = 0
+        self.peak = 0
+        self.batches = 0
+        self.during_scan = 0
+        self.processed = 0
+        self.read_bytes = 0
+        self.read_seconds = 0.0
+        self.started = time.monotonic()
+        with self.store._transaction() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS body_plan(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    generation TEXT, policy TEXT, updated REAL, error TEXT);
+                INSERT OR IGNORE INTO body_plan(singleton) VALUES(1);
+                CREATE TABLE IF NOT EXISTS body_job(path TEXT PRIMARY KEY, size INTEGER NOT NULL,
+                    modified TEXT NOT NULL, parser INTEGER NOT NULL, status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, digest TEXT, reused INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS body_pending ON body_job(status,attempts);
+                CREATE INDEX IF NOT EXISTS body_digest ON body_job(digest, parser);
+            """)
+            initialize_content(db)
+            if os.getenv('LIBRARY_PRIVATE_OCR_QUEUE') == '1':
+                from .ocr_queue import Completion, initialize
+
+                initialize(db)
+                self.ocr = Completion(self)
+            # Fresh edits in an already inspected directory should not wait for
+            # the initial backlog. Keep this hint separate from extraction attempts.
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS body_edits(path TEXT PRIMARY KEY);
+                CREATE TRIGGER IF NOT EXISTS edit_done AFTER UPDATE OF status ON body_job
+                WHEN new.status!='pending' BEGIN
+                    DELETE FROM body_edits WHERE path=new.path;
+                END;
+                CREATE TRIGGER IF NOT EXISTS edit_removed AFTER DELETE ON body_job BEGIN
+                    DELETE FROM body_edits WHERE path=old.path;
+                END;
+            """)
+
+    @staticmethod
+    def clear(db):
+        db.execute("DELETE FROM documents")
+        db.execute("DELETE FROM body_job")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='body_content'").fetchone():
+            db.execute("DELETE FROM body_content")
+        db.execute("UPDATE body_plan SET generation=NULL,policy=NULL,updated=NULL,error=NULL")
+
+    def reconcile(self, scan_id=None):
+        with self.store._transaction() as db:
+            # A full scope can have more path metadata than the private tmpfs holds.
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT b.published,p.generation,p.policy FROM binding b, body_plan p,state s
+                WHERE b.root=? AND s.source=? AND b.published IS NOT NULL
+                AND ((? IS NULL AND s.phase='succeeded') OR (s.phase='scanning' AND s.run_id=?))""",
+                ("broker:" + self.store.source, self.store.source, scan_id, scan_id),
+            ).fetchone()
+            if not row:
+                return None
+            gen, old, policy = row
+            if old != gen or policy != self.plan.key:
+                if scan_id is not None:
+                    return None
+                self.plan_jobs(db, gen)
+            return gen
+
+    def plan_jobs(self, db, gen):
+        # Reconcile against the complete generation even after a missed cycle. Only
+        # metadata is read here. Keep unchanged successful rows and their FTS entries.
+        root = self.plan.scope.root
+        if self.plan.project:
+            root += "/" + self.plan.project
+        db.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS eligible(path TEXT PRIMARY KEY,size INTEGER,modified TEXT,parser INTEGER) WITHOUT ROWID"
+        )
+        db.execute("DELETE FROM eligible")
+        rows = db.execute(
+            """SELECT path,size,modified FROM items WHERE generation=? AND directory=0
+                         AND path>=? AND path<?""",
+            (gen, root + "/", root + "0"),
+        )
+        db.executemany(
+            "INSERT INTO eligible VALUES(?,?,?,?)",
+            ((path, n, m, DOCREADER_REVISION) for path, n, m in rows if self.plan.accepts(path, n)),
+        )
+        db.execute("""DELETE FROM body_job WHERE NOT EXISTS (SELECT 1 FROM eligible e
+            WHERE e.path=body_job.path AND e.size=body_job.size AND e.modified=body_job.modified)""")
+        # Switch only work that has not run. Retain completed historical rows for
+        # explicit migration, never use their text as DocReader evidence.
+        db.execute(
+            """UPDATE body_job SET parser=?, attempts=0, digest=NULL, reused=0
+            WHERE status='pending' AND parser!=?""",
+            (DOCREADER_REVISION, DOCREADER_REVISION),
+        )
+        db.execute("""INSERT OR IGNORE INTO body_job(path,size,modified,parser,status)
+                    SELECT path,size,modified,parser,'pending' FROM eligible""")
+        db.execute(
+            "UPDATE body_job SET status='pending' WHERE status IN ('unavailable','parse') AND attempts<2 AND parser=?",
+            (DOCREADER_REVISION,),
+        )
+        db.execute(
+            "UPDATE body_plan SET generation=?,policy=?,updated=?,error=NULL",
+            (gen, self.plan.key, time.time()),
+        )
+
+    def apply_changes(self, db, generation):
+        """Apply a confirmed slice in the same transaction as its source changes."""
+        if not db.execute(
+            "SELECT 1 FROM body_plan WHERE generation=? AND policy=?", (generation, self.plan.key)
+        ).fetchone():
+            self.plan_jobs(db, generation)
+            return
+        db.execute("DELETE FROM body_job WHERE path IN (SELECT path FROM changes)")
+        changed = db.execute(
+            """SELECT i.path,i.size,i.modified FROM changes c CROSS JOIN items i
+            WHERE i.generation=? AND i.path=c.path AND i.directory=0""",
+            (generation,),
+        )
+        db.executemany(
+            "INSERT INTO body_job(path,size,modified,parser,status) VALUES(?,?,?,?,'pending')",
+            (
+                (path, size, stamp, DOCREADER_REVISION)
+                for path, size, stamp in changed
+                if self.plan.accepts(path, size)
+            ),
+        )
+        db.execute(
+            """UPDATE body_job SET status='pending' WHERE status IN ('unavailable','parse')
+            AND attempts<2 AND parser=? AND path IN (SELECT path FROM verified_files)""",
+            (DOCREADER_REVISION,),
+        )
+        db.execute("""INSERT OR IGNORE INTO body_edits(path)
+            SELECT c.path FROM changes c CROSS JOIN verified_files f CROSS JOIN body_job j
+            WHERE f.path=c.path AND f.known_parent AND j.path=c.path AND j.status='pending'""")
+
+    def status(self):
+        with self.store._transaction() as db:
+            result = dict(db.execute("SELECT updated,error FROM body_plan").fetchone())
+            result["counts"] = dict(
+                db.execute(
+                    """SELECT CASE WHEN parser!=? AND status!='pending' THEN 'legacy'
+                    ELSE status END AS kind,count(*) FROM body_job GROUP BY kind""",
+                    (DOCREADER_REVISION,),
+                )
+            )
+            result["unique_texts"] = db.execute(
+                "SELECT count(*) FROM body_content WHERE parser=?", (DOCREADER_REVISION,)
+            ).fetchone()[0]
+            result["pending_edits"] = db.execute("SELECT count(*) FROM body_edits").fetchone()[0]
+            result["reused"] = db.execute(
+                "SELECT coalesce(sum(reused),0) FROM body_job WHERE parser=?", (DOCREADER_REVISION,)
+            ).fetchone()[0]
+            result["stage"] = "pilot" if self.plan.project else "full"
+            if self.ocr:
+                from .ocr_queue import status
+
+                result['ocr'] = dict(status(db), active=self.ocr.active, error=self.ocr.error)
+            result["runtime"] = dict(
+                workers=self.plan.workers,
+                active=self.active,
+                peak=self.peak,
+                batches=self.batches,
+                processed=self.processed,
+                during_scan=self.during_scan,
+                seconds=round(time.monotonic() - self.started, 1),
+                read_bytes=self.read_bytes,
+                read_seconds=round(self.read_seconds, 2),
+            )
+            return result
+
+    def fail(self, code):
+        with self.store._transaction() as db:
+            db.execute("UPDATE body_plan SET error=?", (code,))
+
+    def batch(self, scan_id=None):
+        generation = self.reconcile(scan_id)
+        if not generation:
+            return None
+        with self.store._transaction() as db:
+            rows = db.execute(
+                "SELECT path,size,modified FROM body_job WHERE status='pending' AND attempts=0 ORDER BY rowid LIMIT 96"
+            ).fetchall()
+            if self.plan.incremental and rows:
+                edits = db.execute("""SELECT j.path,j.size,j.modified FROM body_edits e
+                    CROSS JOIN body_job j WHERE j.path=e.path AND j.status='pending' AND j.attempts=0
+                    ORDER BY e.rowid LIMIT 48""").fetchall()
+                if edits:
+                    # Alternate so even a short batch advances both queues.
+                    ordered = {}
+                    for i, row in enumerate(rows):
+                        if i < len(edits):
+                            ordered[edits[i][0]] = edits[i]
+                        ordered[row[0]] = row
+                    rows = list(ordered.values())[:96]
+            if not rows and scan_id is None:
+                # Keep retries separate so two 1 GiB workers fit under the
+                # private service's 3 GiB cap. Never wait for a second wave.
+                rows = db.execute(
+                    "SELECT path,size,modified FROM body_job WHERE status='pending' "
+                    "AND attempts>0 ORDER BY attempts,rowid LIMIT ?", (min(self.plan.workers, 2),)
+                ).fetchall()
+        if not rows:
+            return None
+        return generation, rows
+
+    def cached(self, key):
+        digest, parser, suffix = key
+        with self.store._transaction() as db:
+            row = db.execute(
+                """SELECT j.status,d.text FROM body_job j LEFT JOIN body_content d
+                ON d.digest=j.digest AND d.parser=j.parser AND d.suffix=?
+                WHERE j.digest=? AND j.parser=? AND lower(substr(j.path,?))=?
+                AND j.status IN ('ready','no_text','encrypted','long') LIMIT 1""",
+                (suffix, digest, parser, -len(suffix), suffix),
+            ).fetchone()
+        if row and (row[0] != "ready" or row[1]):
+            return row[0], row[1] or ""
+        return None
+
+    async def _parse(self, slots, path, data, isolated_memory, *, recovery=False):
+        async with slots:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            try:
+                body = await extract(path, data, isolated_memory=isolated_memory, source_sync=True,
+                                     recovery=recovery)
+                return ("ready" if body else "no_text"), body
+            except ExtractError as exc:
+                return exc.code, ""
+            finally:
+                self.active -= 1
+
+    async def collect(
+        self,
+        session: CatalogueSession,
+        work,
+        deadline,
+        isolated_memory,
+        released: asyncio.Event | None = None,
+    ):
+        """One ordered wire reader feeds a bounded set of isolated parser processes."""
+        generation, rows = work
+        recovery = False
+        if isolated_memory and released is None and 0 < len(rows) <= min(self.plan.workers, 2):
+            with self.store._transaction() as db:
+                recovery = all(db.execute(
+                    "SELECT 1 FROM body_job WHERE path=? AND size=? AND modified=? "
+                    "AND status='pending' AND attempts>0 AND parser=?",
+                    (path, size, stamp, DOCREADER_REVISION),
+                ).fetchone() for path, size, stamp in rows)
+        slots = asyncio.Semaphore(min(2, self.plan.workers) if recovery else self.plan.workers)
+        tasks = {}
+        sources = []
+        read_bytes = 0
+        read_seconds = 0.0
+        derived = 0
+        sizes = {}
+        # During a listing, prefetch only a short slice and return the broker to
+        # enumeration. Bound the tail to three worker waves during scans, one otherwise.
+        max_pending = self.plan.workers * (3 if released is not None else 1)
+        try:
+            for path, size, stamp in rows:
+                pending = [t for t in tasks.values() if not t.done()]
+                if len(pending) >= max_pending:
+                    if released is not None:
+                        break
+                    await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for k, task in tasks.items():
+                    if task.done() and k not in sizes:
+                        sizes[k] = len(task.result()[1].encode("utf8"))
+                reserved = sum(
+                    sizes.get(k, MAX_TEXT_BYTES) for _, _, _, k, _, c in sources if c is None
+                )
+                if derived + reserved >= 8 * 1024**2:
+                    break
+                if time.monotonic() >= deadline or (
+                    released is not None and read_bytes + size > 96 * 1024**2
+                ):
+                    break
+                if not self.plan.accepts(path, size):
+                    raise ConnectorError("source_read")
+                started = time.monotonic()
+                data = await session.read_selected(path, size, int(stamp))
+                read_seconds += time.monotonic() - started
+                if data is None:
+                    sources.append((path, size, stamp, None, False, ("unavailable", "")))
+                    continue
+                read_bytes += len(data)
+                digest = sha256(data).hexdigest()
+                key = (digest, DOCREADER_REVISION, PurePosixPath(path).suffix.lower())
+                cached = None if key in tasks else self.cached(key)
+                if cached:
+                    derived += len(cached[1].encode("utf8"))
+                reused = cached is not None or key in tasks
+                if not reused:
+                    tasks[key] = asyncio.create_task(
+                        self._parse(slots, path, data, isolated_memory, recovery=recovery)
+                    )
+                del data
+                sources.append((path, size, stamp, key, reused, cached))
+            # Release the mount as soon as all reads are acknowledged. Parsers
+            # can finish in memory while the next catalogue slice is running.
+            await session.finish()
+            if released is not None:
+                released.set()
+            if tasks:
+                await asyncio.gather(*tasks.values())
+            complete = []
+            for path, size, stamp, key, reused, cached in sources:
+                state, body = cached or tasks[key].result()
+                complete.append((path, size, stamp, key[0] if key else None, state, body, reused))
+            return generation, complete, read_bytes, read_seconds
+        finally:
+            for task in tasks.values():
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    def publish(self, result, scan_id=None):
+        generation, complete, read_bytes, read_seconds = result
+        with self.store._transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                """SELECT 1 FROM body_plan p,binding b,state s,saved_grant g
+                WHERE p.generation=b.published AND p.generation=? AND p.policy=? AND s.source=?
+                AND b.root=? AND g.state='active'
+                AND ((? IS NULL AND s.phase='succeeded') OR (s.phase='scanning' AND s.run_id=?))""",
+                (
+                    generation,
+                    self.plan.key,
+                    self.store.source,
+                    "broker:" + self.store.source,
+                    scan_id,
+                    scan_id,
+                ),
+            ).fetchone():
+                raise ConnectorError("interrupted")
+            for path, size, stamp, digest, status, body, reused in complete:
+                if not db.execute(
+                    """UPDATE body_job SET status=?,digest=?,reused=?,attempts=attempts+1
+                    WHERE status='pending' AND path=? AND size=? AND modified=? AND parser=?""",
+                    (status, digest, reused, path, size, stamp, DOCREADER_REVISION),
+                ).rowcount:
+                    raise ConnectorError("interrupted")
+                if status == "ready":
+                    db.execute(
+                        """INSERT INTO body_content(digest,parser,suffix,text) VALUES (?,?,?,?)
+                        ON CONFLICT(digest,parser,suffix) DO NOTHING""",
+                        (digest, DOCREADER_REVISION, PurePosixPath(path).suffix.lower(), body),
+                    )
+                if self.ocr and status in ('no_text', 'ready') and path.lower().endswith('.pdf'):
+                    db.execute('INSERT OR IGNORE INTO body_ocr(digest,parser) VALUES(?,?)',
+                               (digest, DOCREADER_REVISION))
+            db.execute("UPDATE body_plan SET error=NULL,updated=?", (time.time(),))
+        self.batches += 1
+        self.processed += len(complete)
+        if scan_id is not None:
+            self.during_scan += len(complete)
+        self.read_bytes += read_bytes
+        self.read_seconds += read_seconds
+
+    def matches(self, query):
+        # Return locations only. Never expose private text via the catalogue preview API.
+        path_filter, _, query = query.rpartition("::")
+        query = query.strip()
+        if len(query) < 3:
+            return []
+        phrase = 'text : "' + query.replace('"', '""') + '"'
+        with self.store._transaction() as db:
+            rows = db.execute(
+                """SELECT j.path,d.id FROM content_fts JOIN body_content d ON d.id=content_fts.rowid
+                JOIN body_job j ON j.digest=d.digest AND j.parser=d.parser AND j.status='ready'
+                    AND lower(substr(j.path,-length(d.suffix)))=d.suffix
+                JOIN binding b ON b.root=? JOIN body_plan p ON p.generation=b.published AND p.policy=?
+                JOIN items i ON i.generation=b.published AND i.path=j.path AND i.size=j.size AND i.modified=j.modified
+                JOIN saved_grant g ON g.state='active' WHERE j.parser=? AND content_fts MATCH ?
+                AND instr(lower(j.path),lower(?)) ORDER BY rank, j.path LIMIT 25""",
+                (
+                    "broker:" + self.store.source,
+                    self.plan.key,
+                    DOCREADER_REVISION,
+                    phrase,
+                    path_filter.strip(),
+                ),
+            ).fetchall()
+            locations = {}
+            if self.ocr:
+                from .ocr_queue import pages
+
+                for path, key in rows:
+                    if key in locations or not path.lower().endswith('.pdf'):
+                        continue
+                    text = db.execute('SELECT text FROM body_content WHERE id=?', (key,)).fetchone()[0]
+                    try:
+                        found = [str(n) for n, value in pages(text).items() if query.casefold() in value.casefold()]
+                    except ExtractError:
+                        continue
+                    if found:
+                        locations[key] = '正文匹配 · 第 ' + '、'.join(found[:6]) + ' 页'
+        return [dict(id=p, path=p, excerpt=locations.get(key,'正文匹配')) for p,key in rows]
