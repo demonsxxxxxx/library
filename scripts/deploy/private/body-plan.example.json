@@ -1,0 +1,7 @@
+{
+  "root": "active",
+  "branches": ["data", "deliverables"],
+  "project": "Example",
+  "workers": 1,
+  "incremental": true
+}
