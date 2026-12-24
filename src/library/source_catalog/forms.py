@@ -12,8 +12,10 @@ from zipfile import ZipFile
 
 from lxml import etree
 
+from library.config import get_settings
+from library.document_revisions.encrypted_input import reject_encrypted_input
 from library.document_revisions.models import DocumentRef
-from library.document_revisions.native import parse_native
+from library.document_revisions.weknora_office import project_office
 from library.repositories.form_catalog import (
     Candidate, FolderNode, IncompleteCatalog, compact, draft_candidates, draft_role,
     match_scope, matches_project,
@@ -39,7 +41,7 @@ class Answer:
 
 
 def _has_edits(data: bytes) -> bool:
-    # Run only after the native adapter's size checks. Do not read comments,
+    # Run only after the Office package size checks. Do not read comments,
     # authors, values or any external XML resources for the review indicator.
     with ZipFile(BytesIO(data)) as archive:
         doc = etree.fromstring(archive.read("word/document.xml"), parser=etree.XMLParser(
@@ -52,7 +54,12 @@ def _has_edits(data: bytes) -> bool:
 def _verify(data: bytes, name: str, kind: str, digest: str, version: str):
     ref = DocumentRef(file_id=digest, entry_id=digest, sha256=digest)
     try:
-        body = parse_native(data, document=ref, filename=name, format="docx")
+        settings = get_settings()
+        reject_encrypted_input(data, "docx")
+        body, _, _ = project_office(
+            data, document=ref, filename=name, fmt="docx", max_input=_READ_LIMIT, private=True,
+            python=settings.pdf_revision_weknora_python, checkout=settings.pdf_revision_weknora_source,
+        )
         if not verify_title(body.separator.join(body.fragments), kind, version):
             return None
         return body, _has_edits(data)
@@ -179,6 +186,7 @@ class SourceSession:
                 lines.append(f"{title}：{_CHANGED}")
                 continue
             evidence = _verify(data, entry.name, kind, digest, version)
+            self.inventory.check_item(item)
             if not evidence:
                 lines.append(f"{title}：无法核实原件或标题，不能推荐旧版。")
                 continue

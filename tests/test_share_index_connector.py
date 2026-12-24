@@ -384,6 +384,37 @@ async def test_catalogue_metadata_and_unmount_receipt(monkeypatch):
                 await session.finish()
 
 
+async def test_scoped_reads_require_matching_metadata_and_receipt(monkeypatch):
+    ready = encode_header({"type": "ready", "version": 2, "source_id": "v1"})
+    file = {"type": "file", "path": "scope/a.pdf", "size": 3, "mtime_ns": 52}
+    missing = encode_header({"type": "unavailable", "path": "scope/b.pdf"})
+    done = encode_header({"type": "done", "entries": 2})
+    conn = BrokerConnector("/run/test.sock", "v1", catalogue=True)
+    _connect_fake(monkeypatch, ready + encode_header(file) + b"abc" + missing + done)
+    async with conn.connect("fixture", "test") as session:
+        assert await session.read_selected("scope/a.pdf", 3, 52) == b"abc"
+        assert await session.read_selected("scope/b.pdf", 1, 42) is None
+        await session.finish()
+    for change in ({"size": 2}, {"mtime_ns": 51}, {"path": "other.pdf"}):
+        _connect_fake(monkeypatch, ready + encode_header({**file, **change}) + b"abc" + done)
+        with pytest.raises(ConnectorError):
+            async with conn.connect("fixture", "test") as session:
+                await session.read_selected("scope/a.pdf", 3, 52)
+
+
+def test_catalogue_does_not_grant_body_access_by_default(broker, target, tmp_path):
+    pinned = replace(target, username="fake_user", catalogue=True)
+    with pytest.raises(ValueError):
+        replace(pinned, body_root="active", body_branch=("data",))
+    scope = connector.BodyScope("active", ("data",))
+    req = {"type": "read", "path": "active/Alpha/data/doc.pdf", "size": 1, "modified": 1}
+    with (tmp_path / "test").open("wb") as root:
+        with pytest.raises(ConnectorError):
+            broker._list_directories(FakeSocket(req), root.fileno())
+        with pytest.raises(ConnectorError):
+            broker._list_directories(FakeSocket({**req, "path": "active/Alpha/admin/doc.pdf"}), root.fileno(), scope)
+
+
 def test_catalogue_is_operator_pinned_and_does_not_accept_v1(broker, target, monkeypatch, tmp_path):
     monkeypatch.setattr(broker, "peer_uid", lambda _: target.client_uid)
     with pytest.raises(ValueError):

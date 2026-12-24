@@ -137,6 +137,9 @@ def _owner_binding(settings: Settings) -> tuple:
         settings.share_index_socket, settings.share_index_source_label,
         settings.share_index_isolated_memory, settings.share_index_key_file,
         settings.share_index_account, settings.share_index_origin, settings.share_index_catalogue,
+        settings.share_index_body_plan,
+        (settings.pdf_revision_weknora_python, settings.pdf_revision_weknora_source)
+        if settings.share_index_body_plan or not settings.share_index_catalogue else None,
     )
 
 
@@ -154,6 +157,9 @@ def _owner_service(settings: Settings) -> ShareIndexer:
         lease = None
         try:
             _check_secret_memory_policy()
+            if settings.share_index_body_plan or not settings.share_index_catalogue:
+                from library.share_index.extract import require_runtime
+                require_runtime(settings)
             directory = Path(settings.library_home) / "private-share-index"
             lease = _acquire_lease(directory)
             if settings.share_index_catalogue:
@@ -170,6 +176,11 @@ def _owner_service(settings: Settings) -> ShareIndexer:
                 )
             else:
                 store.pause_grant()
+            if settings.share_index_body_plan:
+                if not isinstance(store, CatalogueStore) or not grant or not settings.share_index_isolated_memory:
+                    raise ValueError('Selected reads require saved access and a protected catalogue')
+                from library.share_index.body import BodyQueue, Plan
+                store.bodies = BodyQueue(store, Plan.read(settings.share_index_body_plan))
             _service = ShareIndexer(
                 store, connector, settings.share_index_source_label,
                 isolated_memory=settings.share_index_isolated_memory, grant=grant, check_memory=_check_grant_policy,

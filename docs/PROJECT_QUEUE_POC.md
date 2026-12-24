@@ -38,7 +38,9 @@ For an existing owner-local worker catalogue, use its configured source, home an
 
     python -m library.source_catalog --source "$SOURCE_SYNC_ROOT" --state "$LIBRARY_HOME/source-catalogue" retry-word-images
 
-Only current v2 DOCX parse failures are eligible. The isolated reader checks each authorized original against the recorded digest and verifies a missing internal NULL image in a referenced, excluded header or footer. A matching recovery appends a v3 revision, leaving the old failure intact. A changed or inaccessible original, unrelated damage or concurrent generation change cannot publish a replacement. New source Word parses use v3. Successful v2 text remains reusable, including on daily digest checks. PDF and manual Share Search keep their existing revision.
+Only current v2 DOCX parse failures are eligible for this repair. The isolated reader checks each authorized original against the recorded digest and verifies a missing internal NULL image in a referenced, excluded header or footer. A matching recovery appends a [DocReader](WEKNORA_INGEST.md) revision, leaving the old failure intact. A changed or inaccessible original, unrelated damage or concurrent generation change cannot publish a replacement.
+
+New DOCX and PDF extractions use reader revision 4. The source queue keeps completed v2 and v3 results as history. It neither searches nor reuses them as current results. A parser change alone does not enqueue a full rebuild.
 
 ## Operating boundaries
 Keep the catalogue, derived body text, and task database outside the source and protected for the same operator. Do not expose them to chat or another user until per-user authorization and retention are designed. Do not point the experiment at the production upload vault, enable global vector recall, or modify the source share.

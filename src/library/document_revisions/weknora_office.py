@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
-from ._anydoc_worker import MAX_OUTPUT, check_package
+from ._anydoc_worker import MAX_INPUT, MAX_OUTPUT, check_package
 from ._weknora_office_worker import MAX_WORD_COPY
 from ._weknora_worker import WEKNORA_COMMIT
 from .anydoc_source import Original, norm
@@ -31,14 +31,16 @@ _IMG = re.compile(r"!\[[^\]\r\n]*\]\(([^\s)]+)(?:[ \t]+[^\r\n)]*)?\)")
 _CELL = re.compile(r"(?:^|,)([A-Z]{1,3}): ")
 
 
-def run_worker(data, fmt, python, checkout):
+def run_worker(data, fmt, python, checkout, private=False):
     if not python or not checkout:
         raise ValueError("WeKnora ingest requires PDF_REVISION_WEKNORA_PYTHON and PDF_REVISION_WEKNORA_SOURCE")
     env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}}
     worker = Path(__file__).with_name("_weknora_office_worker.py")
     # Keep the virtualenv's interpreter symlink so Python uses its pyvenv.cfg.
-    result = subprocess.run([os.path.abspath(python), "-I", "-B", str(worker), str(Path(checkout).resolve()), fmt],
-                            input=data, capture_output=True, timeout=120, env=env)
+    args = [os.path.abspath(python), "-I", "-B", str(worker), str(Path(checkout).resolve()), fmt]
+    if private:
+        args.append("--private")
+    result = subprocess.run(args, input=data, capture_output=True, timeout=120, env=env)
     if result.returncode or len(result.stdout) > MAX_OUTPUT:
         reason = result.stderr.decode("ascii", "ignore").strip()
         raise ValueError("docreader Office failed: " + (reason if re.fullmatch(r"[A-Za-z]{1,48}", reason) else "worker_error"))
@@ -177,24 +179,32 @@ def office_ocr_enabled(fmt, paddle):
     return fmt != "docx" and paddle
 
 
-async def parse_weknora_office(data, *, document, filename, fmt, python, checkout, before_send, paddle=True):
-    import asyncio
-
+def project_office(data, *, document, filename, fmt, python, checkout, max_input=MAX_INPUT, private=False):
+    """Produce verified native Office evidence without storage, OCR or model calls."""
     if sha256(data) != document.sha256:
         raise ValueError("mismatched Office original")
-    check_package(data, fmt)
+    check_package(data, fmt, max_input=max_input)
     parser_input, damaged_side_image_omitted = (
-        await asyncio.to_thread(word_without_headers_and_footers, data) if fmt == "docx" else (data, False)
+        word_without_headers_and_footers(data) if fmt == "docx" else (data, False)
     )
     if len(parser_input) > MAX_WORD_COPY:
         raise ValueError("repacked Word input exceeds worker limit")
     input_sha = document.sha256 if parser_input is data else sha256(parser_input)
-    out = await asyncio.to_thread(run_worker, parser_input, fmt, python, checkout)
-    result, warnings = await asyncio.to_thread(
-        _project, parser_input, document, filename, fmt, out, original_size=len(data), input_sha=input_sha,
+    out = run_worker(parser_input, fmt, python, checkout, private)
+    result, warnings = _project(
+        parser_input, document, filename, fmt, out, original_size=len(data), input_sha=input_sha,
     )
     if damaged_side_image_omitted:
         warnings.add(_WORD_EXCLUDED_MEDIA_MISSING)
+    return result, warnings, out.get("versions")
+
+
+async def parse_weknora_office(data, *, document, filename, fmt, python, checkout, before_send, paddle=True):
+    import asyncio
+
+    result, warnings, versions = await asyncio.to_thread(
+        project_office, data, document=document, filename=filename, fmt=fmt, python=python, checkout=checkout,
+    )
     if fmt == "docx":
         native = has_word_text(result)
     else:
@@ -232,7 +242,9 @@ async def parse_weknora_office(data, *, document, filename, fmt, python, checkou
             raise ValueError("docreader produced no readable Office text")
         warnings.add(XLSX_IMAGES_NO_TEXT)
     backend = BACKEND if use_paddle else None
-    config = [fmt, out["versions"], backend]
+    if not isinstance(versions, dict):
+        raise ValueError("missing docreader Office runtime versions")
+    config = [fmt, versions, backend]
     if XLSX_IMAGES_NO_TEXT in warnings:
         config.append("xlsx-images-metadata-summary-v1")
     if fmt == "docx":

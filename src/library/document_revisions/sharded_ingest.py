@@ -21,7 +21,7 @@ from library.tasks.ingest_guard import ingest_publication_fence
 
 from ._weknora_worker import MAX_PDF_BYTES, MAX_PDF_PAGES, WEKNORA_COMMIT
 from .archive import RevisionArchive, _archive_path, archive_status, sha256
-from .layout import Layout, LayoutPage
+from .layout import FIGURE_PROJECTION, Layout, LayoutPage
 from .models import (
     Asset, Coverage, DocumentRef, Manifest, PageCoverage, ParserStamp, PdfInput,
     RevisionRef, SourceMapRow, SourceVersion, TableRef,
@@ -196,7 +196,8 @@ async def prepare_shards(
                         raise ValueError("docreader page count disagrees with the original shard range")
                     ocr = None
                     if config["ocr_backend"]:
-                        ocr = await recognize_pages(data, pages, before_send=before_send, endpoint=endpoint)
+                        ocr = await recognize_pages(data, pages, before_send=before_send, endpoint=endpoint,
+                                                    page_offset=first - 1)
                         if any(_RETRYABLE_OCR.intersection(page.warnings) for page in ocr.values()):
                             raise ValueError(f"PaddleOCR temporarily failed in PDF pages {first}–{last}")
                     # Build the private revision outside the shared checkpoint. Only
@@ -205,7 +206,7 @@ async def prepare_shards(
                     scratch_archive = RevisionArchive(Path(work))
                     build = partial(
                         build_pdf_revision, data, document=doc, filename="slice.pdf", archive=scratch_archive,
-                        parser=lambda _, parsed=export: parsed, enabled=True, paddle_pages=ocr,
+                        parser=lambda _, parsed=export: parsed, enabled=True, paddle_pages=ocr, page_offset=first - 1,
                     )
                     ref = await _finish_private_work(build)
                     part = PdfPart(first, last, part_archive, ref)
@@ -292,7 +293,8 @@ def publish_shards(
         raise ValueError("shards do not cover the entire original PDF")
     body = "\n\n".join(fragments).encode("utf-8")
     mapping = "".join(row.archive_json() + "\n" for row in rows).encode("utf-8")
-    layout = Layout(source_sha256=document.sha256, versions={"ocr_backend": BACKEND}, complete=False,
+    layout = Layout(source_sha256=document.sha256,
+                    versions={"ocr_backend": BACKEND, "figure_projection": FIGURE_PROJECTION}, complete=False,
                     warning="paddle_ocr_selected_pages_only",
                     pages=[layouts.get(n) or LayoutPage(page=n, regions=[]) for n in range(1, total + 1)]) if layouts else None
     layout_bytes = layout.model_dump_json().encode("utf-8") if layout else None

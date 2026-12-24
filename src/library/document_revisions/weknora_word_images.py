@@ -6,7 +6,6 @@ import re
 from collections import Counter, defaultdict, deque
 from zipfile import ZipFile
 
-from .anydoc import _paragraph_value, map_md
 from .archive import image_markdown, sha256
 from .models import EMF_MIME
 
@@ -68,6 +67,9 @@ def has_word_text(result):
 
 
 def project_word_images(result, source, data, content, exports, original_refs):
+    # Only the upload projection needs the pipeline and archive mapping helpers.
+    from .anydoc import _paragraph_value, map_md
+
     originals = {}
     with ZipFile(io.BytesIO(data)) as package:
         for path in package.namelist():

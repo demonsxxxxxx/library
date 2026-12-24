@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from ._weknora_worker import MAX_PDF_BYTES, WEKNORA_COMMIT
 from .archive import ASSET_SCHEME, RevisionArchive, archive_status, image_markdown, sha256
-from .layout import Layout, LayoutPage
+from .layout import FIGURE_PROJECTION, Layout, LayoutPage
 from .models import (
     Asset,
     Coverage,
@@ -29,7 +29,9 @@ from .models import (
     TableRef,
     _Record,
 )
-from .paddle_ocr import BACKEND, PAGE_SELECTION, OcrPage, candidate_pages, reuse_layout_without_markdown
+from .paddle_ocr import (
+    BACKEND, PAGE_SELECTION, OcrPage, candidate_pages, reuse_layout_without_markdown, scan_table_figure,
+)
 from .pdf_blank import BLANK_PAGE, verified_blank_pages
 from .weknora import PARSER_ENV, WExport, WImage, WPage, project_pages, recover_native_pages, usable_page_text
 
@@ -111,6 +113,7 @@ def build_pdf_revision(
     recognize_layout: Callable[[bytes], Layout] | None = None,
     vision_model: str = "deepseek-v4-flash",
     paddle_pages: dict[int, OcrPage] | None = None,
+    page_offset: int = 0,
 ) -> RevisionRef:
     """Archive an explicitly selected local PDF; incomplete evidence stays incomplete."""
     if not enabled:
@@ -132,7 +135,7 @@ def build_pdf_revision(
     recovered = recover_native_pages(pdf, pages)
     blank = verified_blank_pages(pdf, pages)
     # Never replace usable original text with a caller-supplied OCR result.
-    eligible = set(candidate_pages(pages, recovered=recovered)) - blank
+    eligible = set(candidate_pages(pages, recovered=recovered, page_offset=page_offset)) - blank
     ocr = {number: result for number, result in supplied_ocr.items()
            if number in eligible}
     if any(ASSET_SCHEME in part.lower()
@@ -153,7 +156,8 @@ def build_pdf_revision(
             raise ValueError("OCR layout and physical page disagree")
         if projected:
             layout = Layout(source_sha256=document.sha256, versions={**(layout.versions if layout else {}),
-                            "ocr_backend": BACKEND}, complete=False, warning="paddle_ocr_selected_pages_only",
+                            "ocr_backend": BACKEND, "figure_projection": FIGURE_PROJECTION},
+                            complete=False, warning="paddle_ocr_selected_pages_only",
                             pages=[projected.get(p.number) or existing.get(p.number)
                                    or LayoutPage(page=p.number, regions=[]) for p in pages])
     layout_bytes = None
@@ -208,6 +212,9 @@ def build_pdf_revision(
             warnings.append("docreader_document_has_unanchored_images")
         if page.has_native_text and page.number in eligible:
             warnings.append("native_text_unusable_on_page")
+        if recognized is not None:
+            # A folio-only scan remains incomplete if the OCR request failed.
+            has_w_text = False
         for part in page.parts:
             if isinstance(part, str):
                 if part.strip() and has_w_text and not ocr_text and "\x00" not in part and "\ufffd" not in part:
@@ -229,7 +236,10 @@ def build_pdf_revision(
         if recognized is not None:
             warnings.extend(recognized.warnings)
             figures = []
-            for figure in recognized.figures:
+            linked = recognized.figures
+            if scan is not None and (group := scan_table_figure(recognized, scan)):
+                linked = (group,)
+            for figure in linked:
                 asset_id = sha256(figure.image)
                 assets.setdefault(asset_id, figure.image)
                 # Same JPEG bytes can occur at different positions; each gets its own row.
@@ -277,7 +287,7 @@ def build_pdf_revision(
                 ))
                 continue
 
-        if original_text := recovered.get(page.number):
+        if recognized is None and (original_text := recovered.get(page.number)):
             append(original_text, page.number, "native")
             warnings.append("native_text_recovered_from_original")
             has_w_text = True
@@ -340,7 +350,7 @@ def build_pdf_revision(
     if paddle_pages is not None:
         config_values["ocr_backend"] = BACKEND
         config_values["ocr_page_selection"] = PAGE_SELECTION
-        config_values["figure_projection"] = "ocr-crop-caption-v1"
+        config_values["figure_projection"] = FIGURE_PROJECTION
         config_values["empty_markdown_projection"] = "layout-text-figure-or-archived-scan-v2"
     if blank:
         config_values["blank_page_policy"] = "structural-no-visible-content-v1"

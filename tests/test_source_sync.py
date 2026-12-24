@@ -163,14 +163,22 @@ async def test_targeted_retry_ignores_unrelated_failures_and_keeps_old_success(l
     broken.write_bytes(b'not a docx')
     (folder / 'broken.pdf').write_bytes(b'not a pdf')
     with monkeypatch.context() as old:
-        old.setattr('library.source_catalog.sync.SOURCE_WORD_REVISION', 2)
+        old.setattr('library.source_catalog.sync.DOCREADER_REVISION', 2)
         sync.refresh(day='01', owner='first')
         assert sorted(await drain(sync)) == ['parse', 'parse', 'ready']
     assert sync.refresh(day='01', owner='retry')['kept'] == 3
     assert not await drain(sync)
     assert await sync.retry_word_images() == {'candidates': 1, 'parse': 1}
     assert sync.status()['history'] == 3
-    assert sync.find('stable text') == ['project/good.docx']
+    assert sync.status()['counts'] == {'legacy': 3}
+    assert not sync.find('stable text')  # No results from a different parser.
+    with sync.inv.connection() as db:
+        assert 'stable text' in db.execute("SELECT body FROM source_revision WHERE status='ready'").fetchone()[0]
+    # A different path with identical bytes needs a new DocReader revision.
+    (folder / 'new.docx').write_bytes(good.read_bytes())
+    sync.refresh(day='01', owner='added')
+    assert await drain(sync) == ['ready']
+    assert sync.find('stable text') == ['project/new.docx']
 
 
 async def test_stale_parse_cannot_publish_after_new_scan(library, monkeypatch):

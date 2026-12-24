@@ -24,8 +24,8 @@ from library.services.form_selection import (
     version_label,
     version_number,
 )
-from library.share_index.connector import valid_path
-from library.share_index.extract import MAX_FILE_BYTES, ExtractError, extract
+from library.share_index.connector import MAX_FILE_BYTES, valid_path
+from library.share_index.extract import ExtractError, extract
 
 from .manifest import Inventory, Item, SourceUnavailable
 from .sync import _eligible

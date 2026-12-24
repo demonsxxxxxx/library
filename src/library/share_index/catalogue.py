@@ -1,4 +1,4 @@
-"""Metadata-only SMB catalogue. An unfinished connection cannot publish results."""
+"""SMB catalogue with optional scoped extraction and publication after release."""
 from __future__ import annotations
 
 import sqlite3
@@ -6,12 +6,14 @@ import time
 from datetime import datetime, timezone
 
 from library.share_index.connector import CatalogueSession, ConnectorError
+from library.share_index import partitions
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
 
 class CatalogueStore(IndexStore, InventoryLedger):
     _catalogue = True
+    bodies = None
 
     def _initialize(self) -> None:
         with self._transaction() as db:
@@ -28,6 +30,7 @@ class CatalogueStore(IndexStore, InventoryLedger):
                 missing INTEGER NOT NULL DEFAULT 0, scanned INTEGER NOT NULL DEFAULT 0
             )""")
             db.execute("INSERT OR IGNORE INTO catalogue_status(singleton) VALUES(1)")
+            partitions.initialize(db)
         super()._initialize()
 
     def status(self) -> dict:
@@ -35,17 +38,36 @@ class CatalogueStore(IndexStore, InventoryLedger):
         with self._transaction() as db:
             row = db.execute("SELECT folders,files,added,modified,missing,scanned FROM catalogue_status").fetchone()
         value["catalogue"] = {"source_id": self.source, **dict(row)}
+        if self.bodies:
+            value["parsing"] = self.bodies.status()
+            if self.bodies.plan.incremental:
+                with self._transaction() as db:
+                    value['refresh'] = partitions.progress(db)
         return value
 
     def search(self, query: str) -> list[dict]:
+        if self.bodies and '::' in query:
+            return self.bodies.matches(query)
         with self._transaction() as db:
             rows = db.execute("""SELECT i.path,i.size FROM items i JOIN binding b ON b.published=i.generation
                 WHERE i.directory=0 AND b.root=? AND instr(lower(i.path),lower(?))
                 ORDER BY length(i.path),i.path LIMIT 25""",
                               ("broker:" + self.source, query))
-            return [{"id": row[0], "path": row[0], "excerpt": f"{row[1]:,} B"} for row in rows]
+            hits = [{"id": row[0], "path": row[0], "excerpt": f"{row[1]:,} B"} for row in rows]
+        if self.bodies and len(hits) < 25:
+            paths = {hit['path'] for hit in hits}
+            hits.extend(hit for hit in self.bodies.matches(query) if hit['path'] not in paths)
+        return hits[:25]
+
+    def document(self, entry_id: str) -> None:
+        # Catalogue search returns locations, never a cached body or a preview ID.
+        return None
 
     def _clear_rows(self, db) -> None:
+        partitions.reset(db)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='body_job'").fetchone():
+            from .body import BodyQueue
+            BodyQueue.clear(db)
         db.execute("DELETE FROM items")
         db.execute("DELETE FROM changes")
         db.execute("DELETE FROM queue")
@@ -100,6 +122,7 @@ class CatalogueStore(IndexStore, InventoryLedger):
                                         (generation,)).fetchone()
             if not files:
                 raise ConnectorError("source_read")
+            partitions.reset(db)
             delta = dict(db.execute("SELECT status,count(*) FROM changes GROUP BY status"))
             added, modified = delta.get("added", 0), delta.get("modified", 0)
             db.execute("UPDATE catalogue_status SET files=?,folders=?,added=?,modified=?,missing=?",

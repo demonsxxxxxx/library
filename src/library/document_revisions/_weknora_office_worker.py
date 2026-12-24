@@ -71,9 +71,9 @@ def _compact_word_images(data, images):
     return inline, original_refs
 
 
-def main(checkout, fmt):
+def read_office(checkout, fmt, data):
+    """Shared DocReader dispatch for prepared, in-memory Office inputs."""
     limit = MAX_WORD_COPY if fmt == "docx" else MAX_INPUT
-    data = sys.stdin.buffer.read(limit + 1)
     check_package(data, fmt, max_input=limit)
     sys.addaudithook(_offline)
     modules = _COMMON | _EXCEL
@@ -93,6 +93,13 @@ def main(checkout, fmt):
     _load_modules(checkout, modules)
     parser = getattr(sys.modules[f"docreader.parser.{name}"], cls)
     out = parser(file_name=f"source.{fmt}", **options).parse(data)
+    return out, cls, deps
+
+
+def main(checkout, fmt):
+    limit = MAX_WORD_COPY if fmt == "docx" else MAX_INPUT
+    data = sys.stdin.buffer.read(limit + 1)
+    out, cls, deps = read_office(checkout, fmt, data)
     payload = dict(fmt=fmt, parser=cls, commit=WEKNORA_COMMIT, sha256=hashlib.sha256(data).hexdigest(),
                    versions={n: version(n) for n in deps}, content=out.content,
                    source_blocks=out.source_blocks, images=out.images)
@@ -106,6 +113,10 @@ def main(checkout, fmt):
 
 if __name__ == "__main__":
     try:
+        if "--private" in sys.argv[3:]:
+            from _weknora_worker import _private_only
+
+            sys.addaudithook(_private_only)
         main(Path(sys.argv[1]), sys.argv[2])
     except Exception as exc:
         # Do not emit contents or filenames from ingestion input.

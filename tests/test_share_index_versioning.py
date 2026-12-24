@@ -53,9 +53,14 @@ def test_source_rebinding_and_clear_fence_old_publication(tmp_path):
     assert not first.search("Current")
 
 
-async def test_pdf_extraction_uses_page_anchor_without_persistent_input():
+@pytest.mark.parametrize(('width','visible'), [
+    (300, 'Only extracted text belongs in the index'),
+    # The final three glyphs end beyond x=200. Do not reintroduce off-page text.
+    (200, 'Only extracted text belongs in the in'),
+])
+async def test_pdf_extraction_uses_page_anchor_without_persistent_input(width, visible):
     pdf = PdfWriter()
-    page = pdf.add_blank_page(200, 200)
+    page = pdf.add_blank_page(width, 200)
     font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
                              NameObject("/Subtype"): NameObject("/Type1"),
                              NameObject("/BaseFont"): NameObject("/Helvetica")})
@@ -68,7 +73,7 @@ async def test_pdf_extraction_uses_page_anchor_without_persistent_input():
     target = io.BytesIO()
     pdf.write(target)
     text = await extract("example.pdf", target.getvalue())
-    assert text == "[Page 1]\nOnly extracted text belongs in the index"
+    assert text == f"[Page 1]\n{visible}"
 
 
 async def test_docx_parse_failure_and_expansion_limit_are_distinct():

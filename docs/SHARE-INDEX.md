@@ -12,9 +12,21 @@ Check the **approved folder** before saving access. A successful connection save
 
 ### What is indexed
 
-Check the mode under **Share Index** before signing in. **File catalogue** lists file names, paths, sizes and modification times, including images and large files. Search by a file name or part of a relative path, not by document contents. A file no longer visible is counted as *not seen*, not as a confirmed deletion. Only the last completed listing is searchable. In this mode a large tree needs saved access to finish across multiple short-lived connections. A one-time connection never saves a password and cannot reconnect automatically.
+Check the mode under **Share Index** before signing in. **File catalogue** lists file names, paths, sizes and modification times, including images and large files. Search by a file name or part of a relative path. A file no longer visible is counted as *not seen*, not as a confirmed deletion. Only the last completed listing is searchable. In this mode a large tree needs saved access to finish across multiple short-lived connections. A one-time connection never saves a password and cannot reconnect automatically.
 
-The default **text index** supports DOCX text and tables and PDF files with a text layer. It keeps relative paths, file version metadata, and extracted text in its own local SQLite store. It does not contain the source files, run OCR, call a model, or feed the regular uploads, Agent, export, or WebDAV paths. Parsed previews show up to 50,000 characters. Use the share itself to open originals.
+With [selected extraction](SHARE-INDEX-BROKER.md#opt-in-to-selected-text-extraction) enabled, enter `Example/ :: applicant name` to find a phrase within matching paths, or `:: applicant name` for text matches alone. Use at least three characters for the phrase. Simple searches show path matches first, then additional text matches, up to 25 locations. Open the original on the share. There are no catalogue previews. Search uses the published snapshot, not a live permission check. Pausing or revoking access hides text matches; the catalogue retains paths until cleared.
+
+The private status API reports `parsing.counts` separately from listing progress. Eligible files are nonempty PDF and DOCX files up to 16 MiB outside temporary and held paths. Selected extraction uses WeKnora DocReader and skips encrypted files and PDFs over 200 pages. A `ready` result means searchable text exists, not that every page was readable. `no_text` means the reader found no text; it does not establish that a page is blank. `legacy` counts completed paths from a previous parser, kept separately and excluded from current body search and reuse. Resource limits, unavailable sources and parser failures are reported separately.
+
+With [private PDF completion](SHARE-INDEX-BROKER.md#private-pdf-completion), check `parsing.ocr` as well: it counts unique PDFs, not paths. Search results include up to six physical pages for a literal PDF text hit. Use the listed path to open the original on the share and check those pages. A zero pending count in the basic reader does not mean PDF completion has finished.
+
+The default **text index** uses the same [WeKnora DocReader](WEKNORA_INGEST.md) as selected extraction. It supports DOCX text and tables and PDFs with a text layer, with a separate 500-page limit for this mode. Previews show up to 50,000 characters, with physical page numbers and verified Word paragraph or table anchors where available. The local SQLite store contains relative paths, file version metadata and text. It does not contain originals, run OCR, call models or publish to uploads, Agent, export or WebDAV. Open originals on the share.
+
+Both extraction modes require the pinned reader. A catalogue that only lists files needs no reader. On upgrade, refresh a text index to replace its last published snapshot. Selected catalogue extraction keeps previous-reader results separate until a source changes or an operator explicitly rebuilds it.
+
+For live progress check `parsing.runtime` on `GET /v1/share-index`. It reports the worker limit, current and peak parser use, committed batches, files processed during listings, read volume and read time since service startup. Runtime counters reset at restart; the file counts persist. A processed file may be a skip or an error. A listing and text extraction can both advance while the phase is `scanning`.
+
+With [incremental listings](SHARE-INDEX-BROKER.md#incremental-scheduled-listings-for-a-large-source), each scheduled refresh checks part of the tree. The last successful time applies only to that batch. Unchecked directories can still contain older results. A ten-minute schedule does not mean all files have been rechecked within ten minutes. Use `refresh.unchecked` for directories awaiting an initial visit and `refresh.due` for work already due. Use `parsing.unique_texts` for distinct indexed contents and `parsing.pending_edits` for priority changes. Searching shared content still returns individual source paths.
 
 ## Pilot a local Word and PDF sample
 
@@ -30,7 +42,7 @@ On macOS the sample command enables offline Apple Vision by default. A PDF page 
 
 Use `--no-pdf-ocr` for a native-only comparison. The local OCR worker accepts PDFs up to 16 MiB and 1,000 physical pages, with a 45-second timeout per candidate page. Out-of-limit pages retain a failure reason. Linux native samples use text extraction by default. Native PDF **upload revisions** on a Mac can opt into the same recognition with `DOCUMENT_REVISION_INGEST_ENABLED=true` and `PDF_REVISION_APPLE_VISION_ENABLED=true`.
 
-This command processes local inputs independently of the SMB service. The broker uses a lighter extractor. Its mixed-PDF preview includes markers for pages with missing text or extraction errors when at least one page yielded text.
+This command processes local inputs independently of the SMB service. Only the separate text-index mode offers a mixed-PDF preview with markers for missing text or extraction errors. The private catalogue returns matching paths only.
 
 ## Enable only for a single owner
 
@@ -44,6 +56,7 @@ Use one Linux Library API process with a local data volume. It holds an exclusiv
 | `SHARE_INDEX_SOURCE_ID` | A versioned identifier matching the broker's approved root. Change the identifier when the source binding changes. |
 | `SHARE_INDEX_SOURCE_LABEL` | A short label displayed to the owner. |
 | `SHARE_INDEX_CATALOGUE` | Default `false`. Enable only with the matching broker `--catalogue` flag, fixed account, separate source ID and fresh private data directory. |
+| `SHARE_INDEX_BODY_PLAN` | Optional read-only operator plan for scoped extraction. Requires an isolated catalogue, saved access and matching broker options. |
 | `SHARE_INDEX_ACCOUNT` | Optional. Exact bare username fixed by the broker's `--username`. Use a separate source ID and data directory for a different owner or root. |
 | `SHARE_INDEX_KEY_FILE` | Optional. Absolute path to a separate, read-only, owner-private file containing 32 random binary bytes. Both optional settings are needed for saved access. |
 

@@ -8,16 +8,29 @@ class EncryptedDocument(ValueError):
     """This original is retained, but parsing must not retry it."""
 
 
+def read_unencrypted_pdf(data: bytes):
+    """Reject encrypted trailers before pypdf initializes its optional crypto provider."""
+    from pypdf import PdfReader
+
+    class PlainReader(PdfReader):
+        def read(self, stream):
+            super().read(stream)
+            if self.is_encrypted:
+                raise EncryptedDocument("encrypted_document_skipped")
+
+    return PlainReader(BytesIO(data))
+
+
 def reject_encrypted_input(data: bytes, fmt: str) -> None:
     if fmt == "pdf":
-        from pypdf import PdfReader
         from pypdf.errors import PdfReadError
 
         try:
-            encrypted = PdfReader(BytesIO(data)).is_encrypted
+            read_unencrypted_pdf(data)
         except PdfReadError:
             return  # Leave malformed PDFs to the parser's normal error path.
-    elif fmt in {"docx", "xlsx", "pptx"}:
+        return
+    if fmt in {"docx", "xlsx", "pptx"}:
         if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
             import olefile  # Also used by the existing MarkItDown Outlook extra.
 

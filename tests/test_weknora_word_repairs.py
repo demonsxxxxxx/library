@@ -120,7 +120,7 @@ async def test_legacy_word_retry_verifies_digest_and_never_replaces_other_result
     async def legacy(path, data, **kwargs):
         return await extract(path, data)
     with monkeypatch.context() as previous:
-        previous.setattr(sync, 'SOURCE_WORD_REVISION', 2)
+        previous.setattr(sync, 'DOCREADER_REVISION', 2)
         previous.setattr(sync, 'extract', legacy)
         worker.refresh(day='01', owner='legacy')
         assert await worker.derive_one() == await worker.derive_one() == 'parse'
@@ -134,7 +134,7 @@ async def test_legacy_word_retry_verifies_digest_and_never_replaces_other_result
     assert worker.find('Verified first paragraph') == ['project/recover.docx']
     with worker.inv.connection() as db:
         assert sorted(tuple(r) for r in db.execute('SELECT parser,status FROM source_revision')) == [
-            (2, 'parse'), (2, 'parse'), (3, 'ready')]
+            (2, 'parse'), (2, 'parse'), (sync.DOCREADER_REVISION, 'ready')]
 
 
 async def test_worker_compacts_exact_word_media_roundtrip_without_raising_output_limit(tmp_path, monkeypatch):

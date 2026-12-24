@@ -13,7 +13,9 @@ from tempfile import TemporaryDirectory
 
 from uuid import UUID
 
-from .layout import CAPTION_REGION_KINDS, FIGURE_REGION_KINDS, Layout, under_figure
+from .layout import (
+    CAPTION_REGION_KINDS, FIGURE_PROJECTION, FIGURE_REGION_KINDS, Layout, caption_pairs, table_group, under_figure,
+)
 from .models import (
     EMF_MIME, Coverage, DocumentCoverage, DocumentRef, DocxInput, DocxLocator, EvidenceHit, FigureLink, LiteralResult,
     Manifest, OfficeLocator, PdfInput, PdfLocator, PptxInput, RevisionRef, SourceMapRow, Status, TableData, XlsxInput,
@@ -380,6 +382,7 @@ def _validate_projection(revision: Revision) -> None:
     engines: dict[int, str] = {}
     image_rows: dict[str, SourceMapRow] = {}
     bound_figures: set[str] = set()
+    verified_pairs = {}
     if (any(page.engine == "apple_vision" for page in c.pages) and revision.layout is not None
             and "ocr_backend" in revision.layout.versions):
         raise ValueError("Apple Vision OCR cannot claim OCR layout provenance")
@@ -425,12 +428,28 @@ def _validate_projection(revision: Revision) -> None:
                 target = image_rows.get(row.figure_map_id)
                 if (engine != "paddle_ocr" or target is None or row.figure_map_id in bound_figures
                         or target.locator.page != page or target.locator.bbox is None or row.locator.bbox is None
-                        or not under_figure(target.locator.bbox, row.locator.bbox) or revision.layout is None):
+                        or revision.layout is None):
                     raise ValueError("invalid OCR caption-to-figure link")
                 regions = revision.layout.pages[page - 1].regions
-                if (sum(r.kind in FIGURE_REGION_KINDS and r.bbox == target.locator.bbox for r in regions) != 1
-                        or sum(r.kind in CAPTION_REGION_KINDS and r.bbox == row.locator.bbox
-                               and r.text.strip() == text for r in regions) != 1):
+                projection = revision.layout.versions.get("figure_projection")
+                if projection is None:
+                    # Existing revisions only recognized captions below a single crop.
+                    valid = (under_figure(target.locator.bbox, row.locator.bbox)
+                             and sum(r.kind in FIGURE_REGION_KINDS and r.bbox == target.locator.bbox
+                                     for r in regions) == 1
+                             and sum(r.kind in CAPTION_REGION_KINDS and r.bbox == row.locator.bbox
+                                     and r.text.strip() == text for r in regions) == 1)
+                elif projection == FIGURE_PROJECTION:
+                    if page not in verified_pairs:
+                        pairs = caption_pairs(regions)
+                        if group := table_group(regions):
+                            pairs[group[0]] = group[1]
+                        verified_pairs[page] = pairs
+                    caption = verified_pairs[page].get(target.locator.bbox)
+                    valid = caption is not None and caption.bbox == row.locator.bbox and caption.text.strip() == text
+                else:
+                    raise ValueError("unknown caption-to-figure projection")
+                if not valid:
                     raise ValueError("caption-to-figure link lacks layout evidence")
                 bound_figures.add(target.source_map_id)
             elif row.locator.bbox is not None:

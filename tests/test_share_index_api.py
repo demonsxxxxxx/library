@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from library.api import routes_share_index as routes
 from library.config import Settings
 from library.share_index.connector import ConnectorError, SourceFile
-from library.share_index import extract, memory
+from library.share_index import docreader, memory
 
 ORIGIN = "https://library.test"
 TOKEN = "synthetic-owner-token"
@@ -292,13 +292,14 @@ def test_isolated_parser_protects_before_reading_original(monkeypatch, guard_wor
     class Output:
         buffer = io.BytesIO()
 
-    monkeypatch.setattr(extract.runpy, "run_path", lambda _: {"protect_process": guard})
-    monkeypatch.setattr(extract, "_limits", lambda: None)
-    monkeypatch.setattr(extract, "_extract", lambda body, suffix: body)
-    monkeypatch.setattr(sys, "argv", ["extract.py", ".docx", "--isolated-memory"])
+    monkeypatch.setattr(memory, "protect_process", guard)
+    monkeypatch.setattr(docreader, "_limits", lambda: None)
+    monkeypatch.setattr(sys, "addaudithook", lambda _: None)
+    monkeypatch.setattr(docreader, "_project", lambda checkout, suffix, body, **kw: body)
+    monkeypatch.setattr(sys, "argv", ["docreader.py", ".docx", "fixture", "--isolated-memory"])
     monkeypatch.setattr(sys, "stdin", Input())
     monkeypatch.setattr(sys, "stdout", Output())
-    assert extract._main() == (0 if guard_works else 2)
+    assert docreader._main() == (0 if guard_works else 7)
     assert events == (["guard", "read"] if guard_works else ["guard"])
     assert Output.buffer.getvalue() == (b"fixture" if guard_works else b"")
 

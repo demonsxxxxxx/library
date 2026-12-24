@@ -1,8 +1,38 @@
 # WeKnora document ingest
 
-The default Library parsers are unchanged. To opt in on a server, set
-`DOCUMENT_INGEST_PARSER=weknora` and configure `PDF_REVISION_WEKNORA_PYTHON`
-and `PDF_REVISION_WEKNORA_SOURCE` for the pinned docreader checkout and runtime.
+## Use one reader for uploads and share files
+
+Configure `PDF_REVISION_WEKNORA_PYTHON` (interpreter) and `PDF_REVISION_WEKNORA_SOURCE`
+(checkout root) with absolute paths for each process doing extraction. Set
+`DOCUMENT_INGEST_PARSER=weknora` on the upload worker. Share text search, the
+selected catalogue queue and owner-local source tools use DocReader directly.
+Metadata-only listing does not load it. No WeKnora database, HTTP server, queue
+or separate knowledge base is needed.
+
+Library reads the authorized original and passes bytes to a local child. The
+child verifies the pinned WeKnora v0.9.1 modules and uses `PDFParser` or
+`Docx2Parser`. A missing or mismatched runtime stops extraction. Library checks
+physical page numbers and Word locations against the original. The two outputs
+serve different readers:
+
+- Uploads can retain mapped Markdown, images and coverage in a document revision.
+  Office support includes XLSX and PPTX. OCR settings below apply to uploads.
+- [Private share extraction](SHARE-INDEX-BROKER.md#opt-in-to-selected-text-extraction)
+  returns bounded text for PDF and DOCX. An authorized catalogue can use the
+  [internal layout relay](SHARE-INDEX-BROKER.md#private-pdf-completion) for PDF regions.
+  The index stays separate from the upload vault, chat and embeddings. The project form selector checks the
+  winning DOCX files in memory for titles and table locations.
+
+Before changing the pin, review upstream `docreader/parser/pdf_parser.py`,
+`source_locator.py`, `docx2_parser.py` and the Office modules including
+`excel_parser.py`. Update the commit and module manifests in the two WeKnora
+workers. If the projected text changes, advance the private reader revision.
+Run `tests/test_share_docreader.py` against the candidate runtime, then compare
+the same authorized PDF and DOCX samples across deployment boundaries. Check
+page order, table text, source locations and unreadable cases before resuming.
+
+## Configure OCR for uploads
+
 If using PaddleOCR, set `PDF_REVISION_PADDLE_OCR_ENDPOINT` to the full layout
 parsing URL for the trusted internal service. With no endpoint, the adapter
 does not send document content and reports `paddle_ocr_endpoint_not_configured`.

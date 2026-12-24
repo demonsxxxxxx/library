@@ -18,6 +18,7 @@ MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SCAN_BYTES = 2 * 1024**3
 MAX_ENTRIES = 5000
 SUPPORTED_SUFFIXES = frozenset({".docx", ".pdf"})
+HELD_MARKERS = ("历史", "备份", "作废", "旧稿", "旧版", "废弃", "样表", "待更新", "模板")
 ERROR_CODES = frozenset({
     "authentication", "mount_denied", "unavailable", "limit", "source_changed", "source_read", "interrupted",
 })
@@ -45,6 +46,28 @@ def valid_path(path: str) -> bool:
         and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in path)
         and all(part not in {"", ".", ".."} for part in path.split("/"))
     )
+
+
+@dataclass(frozen=True)
+class BodyScope:
+    """Operator-selected root and exact business folders, never supplied by HTTP."""
+
+    root: str
+    branches: tuple[str, ...]
+
+    def __post_init__(self):
+        if not valid_path(self.root) or not self.branches or any(
+            not valid_path(name) or '/' in name for name in self.branches
+        ):
+            raise ValueError('Invalid project body scope')
+
+    def accepts(self, path: str, size: int) -> bool:
+        if not valid_path(path) or not path.startswith(self.root + '/') or not 0 < size <= MAX_FILE_BYTES:
+            return False
+        parts = path[len(self.root) + 1:].split('/')
+        return (len(parts) >= 3 and parts[1] in self.branches
+                and not parts[-1].startswith('~$') and PurePosixPath(path).suffix.lower() in SUPPORTED_SUFFIXES
+                and not any(x in path for x in HELD_MARKERS))
 
 
 def encode_header(value: dict[str, Any]) -> bytes:
@@ -155,7 +178,7 @@ async def _files(reader: asyncio.StreamReader) -> AsyncIterator[SourceFile]:
 
 
 class CatalogueSession:
-    """Directory-only IPC. The trusted broker never accepts file/read requests."""
+    """Only explicitly scoped brokers support selected reads."""
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.reader = reader
@@ -190,6 +213,20 @@ class CatalogueSession:
             if not valid_path(child.replace("\x7f", "_") if not folder else child):
                 raise ConnectorError("source_read")
             rows.append((child, folder, size, modified))
+
+    async def read_selected(self, path: str, size: int, modified: int) -> bytes | None:
+        if not valid_path(path) or not 0 < size <= MAX_FILE_BYTES:
+            raise ConnectorError('source_read')
+        self.writer.write(encode_header({'type': 'read', 'path': path, 'size': size, 'modified': modified}))
+        await self.writer.drain()
+        header = await _read_header(self.reader)
+        self.entries += 1
+        if header == {'type': 'unavailable', 'path': path}:
+            return None
+        if (type(header.get('size')) is not int or type(header.get('mtime_ns')) is not int
+                or header != {'type': 'file', 'path': path, 'size': size, 'mtime_ns': modified}):
+            raise ConnectorError('source_read')
+        return await _read_exact(self.reader, size)
 
     async def finish(self) -> None:
         self.writer.write(encode_header({"type": "finish"}))

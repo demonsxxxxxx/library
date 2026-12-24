@@ -31,13 +31,26 @@ depends on what the first source says. For example, â€œDid the supplier change?â
 calls for comparing records for the same item over time. Finding two supplier
 names alone doesn't establish a change.
 
-**The [share index](docs/SHARE-INDEX.md) is separate.** The default mode searches
-text extracted from DOCX and text-layer PDFs. For a large tree, the operator can
-choose a file catalogue that lists paths, sizes and modification times without
-reading file contents. Refresh once or opt in to saved access for a refresh every
-30 minutes. Neither chat nor MCP reads the private index.
+**The [share index](docs/SHARE-INDEX.md) is separate.** Share text extraction
+uses the same pinned PDF and DOCX readers as [WeKnora uploads](docs/WEKNORA_INGEST.md).
+Library manages permissions, source locations, versions and retrieval. A metadata-only
+catalogue needs no parser. Operators can enable text extraction for selected branches.
+With [private PDF completion](docs/SHARE-INDEX-BROKER.md#private-pdf-completion),
+the internal Paddle layout service fills gaps on scans and mixed pages. Search
+with `::document number` to locate matching physical pages on the original share.
+Neither chat nor MCP reads the private index. Refresh manually or save access for
+scheduled batches. A batch interval is not a full-tree refresh guarantee.
 
-### Target architecture: shared evidence across clients
+### Architecture decision: Library + WeKnora
+
+Library owns source identity, access, project scope, business versions and citations.
+The pinned DocReader handles extraction. A [read-only pilot](docs/WEKNORA_RETRIEVAL_PILOT.md)
+also uses WeKnora Server to rank passages in previously paired uploads. Only Library
+can turn a candidate into evidence by reopening the authorized, current revision.
+This pilot does not connect the private share to WeKnora Server. Regular search
+does not require a running WeKnora service.
+
+### Shared evidence across clients
 
 1. **Parse** only authorized files. Keep source identity, revision, text, tables,
    figures, location mappings and parsing coverage together.
@@ -67,9 +80,9 @@ Features marked **Pilot** have not been merged into `main`. Optional features re
 | Area | Implemented or in pilot | Still to do and verify |
 | --- | --- | --- |
 | 1. Share sync | Manual or scheduled read-only refresh. The catalogue publishes changes after all batches finish and retains the last complete result on failure. | Validate coverage for each new source. A path missing from a listing does not establish deletion. |
-| 2. Parsing and source locations | PDF, Office and image pipelines for uploads, optional [WeKnora DocReader and OCR](docs/WEKNORA_INGEST.md), and page, paragraph or table reads. | Route authorized share changes to parsing. Test citations after additions, replacements and moves. Distinguish unparsed or partial files from a search with no matches. |
+| 2. Parsing and source locations | The share queue uses DocReader for PDF and DOCX and reuses results by content and parser revision. Uploads also support Office files, images, optional OCR and page, paragraph or table reads. | Compare real share samples with uploads. Verify revision changes, text hits and source locations before deciding which historical results to rebuild. |
 | 3. Projects and versions | **Pilot:** [Discover naming patterns](docs/CATALOGUE_DISCOVERY.md), [register and search current drafts](docs/PROJECT_QUEUE_POC.md) by project, region and delivery phase, and [verify labels in two Word forms](docs/PROJECT_FORM_PILOT.md). | Resolve ambiguous folders and retain business version history separately from file revisions. A draft is not proof of submission. |
-| 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. | Evaluate [QMD](https://github.com/tobi/qmd)-style selective query expansion across files and [PageIndex](https://github.com/VectifyAI/PageIndex)-style section navigation within long documents. Measure table and page hits. |
+| 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. [WeKnora retrieval pilot](docs/WEKNORA_RETRIEVAL_PILOT.md) for paired uploads. | Verify keyword and vector retrieval separately. Measure exact source locations and stale-version rejection before changing the default. |
 | 5. Agentic search | Multi-turn search, source reads, citation checks and cancellation in Python. Web, CLI, REST and MCP entry points. | Share the same evidence between direct search and investigation. Compare Python and Pi on quality, latency and maintenance cost. |
 | 6. Project wiki | Catalogs, tags, relationships and investigation notes. | Build topic pages and update them as sources change, preserving original references and conflicting evidence. |
 

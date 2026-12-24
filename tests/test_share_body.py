@@ -1,0 +1,279 @@
+"""Scoped private reads: policy, publication, resumption and grant fencing."""
+
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from io import BytesIO
+from types import SimpleNamespace
+
+import pytest
+from docx import Document
+from pypdf import PdfWriter
+
+from library.share_index.body import BodyQueue, Plan
+from library.share_index.catalogue import CatalogueStore
+from library.share_index.connector import BodyScope, CatalogueSession, ConnectorError
+from library.share_index.service import ShareIndexer
+
+SCOPE = BodyScope("active", ("data", "deliverables"))
+A = "active/Alpha/data/a.docx"
+B = "active/Beta/deliverables/b.docx"
+
+
+def word():
+    file = BytesIO()
+    doc = Document()
+    doc.add_paragraph("合成行政字段 测试正文")
+    doc.save(file)
+    return file.getvalue()
+
+
+def pdf(encrypted=False):
+    out = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    if encrypted:
+        writer.encrypt("test")
+    writer.write(out)
+    return out.getvalue()
+
+
+def publish(store, rows, gen="one"):
+    with store._transaction() as db:
+        db.executemany(
+            "INSERT INTO items VALUES(?,?,0,?,?)",
+            ((gen, p, len(data), stamp) for p, (data, stamp) in rows.items()),
+        )
+        db.execute("UPDATE binding SET published=?", (gen,))
+        db.execute("UPDATE state SET phase='succeeded'")
+
+
+@pytest.fixture
+def store(tmp_path):
+    result = CatalogueStore(tmp_path, "scope")
+    with result._transaction() as db:
+        db.execute(
+            "INSERT INTO saved_grant VALUES(1,?,'active',?)", (b"fixture", time.time() + 600)
+        )
+    result.bodies = BodyQueue(result, Plan(SCOPE, "Alpha"))
+    return result
+
+
+class Session(CatalogueSession):
+    def __init__(self, data, end=None):
+        self.data = data
+        self.end = end
+        self.paths = []
+
+    async def read_selected(self, path, size, modified):
+        self.paths.append(path)
+        return self.data.get(path)
+
+    async def finish(self):
+        if self.end:
+            self.end()
+
+
+async def run(store, session):
+    result = await store.bodies.collect(session, store.bodies.batch(), time.monotonic() + 30, False)
+    store.bodies.publish(result)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "active/Alpha2/data/a.pdf",
+        "active/Alpha/admin/a.pdf",
+        "closed/Alpha/data/a.pdf",
+        "active/Alpha/data/../a.pdf",
+        "active/Alpha/data/历史/a.docx",
+        "active/Alpha/data/~$draft.docx",
+        "active/Alpha/data/other.xls",
+        "active/Alpha/data/a.pdf:stream",
+        "active/Alpha/data/备份稿.pdf",
+    ],
+)
+def test_exact_scope(path):
+    plan = Plan(SCOPE, "Alpha")
+    assert not plan.accepts(path, 1)
+    assert not plan.accepts(A, 0)
+    assert not plan.accepts(A, 16 * 1024**2 + 1)
+    assert plan.accepts(A, 1)
+
+
+async def test_live_policy_and_generation_change(store):
+    data = word()
+    publish(store, {A: (data, 3), B: (data, 3)})
+    pilot = Session({A: data, B: data})
+    await run(store, pilot)
+    assert pilot.paths == [A]
+    assert store.search("合成行政字段") == [dict(id=A, path=A, excerpt="正文匹配")]
+    assert store.document(A) is None
+    store.bodies = BodyQueue(store, Plan(SCOPE))
+    assert not store.search("合成行政字段")
+    full = Session({B: data})
+    await run(store, full)
+    assert full.paths == [B]
+    assert store.bodies.status()["reused"] == 1
+    assert store.bodies.status()["counts"] == {"ready": 2}
+    assert len(store.search("合成行政字段")) == 2
+    assert store.search("beta/ :: 合成行政字段") == [dict(id=B, path=B, excerpt="正文匹配")]
+    assert not store.search("other :: 合成行政字段")
+    assert not store.search('Alpha :: " OR *')
+    publish(store, {B: (data, 4)}, "two")
+    assert not store.search("合成行政字段")
+    await run(store, Session({}))
+    assert store.bodies.status()["counts"] == {"unavailable": 1}
+    assert not store.search("合成行政字段")
+    publish(store, {B: (data, 4)}, "three")
+    await run(store, Session({B: data}))
+    assert len(store.search("合成行政字段")) == 1
+    store.pause_grant()
+    assert not store.search("合成行政字段")
+    store.clear()
+    assert not store.bodies.status()["counts"]
+    with store._transaction() as db:
+        assert db.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
+
+
+async def test_skip_classification(store):
+    files = {
+        "active/Alpha/data/blank.pdf": pdf(),
+        "active/Alpha/data/locked.pdf": pdf(True),
+        A: b"invalid",
+    }
+    publish(store, {k: (v, 1) for k, v in files.items()})
+    await run(store, Session(files))
+    assert store.bodies.status()["counts"] == {"no_text": 1, "encrypted": 1, "parse": 1}
+    assert store.bodies.batch() is None
+
+
+@pytest.mark.parametrize("stop", ["unmount", "revoke"])
+async def test_do_not_publish_after_missing_receipt_or_revocation(store, stop):
+    def end():
+        if stop == "unmount":
+            raise ConnectorError("source_read")
+        store.pause_grant(revoke=True)
+
+    publish(store, {A: (b"x", 1)})
+    with pytest.raises(ConnectorError):
+        await run(store, Session({}, end))
+    assert store.bodies.status()["counts"] == {"pending": 1}
+
+
+@pytest.mark.parametrize("denied", [False, True])
+async def test_schedule_preserves_due_or_blocks_on_denial(store, denied):
+    data = word()
+    publish(store, {A: (data, 3)})
+    expected = store.grant_status()
+
+    @asynccontextmanager
+    async def connect(account, password):
+        assert store.grant_status() == ("blocked", None)
+        if denied:
+            raise ConnectorError("authentication")
+        yield Session({A: data})
+
+    grant = SimpleNamespace(account="fixture", open=lambda _: "synthetic")
+    index = ShareIndexer(
+        store, SimpleNamespace(connect=connect), "test", grant=grant, check_memory=lambda: None
+    )
+    index.schedule()
+    try:
+        await asyncio.sleep(0)
+        await asyncio.wait_for(index._job, 10)
+        if denied:
+            assert store.grant_status() == ("blocked", None)
+            assert store.bodies.status()["error"] == "authentication"
+        else:
+            assert store.grant_status() == expected
+            assert store.bodies.status()["counts"] == {"ready": 1}
+            await index.pause()
+            assert not store.search("合成行政字段")
+    finally:
+        await index.stop()
+
+
+async def test_parallel_read_and_dedup(store, monkeypatch):
+    files = {f"active/Alpha/data/{i}.docx": bytes([i // 2]) for i in range(20)}
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    store.bodies = BodyQueue(store, Plan(SCOPE, "Alpha", 4))
+    calls = []
+    four = asyncio.Event()
+
+    async def parse(path, data, **kwargs):
+        calls.append(data)
+        if len(calls) == 4:
+            four.set()
+        await asyncio.wait_for(four.wait(), 2)
+        return "field label"
+
+    monkeypatch.setattr("library.share_index.body.extract", parse)
+    await run(store, Session(files))
+    status = store.bodies.status()
+    assert status["runtime"]["peak"] == 4 and status["runtime"]["active"] == 0
+    assert status["counts"] == {"ready": 20} and status["reused"] == 10
+    assert len(calls) == len(set(calls)) == 10
+    assert len(store.search("field label")) == 20
+    store.bodies = BodyQueue(store, Plan(SCOPE, "Alpha", 1))
+    assert store.bodies.batch() is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_scan_uses_released_session_while_parsing(store, monkeypatch, cancel):
+    store.bodies = BodyQueue(store, Plan(SCOPE, "Alpha", 4))
+    publish(store, {A: (b"x", 1)})
+    assert store.bodies.batch()
+    processing = asyncio.Event()
+    resume = asyncio.Event()
+    scanning = asyncio.Event()
+    events = []
+
+    async def parse(*_, **kwargs):
+        processing.set()
+        await resume.wait()
+        return "field label"
+
+    async def part(session, generation, run_id, deadline):
+        if not events:
+            await session.finish()
+            return False
+        assert events == ["released", "released"]
+        await processing.wait()
+        scanning.set()
+        await resume.wait()
+        with store._transaction() as db:
+            db.execute("DELETE FROM queue")
+            db.execute("INSERT INTO items VALUES(?,?,0,1,?)", (generation, A, "1"))
+        await session.finish()
+        return True
+
+    @asynccontextmanager
+    async def connect(account, password):
+        assert store.grant_status() == ("blocked", None)
+        yield Session({A: b"x"}, lambda: events.append("released"))
+
+    monkeypatch.setattr("library.share_index.body.extract", parse)
+    monkeypatch.setattr(store, "scan_part", part)
+    grant = SimpleNamespace(account="fixture", open=lambda _: "synthetic")
+    index = ShareIndexer(
+        store, SimpleNamespace(connect=connect), "test", grant=grant, check_memory=lambda: None
+    )
+    index.sync_now()
+    try:
+        await asyncio.wait_for(scanning.wait(), 3)
+        assert store.bodies.active == 1 and store.status()["phase"] == "scanning"
+        if cancel:
+            await index.pause(revoke=True)
+            assert store.grant_status() == ("empty", None)
+            assert store.bodies.status()["counts"] == {"pending": 1}
+        else:
+            resume.set()
+            await asyncio.wait_for(index._job, 3)
+            assert store.status()["phase"] == "succeeded"
+            assert store.bodies.batch() is None
+            assert store.bodies.during_scan == 1
+            assert store.search("field label")
+        assert store.bodies.active == 0
+    finally:
+        await index.stop()

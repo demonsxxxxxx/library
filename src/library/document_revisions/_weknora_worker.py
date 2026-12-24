@@ -1,13 +1,15 @@
-"""Private PDF-only child process. Load only the pinned upstream builtin modules."""
+"""Pinned upstream module loader, private child guard and PDF reader."""
 
 import hashlib
 import json
+import os
 import sys
 from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType
 
-WEKNORA_COMMIT = "7d064bc3a259f87634840199f565ec4dd644ba1e"
+# WeKnora v0.9.1: same docreader tree as 7d064bc, including all verified blobs.
+WEKNORA_COMMIT = "71c32af9273482e0dad013d0e3bea2f4d719516c"
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_PDF_PAGES = 200
 # Git blob IDs at WEKNORA_COMMIT. This workspace can be a source archive, not a clone.
@@ -23,6 +25,34 @@ _BLOBS = {
 }
 
 
+def _private_only(event, args):
+    # The upload workflow may use scratch files. A share reader may not.
+    if event.startswith("socket.") or event in {
+        "subprocess.Popen", "os.system", "os.fork", "os.posix_spawn",
+    }:
+        raise PermissionError("Private reader is offline")
+    if event == "open" and args[2] & (
+        os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    ):
+        raise PermissionError("Private reader cannot write files")
+
+
+class DocReaderSourceError(ValueError):
+    """The installed reader is not the pinned runtime; do not charge this to a file."""
+
+
+def verified_source(checkout: Path, name: str, expected: str) -> bytes:
+    path = checkout.joinpath(*name.split(".")).with_suffix(".py")
+    try:
+        data = path.read_bytes().replace(b"\r\n", b"\n")
+    except OSError as exc:
+        raise DocReaderSourceError("pinned docreader source unavailable") from exc
+    header = f"blob {len(data)}\0".encode("ascii")
+    if hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != expected:
+        raise DocReaderSourceError(f"docreader source does not match pinned commit: {name}")
+    return data
+
+
 def _load_modules(checkout: Path, blobs):
     for name in ("docreader", "docreader.models", "docreader.parser", "docreader.utils"):
         package = ModuleType(name)
@@ -30,10 +60,7 @@ def _load_modules(checkout: Path, blobs):
         sys.modules[name] = package
     for name, expected in blobs.items():
         path = checkout.joinpath(*name.split(".")).with_suffix(".py")
-        data = path.read_bytes().replace(b"\r\n", b"\n")
-        header = f"blob {len(data)}\0".encode("ascii")
-        if hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != expected:
-            raise ValueError(f"docreader source does not match pinned commit: {name}")
+        data = verified_source(checkout, name, expected)
         module = ModuleType(name)
         module.__file__ = str(path)
         module.__package__ = name.rpartition(".")[0]
@@ -46,17 +73,24 @@ def _load_builtin(checkout: Path):
     return sys.modules["docreader.parser.pdf_parser"].PDFParser
 
 
-def _run(checkout: Path) -> None:
+class PdfPageLimit(ValueError):
+    """A long original requires a separately authorized sharding policy."""
+
+
+def read_pdf(checkout: Path, original: bytes, *, page_limit: int = MAX_PDF_PAGES,
+             text_only: bool = False) -> dict:
+    """Run inside the isolated parser process, never the API interpreter."""
     import pypdfium2 as pdfium
 
-    original = sys.stdin.buffer.read(MAX_PDF_BYTES + 1)
     if not original or len(original) > MAX_PDF_BYTES:
         raise ValueError("PDF exceeds local revision slice size limit")
     # Treat any nonblank native layer as reason not to send the whole page. W's
     # image-area heuristic may classify an image-heavy page with text as a scan.
     with pdfium.PdfDocument(original) as pdf:
-        if not 1 <= len(pdf) <= MAX_PDF_PAGES:
-            raise ValueError("PDF exceeds local revision slice page limit")
+        if len(pdf) > page_limit:
+            raise PdfPageLimit("PDF exceeds local revision slice page limit")
+        if not len(pdf):
+            raise ValueError("PDF contains no pages")
         has_native_text = []
         for page in pdf:
             try:
@@ -68,15 +102,23 @@ def _run(checkout: Path) -> None:
             finally:
                 page.close()
     parser = _load_builtin(checkout)(file_name="source.pdf", pdf_force_scanned=False)
-    document = parser.parse(original)
-    sys.stdout.buffer.write(json.dumps({
+    if text_only:
+        # Same metadata pass as WeKnora's parse_stream, without creating its
+        # temporary PDF or rendering JPEGs that a private index cannot store.
+        engine = sys.modules["docreader.parser.pdf_parser"]
+        with engine._PDFIUM_LOCK:
+            document, _ = parser._route_locked(original, include_scanned_images=False)
+    else:
+        document = parser.parse(original)
+    return {
         "source_sha256": hashlib.sha256(original).hexdigest(),
         "parser_commit": WEKNORA_COMMIT,
         "runtime_versions": {name: version(name) for name in ("pypdfium2", "Pillow", "pydantic")},
         "has_native_text": has_native_text,
         "document": document.model_dump(exclude={"chunks"}),
-    }).encode("ascii"))
+    }
 
 
 if __name__ == "__main__":
-    _run(Path(sys.argv[1]))
+    result = read_pdf(Path(sys.argv[1]), sys.stdin.buffer.read(MAX_PDF_BYTES + 1))
+    sys.stdout.buffer.write(json.dumps(result).encode("ascii"))

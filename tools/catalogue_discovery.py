@@ -16,8 +16,8 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
-from library.share_index.connector import valid_path
-from library.share_index.extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, ExtractError, extract
+from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, valid_path
+from library.share_index.extract import ExtractError, extract
 from library.source_catalog.manifest import Inventory, Item, SourceUnavailable
 
 
@@ -334,17 +334,14 @@ def front_words(text, vocab):
 
 async def inspect_sample(inv, item, vocab):
     from library.document_revisions.encrypted_input import EncryptedDocument, reject_encrypted_input
-    from pypdf import PdfReader
-    from pypdf.errors import PdfReadError
-    from io import BytesIO
 
     try:
         original = inv.read(item, MAX_FILE_BYTES)
         fmt = PurePosixPath(item.path).suffix.lower()[1:]
-        reject_encrypted_input(original, fmt)
-        if fmt == "pdf" and len(PdfReader(BytesIO(original)).pages) > 200:
-            return "long", {}
-        text = await extract(item.path, original)
+        # PDF uses the queue's page cap and skip status. Word needs preview anchors.
+        if fmt == "docx":
+            reject_encrypted_input(original, fmt)
+        text = await extract(item.path, original, source_sync=fmt == "pdf")
         inv.check_item(item)
         if not text:
             return "no_text", {}
@@ -355,8 +352,6 @@ async def inspect_sample(inv, item, vocab):
         return exc.code, {}
     except (OSError, SourceUnavailable):
         return "changed_or_unavailable", {}
-    except PdfReadError:
-        return "pdf_read_error", {}
 
 
 def compare(pairs):

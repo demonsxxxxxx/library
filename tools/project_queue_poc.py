@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from library.source_catalog import sync as pipeline
+from library.share_index.connector import HELD_MARKERS
 from library.source_catalog.manifest import Inventory, Item, SourceUnavailable
 from library.source_catalog.sync import SourceSync, _eligible
 
@@ -42,10 +43,7 @@ def sample(inv, branches, focus):
             counts[status] += 1
             if status != "pending":
                 continue
-            if any(
-                w in path
-                for w in ("历史", "备份", "作废", "旧稿", "旧版", "废弃", "样表", "待更新", "模板")
-            ):
+            if any(w in path for w in HELD_MARKERS):
                 counts["held"] += 1
                 continue
             counts["eligible"] += 1

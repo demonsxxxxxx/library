@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     share_index_source_id: str = ""
     share_index_source_label: str = ""
     share_index_catalogue: bool = False
+    share_index_body_plan: str = Field(default="", repr=False)
     # Configure the fixed broker account and a key file, never a password.
     share_index_account: str = Field(default="", repr=False)
     share_index_key_file: str = Field(default="", repr=False)

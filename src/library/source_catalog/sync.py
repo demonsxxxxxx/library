@@ -8,10 +8,8 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from library.share_index.connector import valid_path
-from library.share_index.extract import (
-    MAX_FILE_BYTES, PARSER_REVISION, SOURCE_WORD_REVISION, SUPPORTED_SUFFIXES, ExtractError, extract,
-)
+from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, valid_path
+from library.share_index.extract import DOCREADER_REVISION, ExtractError, extract
 
 from .manifest import Inventory, Item, SourceUnavailable, _now
 
@@ -31,15 +29,6 @@ CREATE TABLE IF NOT EXISTS source_revision(
 );
 CREATE INDEX IF NOT EXISTS source_content ON source_revision(digest, parser);
 """
-
-
-def _revision(path: str) -> int:
-    return SOURCE_WORD_REVISION if path.lower().endswith('.docx') else PARSER_REVISION
-
-
-def _compatible_revision(path: str) -> int:
-    # v3 only recovers failures. A successful v2 result still describes the same bytes.
-    return 2 if path.lower().endswith('.docx') and SOURCE_WORD_REVISION == 3 else _revision(path)
 
 
 def _eligible(item: Item) -> str:
@@ -118,17 +107,20 @@ class SourceSync:
             (generation, self.scope + '/', self.scope + '0'))
         changes = []
         for path, size, stamp, state, parser, old_size, old_stamp in rows:
-            current = _revision(path)
-            compatible = parser in (current, _compatible_revision(path))
-            if compatible and (old_size, old_stamp) == (size, stamp):
+            if (old_size, old_stamp) == (size, stamp):
+                # Do not silently queue a full reparse when the parser changes.
+                # Historical rows stay available for targeted repair, not retrieval.
+                if parser != DOCREADER_REVISION and state != 'pending':
+                    counts['kept'] += 1
+                    continue
                 # Catch replacements preserving both size and mtime once per local day.
                 verify = full and state in {'ready', 'no_text', 'encrypted', 'long', 'parse'}
-                if state != 'unavailable' and not verify:
+                if parser == DOCREADER_REVISION and state != 'unavailable' and not verify:
                     counts['kept'] += 1
                     continue
             status = _eligible(Item(path, False, size, int(stamp)))
             counts[status] += 1
-            changes.append((path, size, stamp, current, status))
+            changes.append((path, size, stamp, DOCREADER_REVISION, status))
         # Clear old pointers immediately, even if extraction of the replacement later fails.
         db.executemany('''INSERT INTO current_source(path,size,modified,parser,status) VALUES(?,?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified=excluded.modified,
@@ -149,7 +141,9 @@ class SourceSync:
                 b.published,s.owner FROM sync_state s CROSS JOIN binding b''').fetchone()
             current = bool(row[3] and row[3] == row[5] and not (row[4] or row[6] or row[2]))
             return {'current': current, 'last_full': row[0], 'last_run': row[1], 'error': row[2],
-                    'counts': dict(db.execute('SELECT status,count(*) FROM current_source GROUP BY status')),
+                    'counts': dict(db.execute('''SELECT CASE WHEN parser!=? AND status NOT IN ('pending','metadata')
+                        THEN 'legacy' ELSE status END AS kind,count(*) FROM current_source GROUP BY kind''',
+                        (DOCREADER_REVISION,))),
                     'history': db.execute('SELECT count(*) FROM source_revision').fetchone()[0],
                     'delta': dict(db.execute('SELECT status,count(*) FROM changes GROUP BY status'))}
 
@@ -168,11 +162,10 @@ class SourceSync:
         # Reuse text only after a fresh authorized read. Never transfer source identity.
         suffix = PurePosixPath(path).suffix.lower()
         with self.inv.connection() as db:
-            current = _revision(path)
             return db.execute('''SELECT id,status,path,body,parser FROM source_revision
-                WHERE digest=? AND parser IN (?,?) AND lower(substr(path,?))=?
-                AND status NOT IN ('parse','limit') ORDER BY (path=?) DESC,parser DESC LIMIT 1''',
-                (digest, current, _compatible_revision(path), -len(suffix), suffix, path)).fetchone()
+                WHERE digest=? AND parser=? AND lower(substr(path,?))=?
+                AND status NOT IN ('parse','limit') ORDER BY (path=?) DESC LIMIT 1''',
+                (digest, DOCREADER_REVISION, -len(suffix), suffix, path)).fetchone()
 
     def _finish(self, generation, item, status, digest, body, revision, cancelled, parser):
         with self.inv.connection() as db:
@@ -193,7 +186,7 @@ class SourceSync:
         if not work:
             return None
         generation, item = work
-        parser = _revision(item.path)
+        parser = DOCREADER_REVISION
         digest = revision = None
         body = ''
         try:
@@ -252,10 +245,10 @@ class SourceSync:
                 new = uuid4().hex
                 if not db.execute('''UPDATE current_source SET status=?,revision=?,parser=?
                     WHERE path=? AND status='parse' AND revision=? AND parser=2''',
-                    (status, new, SOURCE_WORD_REVISION, path, prior)).rowcount:
+                    (status, new, DOCREADER_REVISION, path, prior)).rowcount:
                     raise SourceUnavailable('Original revision is no longer current')
                 db.execute('INSERT INTO source_revision VALUES(?,?,?,?,?,?,?)',
-                           (new, path, digest, SOURCE_WORD_REVISION, _now(), status, body))
+                           (new, path, digest, DOCREADER_REVISION, _now(), status, body))
             counts[status] += 1
         return dict(counts)
 
@@ -273,7 +266,8 @@ class SourceSync:
             rows = db.execute('''SELECT c.path,c.size,c.modified,r.digest FROM current_source c
                 JOIN source_revision r ON c.revision=r.id AND c.path=r.path
                 WHERE c.path>=? AND c.path<? AND c.status='ready'
-                AND instr(r.body,?)>0 ORDER BY c.path''', (prefix, scope + '0', term)).fetchall()
+                AND c.parser=? AND r.parser=c.parser AND r.status='ready'
+                AND instr(r.body,?)>0 ORDER BY c.path''', (prefix, scope + '0', DOCREADER_REVISION, term)).fetchall()
         # Do not hold the SQLite read lock during network reads.
         hits = []
         for path, size, stamp, digest in rows:
