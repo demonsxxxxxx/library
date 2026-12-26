@@ -136,14 +136,18 @@ async def test_live_policy_and_generation_change(store):
         assert db.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize(("query", "body_count"), [("验收编号", 2), ("SPEC", 12)])
-async def test_search_merges_full_path_window(store, monkeypatch, query, body_count):
+def configure_pdf_search(store, monkeypatch):
     async def parse(path, data, **kwargs):
         return data.decode()
 
     monkeypatch.setattr("library.share_index.body.extract", parse)
     monkeypatch.setenv("LIBRARY_PRIVATE_OCR_QUEUE", "1")
     store.bodies = BodyQueue(store, Plan(SCOPE))
+
+
+@pytest.mark.parametrize(("query", "body_count"), [("验收编号", 2), ("SPEC", 12)])
+async def test_search_merges_full_path_window(store, monkeypatch, query, body_count):
+    configure_pdf_search(store, monkeypatch)
     paths = [f"active/Alpha/data/{i}-{query.lower()}.pdf" for i in range(26)]
     body_only = [f"active/Alpha/data/证据-{i:02}.pdf" for i in range(body_count)]
     files = dict.fromkeys(paths, b"[Page 1]\ncover")
@@ -170,6 +174,99 @@ async def test_search_merges_full_path_window(store, monkeypatch, query, body_co
     assert not store.search(f":: {query[:2]}")
     store.pause_grant()
     assert store.search(query) == path_hits
+
+
+async def test_question_scopes_paths_and_bodies_before_limit(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    question = "我要写 AB345D 中国 BLA，研制和生产情况信息表应该用哪版？"
+    project = "active/AB345D（中国BLA）"
+    others = ("active/AB345DX（中国BLA）", "active/AB345D（中国IND）")
+    named = f"{project}/data/生产情况信息表.pdf"
+    body = f"{project}/data/附件.pdf"
+    text = "[Page 1]\ncover\n[Page 2]\n研制情况信息表".encode()
+    # These shorter paths also sort first among identical full-text matches.
+    files = {f"active/A/data/{i:02}-生产情况信息表.pdf": text for i in range(25)}
+    files.update({f"{other}/data/生产情况信息表.pdf": text for other in others})
+    files[named] = b"[Page 1]\ncover"
+    files[body] = text
+    publish(store, {path: (value, 1) for path, value in files.items()})
+    with store._transaction() as db:
+        db.executemany(
+            "INSERT INTO items VALUES('one',?,1,0,1)",
+            ((path,) for path in ("active/A", project, *others)),
+        )
+    await run(store, Session(files))
+
+    path_hit = dict(id=named, path=named, excerpt=f"{len(files[named])} B")
+    body_hit = dict(id=body, path=body, excerpt="正文匹配 · 第 2 页")
+    hits = store.search(question)
+    assert len(hits) == 2
+    assert path_hit in hits
+    assert body_hit in hits
+    assert not store.search(question.replace("BLA", "NDA"))
+    assert store.search(f"{project} :: 研制情况信息表") == [body_hit]
+    assert not store.search(f"{project} :: {question}")
+    store.pause_grant()
+    assert store.search(question) == [path_hit]
+
+
+async def test_question_excludes_nested_conflicts_before_both_limits(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    project = "active/XY21（美国IND）_%"
+    other = "active/XY21（中国IND）"
+    inside = f"{project}/data"
+    path = f"{inside}/有效范围内的质量协议.pdf"
+    body = f"{inside}/附件.pdf"
+    text = "[Page 1]\n质量协议".encode()
+    files = {f"{inside}/XY22/{i:02}质量协议.pdf": text for i in range(25)}
+    files[f"{inside}/中国NDA/质量协议.pdf"] = text
+    files[f"{other}/data/质量协议.pdf"] = text
+    files[path] = b"[Page 1]\ncover"
+    files[body] = text
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    with store._transaction() as db:
+        db.executemany("INSERT INTO items VALUES('one',?,1,0,1)", [(project,), (other,)])
+    await run(store, Session(files))
+    hits = store.search("帮我找 XY21 美国 IND 阶段的《质量协议》")
+    assert {hit["path"] for hit in hits} == {path, body}
+    assert all(other not in hit["path"] for hit in store.search("帮我找美国 IND 的《质量协议》"))
+
+
+async def test_version_question_balances_title_and_body_matches_across_terms(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/Alpha/data"
+    files = {}
+    newest = []
+    for term in ("采购协议", "验收协议"):
+        text = f"[Page 1]\n{term}".encode()
+        files[f"{root}/{term}.pdf"] = (b"[Page 1]\ncover", 11)
+        files[f"{root}/{term}-x.pdf"] = (text, 9)
+        named = f"{root}/{term}-y.pdf"
+        newest.append(named)
+        files[named] = (text, 10)
+    combined = f"{root}/说明.pdf"
+    files[combined] = ("[Page 1]\n采购协议\n[Page 2]\n验收协议".encode(), 2)
+    publish(store, files)
+    await run(store, Session({p: data for p, (data, _) in files.items()}))
+    hits = store.search("采购和验收协议应该用哪版？")
+    assert [h["path"] for h in hits[:2]] == newest
+    assert [h["excerpt"] for h in hits if h["path"] == combined] == ["正文匹配 · 第 1、2 页"]
+    assert len({h["path"] for h in hits}) == len(hits) == 7
+    assert store.search("采购协议")[0]["path"] == f"{root}/采购协议.pdf"
+
+
+async def test_question_without_project_searches_globally_after_literal_miss(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    policy = "公司制度/差旅报销规定.pdf"
+    literal = "active/Alpha/data/搜索差旅报销规定.pdf"
+    body = "active/Beta/data/财务手册.pdf"
+    files = {policy: b"x", literal: b"[Page 1]\ncover", body: "[Page 1]\n差旅报销规定".encode()}
+    publish(store, {path: (value, 1) for path, value in files.items()})
+    await run(store, Session(files))
+
+    hits = store.search("差旅报销规定在哪里？")
+    assert {hit["path"] for hit in hits} == {policy, literal, body}
+    assert [hit["path"] for hit in store.search("搜索差旅报销规定")] == [literal]
 
 
 def test_body_search_probes_current_paths_after_fts(store):

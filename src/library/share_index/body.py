@@ -429,20 +429,21 @@ class BodyQueue:
         with self.store._transaction() as db:
             db.execute("BEGIN")
             matches = self.match_ids(db, query, path_filter)
-            hints = self.locations(db, query, matches)
+            hints = self.locations(db, (query,), matches)
         return [dict(id=path, path=path, excerpt=hint) for path, hint in hints.items()]
 
-    def match_ids(self, db, query: str, path_filter: str = "") -> dict[str, int]:
+    def match_ids(self, db, query: str, path_filter: str = "", *, scoped: bool = False) -> dict[str, int]:
         """Rank authorized current paths in the caller's read snapshot."""
         query = query.strip()
         if len(query) < 3:
             return {}
         phrase = 'text : "' + query.replace('"', '""') + '"'
         path_filter = path_filter.strip()
+        bounds = "AND in_question_scope(j.path)" if scoped else ""
         # Keep FTS ahead of the path tables even before SQLite has statistics.
         # Check the current item and grant for each match before applying LIMIT.
         rows = db.execute(
-            """SELECT j.path,d.id FROM binding b
+            f"""SELECT j.path,d.id FROM binding b
             JOIN body_plan p ON p.generation=b.published AND p.policy=?
             JOIN saved_grant g ON g.state='active'
             CROSS JOIN content_fts
@@ -451,27 +452,33 @@ class BodyQueue:
                 AND lower(substr(j.path,-length(d.suffix)))=d.suffix
             CROSS JOIN items i ON i.generation=b.published AND i.path=j.path AND i.size=j.size AND i.modified=j.modified
             WHERE b.root=? AND j.parser=? AND content_fts MATCH ?
-            AND (?='' OR instr(lower(j.path),lower(?))) ORDER BY rank, j.path LIMIT 25""",
+            AND (?='' OR instr(lower(j.path),lower(?))) {bounds} ORDER BY rank, j.path LIMIT 25""",
             (self.plan.key, "broker:" + self.store.source, DOCREADER_REVISION, phrase, path_filter, path_filter),
         )
         return dict(rows)
 
-    def locations(self, db, query: str, matches: dict[str, int]) -> dict[str, str]:
+    def locations(self, db, terms: tuple[str, ...], matches: dict[str, int]) -> dict[str, str]:
         """Locate the phrase in selected documents. Return hints only."""
         locations = {}
         if self.ocr and matches:
             from .ocr_queue import pages
 
-            folded = query.strip().casefold()
+            folded = [term.strip().casefold() for term in terms if len(term.strip()) >= 3]
             for path, key in matches.items():
                 if key in locations or not path.lower().endswith('.pdf'):
                     continue
                 locations[key] = '正文匹配'
                 text = db.execute('SELECT text FROM body_content WHERE id=?', (key,)).fetchone()[0]
                 try:
-                    found = [str(n) for n, value in pages(text).items() if folded in value.casefold()]
+                    found = []
+                    for number, value in pages(text).items():
+                        page = value.casefold()
+                        if any(term in page for term in folded):
+                            found.append(str(number))
+                            if len(found) == 6:
+                                break
                 except ExtractError:
                     continue
                 if found:
-                    locations[key] = '正文匹配 · 第 ' + '、'.join(found[:6]) + ' 页'
+                    locations[key] = '正文匹配 · 第 ' + '、'.join(found) + ' 页'
         return {path: locations.get(key, '正文匹配') for path, key in matches.items()}

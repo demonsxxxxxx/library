@@ -653,7 +653,12 @@ async def test_catalogue_publication_delta_and_source_fence(scheduled, monkeypat
         assert delta == dict(source_id=cfg.share_index_source_id, files=5200, folders=3, added=1,
                              modified=1, missing=1, scanned=3)
         assert not await _search(client, "one/0.jpg") and await _search(client, "new.jpg")
+        question = "帮我找一下《new.jpg》的原件"
+        stale = await client.post(URL + "/search", json={"query": question}, headers={"X-Share-Source": "old"})
+        assert stale.status_code == 412 and stale.headers["cache-control"] == "no-store"
+        assert await _search(client, question) == [dict(id="one/new.jpg", path="one/new.jpg", excerpt="24 B")]
         assert (await client.delete(URL + "/index")).json()["catalogue"]["files"] == 0
+        assert not await _search(client, question)
         assert not await _search(client, "new.jpg")
 
 

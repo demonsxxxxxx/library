@@ -1,17 +1,32 @@
 """SMB catalogue with optional scoped extraction and publication after release."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import datetime, timezone
+from itertools import zip_longest
 
 from library.share_index.connector import CatalogueSession, ConnectorError
 from library.share_index import partitions
+from library.share_index.question import QuestionScope, prefers_recent, question_terms
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
 _RESULT_LIMIT = 25
 _PATH_PREFIX = 15
+
+
+def _interleave(groups: list[dict]) -> dict:
+    """Give each phrase a turn at every rank, retaining the first occurrence."""
+    if len(groups) == 1:
+        return groups[0]
+    ranked = {}
+    for row in zip_longest(*(group.items() for group in groups)):
+        for entry in row:
+            if entry is not None:
+                ranked.setdefault(*entry)
+    return ranked
 
 
 class CatalogueStore(IndexStore, InventoryLedger):
@@ -51,37 +66,98 @@ class CatalogueStore(IndexStore, InventoryLedger):
     def search(self, query: str) -> list[dict]:
         if self.bodies and '::' in query:
             return self.bodies.matches(query)
+        with self._transaction() as db:
+            # Incremental refresh can replace items within one generation.
+            db.execute("BEGIN")
+            hits = self._search_terms(db, (query,))
+            if hits:
+                return hits
+            terms = question_terms(query)
+            if not terms:
+                return []
+            scope = QuestionScope.parse(query)
+            scopes = []
+            if scope.codes or scope.stages:
+                rows = db.execute(
+                    """SELECT i.path FROM items i JOIN binding b ON b.published=i.generation
+                    WHERE b.root=? AND i.directory=1""", ("broker:" + self.source,),
+                )
+                scopes = scope.directories(row[0] for row in rows)
+                if not scopes:
+                    return []
+                # Test each FTS match against its ancestors, not every root in
+                # the catalogue. A subdirectory may introduce a conflicting ID.
+                roots = set(scopes)
+
+                def in_scope(path: str) -> bool:
+                    directory = path.rpartition('/')[0]
+                    parent = directory
+                    while parent:
+                        if parent in roots:
+                            return parent == directory or scope.matches(directory)
+                        parent = parent.rpartition('/')[0]
+                    return False
+
+                db.create_function("in_question_scope", 1, in_scope)
+            return self._search_terms(db, terms, tuple(scopes), question=query)
+
+    def _path_metadata(self, db, query: str, scopes: tuple[str, ...]) -> dict[str, tuple[str, int]]:
         # SQLite lower() folds ASCII letters only. Skip per-path folding when
         # it cannot change whether the literal matches.
         match = "instr(i.path, ?)"
         if any(c.isascii() and c.isalpha() for c in query):
             match = "instr(lower(i.path), lower(?))"
-        with self._transaction() as db:
-            # Incremental refresh can replace items within one generation.
-            db.execute("BEGIN")
-            # item_types covers generation, directory and path. Look up file
-            # sizes only for the short list, even after SQLite runs ANALYZE.
-            rows = db.execute(
-                f"""WITH candidates AS (
-                    SELECT i.generation,i.path FROM items i JOIN binding b ON b.published=i.generation
-                    WHERE i.directory=0 AND b.root=? AND {match}
-                    ORDER BY length(i.path),i.path LIMIT ?
-                )
-                SELECT c.path,f.size FROM candidates c CROSS JOIN items f
-                ON f.generation=c.generation AND f.path=c.path
-                ORDER BY length(c.path),c.path""",
-                ("broker:" + self.source, query, _RESULT_LIMIT),
+        # Each non-overlapping directory drives its own indexed path range.
+        # '/' sorts immediately before '0', including for literal % and _.
+        directories = ""
+        bounds = ""
+        params = ()
+        if scopes:
+            directories = "json_each(?) s CROSS JOIN"
+            bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'"
+            match += " AND in_question_scope(i.path)"
+            params = (json.dumps(scopes),)
+        # item_types covers generation, directory and path. Look up file
+        # sizes only for the short list, even after SQLite runs ANALYZE.
+        rows = db.execute(
+            f"""WITH candidates AS (
+                SELECT i.generation,i.path FROM {directories} items i JOIN binding b ON b.published=i.generation
+                WHERE i.directory=0 AND b.root=? {bounds} AND {match}
+                ORDER BY length(i.path),i.path LIMIT ?
             )
-            sizes = {path: f"{size:,} B" for path, size in rows}
-            selected = list(sizes)
-            locations = {}
-            if self.bodies:
-                matches = self.bodies.match_ids(db, query)
-                # A high-ranking text match can also be far down the path list.
-                order = dict.fromkeys([*selected[:_PATH_PREFIX], *matches, *selected])
-                selected = list(order)[:_RESULT_LIMIT]
-                visible = {path: matches[path] for path in selected if path in matches}
-                locations = self.bodies.locations(db, query, visible)
+            SELECT c.path,f.size,f.modified FROM candidates c CROSS JOIN items f
+            ON f.generation=c.generation AND f.path=c.path
+            ORDER BY length(c.path),c.path""",
+            (*params, "broker:" + self.source, query, _RESULT_LIMIT),
+        )
+        return {path: (f"{size:,} B", int(modified)) for path, size, modified in rows}
+
+    def _search_terms(self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "") -> list[dict]:
+        paths = [self._path_metadata(db, term, scopes) for term in terms]
+        metadata = _interleave(paths)
+        sizes = {path: size for path, (size, _) in metadata.items()}
+        selected = list(sizes)[:_RESULT_LIMIT]
+        locations = {}
+        if self.bodies:
+            bodies = [self.bodies.match_ids(db, term, scoped=bool(scopes)) for term in terms]
+            matches = _interleave(bodies)
+            corroborated = {}
+            if question:
+                # For natural questions, lead with same-phrase filename and
+                # body matches. Recency orders reads only for version requests.
+                recent = prefers_recent(question)
+                groups = []
+                for term, names, texts in zip(terms, paths, bodies, strict=True):
+                    both = [p for p in texts if p in names and term.casefold() in p.rsplit('/', 1)[-1].casefold()]
+                    if recent:
+                        both.sort(key=lambda p: names[p][1], reverse=True)
+                    groups.append(dict.fromkeys(both))
+                corroborated = _interleave(groups)
+            # A high-ranking text match can also be far down the path list.
+            order = dict.fromkeys([*corroborated, *selected[:_PATH_PREFIX], *matches, *selected])
+            selected = list(order)[:_RESULT_LIMIT]
+            visible = {path: matches[path] for path in selected if path in matches}
+            locations = self.bodies.locations(db, terms, visible)
 
         hits = []
         for path in selected:
