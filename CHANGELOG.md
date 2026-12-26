@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- 2026-12-26 · 补充企业入口会话隔离验收。共享 stdio 的合成实验复现了旧候选跨会话复用。临时会话检查通过工作区切换、同名会话重建和批读校验。桌面路由与模型目录等 16 项定向测试通过。真实账号下的文件撤权待验。[隔离验收](docs/SEARCH_ARCHITECTURE.zh-CN.md#合成材料联调)
+- 2026-12-26 · 更新企业检索设计文档和逐次变更记录约定。DeepSeek 离线知识编译待实现。GPT-6 Luna 在线调查已通过有效原件与缺证两项合成联调。公盘沿用按需 PaddleOCR，两条模型输入链路均排除公盘 OCR 数据。企业桌面原件复开与撤权待验。[总图](README.zh-CN.md#企业检索架构) · [数据流](docs/SEARCH_ARCHITECTURE.zh-CN.md)
+
 ### Removed
 
 - Docker assets removed: `Dockerfile`, `docker-compose.yml`, `.dockerignore`,

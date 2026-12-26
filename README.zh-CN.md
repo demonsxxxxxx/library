@@ -13,6 +13,41 @@
 
 ## 架构
 
+### 企业检索架构
+
+企业入口采用基于 DeepSeek Harness 的 InnovateX Harness。**DeepSeek 离线编译知识，GPT-6 Luna 在线调查和回答，PaddleOCR 按需补识别。** Library 管理访问权限、检索、原件与引用。
+
+```mermaid
+flowchart TB
+    U["用户原问"] --> H["InnovateX Harness · Agent Loop"]
+    H <-->|"仅传获准内容，排除公盘 OCR 数据"| L["在线模型 · GPT-6 Luna<br/>DSH-Assistant<br/>检索决策、证据判断与回答"]
+    H <-->|"核对工作区与会话候选"| C["MCP Connector · stdio"]
+    C <--> T["Library 只读工具<br/>搜索与原件回读"]
+    T --> G["Library · 核验身份与可见范围"]
+    G --> S["检索与排序"]
+    G --> R["回读修订、定位原文与校验引用"]
+    S --> I[("路径与正文索引")]
+    R --> F[("获准访问的原件")]
+    F --> A["增量扫描"]
+    A -->|"清单"| I
+    A -->|"计划内文件"| P["WeKnora DocReader"]
+    P --> I
+    P -->|"扫描页或图片区域"| O["识别模型 · PaddleOCR"]
+    O --> I
+    I -.->|"获准的变更片段，排除公盘 OCR 数据"| D["离线模型 · DeepSeek<br/>编译别名、用途和文档关系"]
+    D -.-> K[("带来源的知识索引")]
+    S -.-> K
+    classDef online fill:#ede9fe,stroke:#7c3aed,color:#3b0764
+    classDef offline fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
+    classDef ocr fill:#ffedd5,stroke:#c2410c,color:#7c2d12
+    class L online
+    class D offline
+    class O ocr
+```
+
+图示为企业接入设计。虚线标出待建设的知识编译链路。只读 MCP 工具已用合成材料完成隔离联调。
+实际公盘由所有者专用入口访问。公盘 OCR 补文仅在私有索引内检索定位。[离线编译与在线调查详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
+
 ### 当前可用的两条数据路径
 
 ```text
@@ -56,8 +91,8 @@ Library 重新打开当前授权修订，核对原文和位置后才能引用。
 权限检查、检索排序、原文定位和[引用校验](src/library/agent/citation_manifest.py)由 Library 负责，版本选择规则也留在检索层。
 外部 Agent 可通过 REST、CLI 或 MCP 直接检索和阅读，无需再启动一轮 Library 问答。
 
-后续若替换执行循环，**优先评估 [Pi Agent Core](https://github.com/earendil-works/pi/tree/main/packages/agent)**，
-只考虑其可嵌入内核，不引入完整编程助手。Pi 尚未接入。DeepSeek Harness 可作为外部调用方，Library 不依赖它。
+企业接入采用 InnovateX Harness 的 MCP Connector。在线调查由 Luna 调度搜索和回读，
+Library 返回授权范围内的证据，DeepSeek 负责离线知识编译。现有 Python Agent 继续服务上传库。
 
 ## 技术路线与进度
 
@@ -69,8 +104,8 @@ Library 重新打开当前授权修订，核对原文和位置后才能引用。
 | 2. 解析与定位 | 公盘 PDF、DOCX 按内容和解析版本复用 DocReader 结果。可选 PDF 补识别最多并发两次请求，按原页顺序保存进度。上传库可按页、段落或表格回读。 | 分开核对路径数、去重 PDF 数和待复核页。抽查扫描表格、混合页、图注及超限文件。 |
 | 3. 项目与版本 | **试点**：在本机[分析命名规律](docs/CATALOGUE_DISCOVERY.md)，按项目、地区与交付阶段[登记和检索当前稿](docs/PROJECT_QUEUE_POC.md)，[核对两类 Word 表单的字段位置](docs/PROJECT_FORM_PILOT.md)。 | 识别用途不明的目录，分开保存业务版本记录与文件修订。内部稿不能证明已递交。 |
 | 4. 检索 | 默认词法检索；可选 PDF / [Word 正文召回](docs/WORD_REVISION_RECALL.md)、向量召回和重排序，已有 RRF 排名融合。[WeKnora 检索试点](docs/WEKNORA_RETRIEVAL_PILOT.md)仅用于已核对的上传样本。 | 分别验证关键词和向量召回，核对原件定位及失效版本拦截，再决定是否切换默认检索。 |
-| 5. Agentic Search | Python 支持多轮检索、原文读取、引用校验和取消；已有 Web、CLI、REST 和 MCP 入口。 | 先让直接检索和调查问答复用同一套证据，再对照 Python 与 Pi 的效果、延迟和维护成本。 |
-| 6. 项目 Wiki | 已有目录、标签、关联和调查笔记。 | 构建项目主题页，按来源变化增量更新，结论保留原件引用和冲突记录。 |
+| 5. Agentic Search | 上传库已有 Python 多轮调查。企业 Harness 已用合成材料验证只读搜索、批量回读、缺证回答和会话隔离方案。 | 在企业桌面验证账号、工具发现、引用复开与撤权。 |
+| 6. 知识编译 | 上传库已有目录、标签、关联与调查笔记。 | 由 DeepSeek 增量编译带来源的别名、用途与关系。按实际复用需求评估 Wiki 主题页。 |
 
 **如何验收：** 公盘侧用扫描表内的词查正文，按返回路径和页码打开原件。上传库侧用不提示文件名或版本的问题，
 验收项目范围、当前稿、引文定位和证据不足时的回答。见[检索回归用例](docs/SEARCH_ACCEPTANCE.md)。
@@ -336,7 +371,7 @@ journal 召回会在读取时校验引用 entry:如果旧笔记指向已删除 e
 - 30 条端到端报告对比:ReAct 赢 26 条,one-shot RAG 赢 2 条,平 2 条,
   timeout 1 条。
 
-这组报告对比的是 Python 多轮调查与单次 RAG。公盘试点的检索质量和 Pi 运行时的表现需要单独评测。
+这组报告对比的是 Python 多轮调查与单次 RAG。公盘试点与企业 Harness 的问答效果需用业务原问另行验证。
 
 ### Discovery(减少 agent 循环次数)
 

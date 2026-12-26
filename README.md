@@ -15,6 +15,13 @@ or table behind an answer. A departmental file share is the first large-scale pi
 
 ## Architecture
 
+The enterprise design uses DeepSeek for offline knowledge compilation and
+GPT-6 Luna (`DSH-Assistant`) for online investigation and answers in InnovateX
+Harness. Library owns retrieval, authorization and source verification.
+Share OCR data stays in the private index for search and source location.
+The isolated Harness pilot tested per-session checks before batch reads.
+[Architecture diagram](README.zh-CN.md#企业检索架构) · [Data flows](docs/SEARCH_ARCHITECTURE.zh-CN.md)
+
 ### Two data paths today
 
 ```text
@@ -77,9 +84,9 @@ also belongs in the retrieval layer.
 External agents can search and read through REST, CLI or MCP without starting
 a second investigation.
 
-If we replace the loop, **[Pi Agent Core](https://github.com/earendil-works/pi/tree/main/packages/agent)
-is the first candidate**. We would embed the core, not the coding assistant.
-Pi is not integrated today. DeepSeek Harness is a possible external client, not a dependency.
+The enterprise integration uses the existing MCP Connector in InnovateX
+Harness, built on DeepSeek Harness. The Python agent serves uploaded
+material. Private share access stays with the owner.
 
 ## Roadmap and status
 
@@ -92,8 +99,8 @@ Pi is not integrated today. DeepSeek Harness is a possible external client, not 
 | 2. Parsing and source locations | The share queue reuses PDF and DOCX results by content and reader revision. Optional PDF completion allows two requests in flight and checkpoints in physical page order. Uploads support page, paragraph and table reads. | Count paths, distinct PDFs and pages needing review separately. Check scanned tables, mixed pages, captions and size limits against originals. |
 | 3. Projects and versions | **Pilot:** [Discover naming patterns](docs/CATALOGUE_DISCOVERY.md), [register and search current drafts](docs/PROJECT_QUEUE_POC.md) by project, region and delivery phase, and [verify labels in two Word forms](docs/PROJECT_FORM_PILOT.md). | Resolve ambiguous folders and retain business version history separately from file revisions. A draft is not proof of submission. |
 | 4. Retrieval | Lexical search by default, RRF-style rank fusion, optional PDF and [Word passage recall](docs/WORD_REVISION_RECALL.md), vector recall and reranking. [WeKnora retrieval pilot](docs/WEKNORA_RETRIEVAL_PILOT.md) for paired uploads. | Verify keyword and vector retrieval separately. Measure exact source locations and stale-version rejection before changing the default. |
-| 5. Agentic search | Multi-turn search, source reads, citation checks and cancellation in Python. Web, CLI, REST and MCP entry points. | Share the same evidence between direct search and investigation. Compare Python and Pi on quality, latency and maintenance cost. |
-| 6. Project wiki | Catalogs, tags, relationships and investigation notes. | Build topic pages and update them as sources change, preserving original references and conflicting evidence. |
+| 5. Agentic search | The Python agent investigates uploads. Isolated Harness tests verified read-only search, batch reads and missing-evidence answers on synthetic documents. | Verify account identity, tool discovery, citation reopening and revocation in the enterprise desktop app. |
+| 6. Knowledge compilation | Upload catalogs, tags, relations and investigation notes. | Compile source-linked aliases, document roles and relations incrementally with DeepSeek. Evaluate optional wiki pages for recurring questions. |
 
 **Verify retrieval:** search for a phrase inside a scanned table on the share and
 open the reported page. For uploads, ask natural questions without filenames or
@@ -340,7 +347,7 @@ Latest local validation on SciFact 300:
   one-shot RAG in 26/30 cases, with 2 one-shot RAG wins, 2 ties, and 1 timeout.
 
 The report comparison used a local one-shot baseline on SciFact. The share
-pilot and Pi runtime need separate evaluation.
+pilot and enterprise Harness require separate evaluation on business questions.
 
 ## CLI Surface
 

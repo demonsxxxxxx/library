@@ -4,6 +4,17 @@ Library is a local-first document parsing and retrieval engine. A user can
 find and open a file without an LLM. The Python agent adds multi-step
 investigation for uploaded material. It is one client of the engine.
 
+## Enterprise search design
+
+InnovateX Harness uses GPT-6 Luna (`DSH-Assistant`) to choose searches and
+source reads, assess evidence and answer. DeepSeek handles offline knowledge
+compilation in the target architecture. Library controls authorization,
+retrieval, revision identity and citation checks. PaddleOCR supplies text
+for selected PDF regions during indexing. Private share OCR data stays in
+the private index. Both model input paths exclude OCR data and mixed text
+whose origin cannot be established.
+[Overview](README.zh-CN.md#企业检索架构) · [Offline and online flows](docs/SEARCH_ARCHITECTURE.zh-CN.md)
+
 ## Where a document goes
 
 | Source | What persists | How to verify a hit |
@@ -493,17 +504,21 @@ Important retrieval tools:
   model-authored SQL.
 - `analyze_container`: inspect archive members without fully flattening every possible nested item into the main library.
 
-### 5.1 MCP Read-Only Surface
+### 5.1 MCP tool surfaces
 
-`library mcp` / `library-mcp` runs a stdio MCP server for external
-agents. It reuses the same registered tool schemas and handlers, but exposes
-only read-only retrieval tools: `recall_knowledge`, `read_files`,
-`search_metadata`, `search_journal`, `read_entries_metadata`, `list_folder`,
-`list_catalogs`, `read_catalog`, `resolve_tag`, and `materialize_view`.
-Write-side tools, artifact generators, logs, SQL execution, and archive
-analysis remain internal to the Library agent/API surface unless they are
-explicitly added later. MCP calls use synthetic `mcp-*` tool contexts and do
-not write conversation history or journal memory.
+The stdio server (`library mcp` or `library-mcp`) lists both registered
+read-only agent tools and workflow tools. The latter include `ask_library`,
+upload, download and export operations. The backend MCP route dispatches
+the read-only agent subset with a per-call tool context.
+[Tool definitions](src/library/mcp_server.py) · [Backend routes](src/library/api/routes_mcp.py)
+
+An isolated Harness test exposed only search and batch reads to the agent
+over synthetic share data. Multiple agents can share one stdio process.
+The test host tracked search results per live agent and checked every ID
+before dispatch. A scope change invalidated previous candidates. The owner
+pilot also requires Library to verify the caller, source revision and current
+authorization on read and reopen. The general MCP surface operates on the
+upload library. [Share isolation checks](docs/SEARCH_ACCEPTANCE.md#verify-the-private-catalogue-separately)
 
 ### 5.2 Optional Semantic Recall and Rerank
 
