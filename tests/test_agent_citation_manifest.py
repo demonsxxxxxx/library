@@ -132,6 +132,19 @@ def test_finish_research_rejects_citations_without_a_prior_source_read() -> None
     assert error["guard"] == "citations_without_source_read"
 
 
+def test_location_hint_cannot_substitute_for_a_successful_read() -> None:
+    hint = "正文匹配 · 第 2 页"
+    search = {
+        "name": "share_search",
+        "result": {"hits": [{"id": ENTRY_ID, "excerpt": hint}]},
+        "error": None,
+    }
+    manifest, error = prepare_finish_citation_manifest(_finish_call(quote=hint, page=2), [search])
+    assert manifest == []
+    assert error is not None
+    assert error["guard"] == "citations_without_source_read"
+
+
 def test_finish_research_rejects_an_unresolved_read_failure() -> None:
     error = runtime._finish_research_preflight(
         _finish_call(quote="B50KS 产品定位定义"),
