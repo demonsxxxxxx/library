@@ -1,0 +1,223 @@
+"""Regression cases for the synthetic DeepSeek replay, including stale source hints."""
+
+from dataclasses import replace
+
+import pytest
+
+from tools.knowledge_compilation_pilot import CompilationPilot, Fragment
+
+
+TERM = Fragment(
+    id="term",
+    scope="现场",
+    subject="服务点",
+    title="交接用语",
+    revision="r1",
+    locator="p2",
+    text="班组说的小票，对应付款凭证。",
+    origin="synthetic",
+    allowed=True,
+)
+GUIDE = replace(TERM, id="guide", title="业务说明", text="付款凭证的受理条件见办理细则 BK-314。")
+RULE = replace(TERM, id="rule", subject="中心", title="办理细则 BK-314", text="周三受理。")
+
+
+def row(doc, *, aliases=None, refs=None, quote=None):
+    return dict(
+        id=doc.id,
+        role="术语" if aliases else "导航",
+        aliases=aliases or [],
+        refs=refs or [],
+        quote=doc.text if quote is None else quote,
+    )
+
+
+def test_only_exact_scoped_terms_with_current_provenance():
+    pilot = CompilationPilot()
+    other = replace(TERM, id="other", text="小票对应进场单。")
+    first, second = pilot.refresh([TERM, other], rules="1")
+    hint = pilot.publish(first, row(TERM, aliases=[["小票", "付款凭证"], ["付款凭证", "小票"]]))
+    assert hint.rejected == ("alias",)
+    assert hint.source is first and hint.source.locator == "p2"
+    assert TERM.text[hint.start : hint.start + len(hint.quote)] == hint.quote
+    assert not pilot.alternatives("另一范围", TERM.subject, "小票")
+    assert not pilot.alternatives(TERM.scope, "另一主体", "小票")
+    assert not pilot.alternatives(TERM.scope, TERM.subject, "小票要放哪？")
+    second_hint = pilot.publish(second, row(other, aliases=[["小票", "进场单"]]))
+    assert pilot.alternatives(TERM.scope, TERM.subject, "小票") == {
+        "付款凭证": [hint],
+        "进场单": [second_hint],
+    }
+    assert pilot.refresh([TERM], rules="1") == []
+    assert pilot.alternatives(TERM.scope, TERM.subject, "小票") == {"付款凭证": [hint]}
+
+
+@pytest.mark.parametrize(
+    "field", ["title", "text", "subject", "scope", "revision", "locator", "rules"]
+)
+def test_input_change_recompiles_only_changed_sources(field):
+    pilot = CompilationPilot()
+    ticket, other = pilot.refresh([TERM, GUIDE], rules="1")
+    result = row(TERM, aliases=[["小票", "付款凭证"]])
+    pilot.publish(ticket, result)
+    pilot.publish(other, row(GUIDE, refs=["BK-314"]))
+    assert pilot.refresh([GUIDE, TERM], rules="1") == []
+    if field == "rules":
+        new, new_other = pilot.refresh([TERM, GUIDE], rules="2")
+        assert new_other.fingerprint != other.fingerprint
+    else:
+        edited = replace(TERM, **{field: getattr(TERM, field) + "2"})
+        (new,) = pilot.refresh([edited, GUIDE], rules="1")
+    assert new.fingerprint != ticket.fingerprint
+    assert not pilot.alternatives(TERM.scope, TERM.subject, "小票")
+    with pytest.raises(ValueError, match="Stale"):
+        pilot.publish(ticket, result)
+
+
+@pytest.mark.parametrize("origin", ["ocr", "mixed", "unknown", "native"])
+def test_only_allowed_synthetic_fragments_enter_the_pilot(origin):
+    pilot = CompilationPilot()
+    assert (
+        pilot.refresh([replace(TERM, origin=origin), replace(GUIDE, allowed=False)], rules="1")
+        == []
+    )
+
+
+def test_revoke_readd_and_failed_refresh_fence_the_previous_inventory():
+    pilot = CompilationPilot()
+    (ticket,) = pilot.refresh([TERM], rules="1")
+    candidate = row(TERM, aliases=[["小票", "付款凭证"]])
+    assert not pilot.refresh([replace(TERM, allowed=False)], rules="1")
+    (new,) = pilot.refresh([TERM], rules="1")
+    with pytest.raises(ValueError, match="Stale"):
+        pilot.publish(ticket, candidate)
+    pilot.publish(new, candidate)
+    with pytest.raises(ValueError, match="Missing"):
+        pilot.refresh([replace(TERM, allowed=False), replace(GUIDE, revision="")], rules="1")
+    assert not pilot.alternatives(TERM.scope, TERM.subject, "小票")
+    with pytest.raises(ValueError, match="Stale"):
+        pilot.read_order(TERM.scope, [new])
+    with pytest.raises(ValueError, match="Duplicate"):
+        pilot.refresh([TERM, TERM], rules="1")
+
+
+def test_quote_identity_and_individual_fields():
+    pilot = CompilationPilot()
+    dup = replace(TERM, id="second", text=TERM.text * 2)
+    term, other = pilot.refresh([TERM, dup], rules="1")
+    with pytest.raises(ValueError, match="Mismatched"):
+        pilot.publish(term, row(dup))
+    with pytest.raises(ValueError, match="literal"):
+        pilot.publish(term, row(TERM, quote=TERM.text.replace("，", "")))
+    with pytest.raises(ValueError, match="literal"):
+        pilot.publish(other, row(dup, quote=TERM.text))
+    with pytest.raises(ValueError, match="lists"):
+        pilot.publish(term, {**row(TERM), "aliases": "小票"})
+    hint = pilot.publish(term, row(TERM, aliases=[[], [None, "付款凭证"], ["小票", "发票"]]))
+    assert hint.aliases == () and hint.rejected == ("alias",) * 3
+    with pytest.raises(ValueError, match="Duplicate"):
+        pilot.publish(term, row(TERM))
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "expected"),
+    [
+        ("旧称小票对应付款凭证，现已停用。", "小票对应付款凭证", ()),
+        ("小票和付款凭证要分别保存。", None, ()),
+        ("小票代号为付款凭证。", None, ()),
+        ("付款凭证叫作小票。", None, (("小票", "付款凭证"),)),
+        ("付款凭证，柜台平时就叫小票。", None, (("小票", "付款凭证"),)),
+        ("演练时把付款凭证临时叫作小票。", None, ()),
+        ("旧规把付款凭证俗称为小票，现已改用新称呼。", None, ()),
+        ("曾提议将付款凭证简称为小票，提议未获通过。", "付款凭证简称为小票", ()),
+        ("柜台用语｜系统名称｜岗位\n小票｜付款凭证｜柜员", None, (("小票", "付款凭证"),)),
+    ],
+)
+def test_literal_cooccurrence_does_not_establish_direction(text, quote, expected):
+    pilot = CompilationPilot()
+    doc = replace(TERM, text=text)
+    (ticket,) = pilot.refresh([doc], rules="1")
+    result = row(doc, aliases=[["小票", "付款凭证"], ["付款凭证", "小票"]], quote=quote)
+    assert pilot.publish(ticket, result).aliases == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken", "formal"),
+    [
+        ("去年封单指订单取消，今年起改指订单锁定。", "封单", "订单取消"),
+        ("把钱打出去指款项支付，款项收取则是资金转入。", "把钱打出去", "款项收取"),
+    ],
+)
+def test_earlier_meaning_or_cue_in_another_clause_is_not_a_match(text, spoken, formal):
+    pilot = CompilationPilot()
+    doc = replace(TERM, text=text)
+    (ticket,) = pilot.refresh([doc], rules="1")
+    hint = pilot.publish(ticket, row(doc, aliases=[[spoken, formal]]))
+    assert not hint.aliases and hint.rejected == ("alias",)
+
+
+def test_recheck_both_sides_of_reference_before_budgeted_read():
+    pilot = CompilationPilot()
+    reply = replace(TERM, id="reply")
+    elsewhere = replace(RULE, id="outside", scope="其他")
+    docs = [TERM, reply, GUIDE, RULE, elsewhere]
+    one, two, source, target, outside = pilot.refresh(docs, rules="1")
+    pilot.publish(one, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(source, row(GUIDE, refs=["BK-314", "BK-314", "BK-3141"]))
+    assert pilot.targets(source, "BK-314") == (target,)
+    ranked = [one, two, source]
+    assert pilot.read_order(TERM.scope, ranked) == ranked
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == [one, source, target]
+    assert pilot.read_order(TERM.scope, [one, source, two]) == [one, source, target]
+    with pytest.raises(ValueError, match="scope"):
+        pilot.read_order(TERM.scope, [one, outside])
+    pilot.refresh([*docs, replace(RULE, id="copy")], rules="1")
+    assert len(pilot.targets(source, "BK-314")) == 2
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+    pilot.refresh([TERM, reply, GUIDE, replace(RULE, allowed=False)], rules="1")
+    assert pilot.targets(source, "BK-314") == ()
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+    with pytest.raises(ValueError, match="Stale"):
+        pilot.read_order(TERM.scope, [target])
+    pilot.refresh([*docs[:3], replace(RULE, revision="r2")], rules="1")
+    (fresh,) = pilot.targets(source, "BK-314")
+    assert fresh.revision == "r2" and fresh is not target
+    pilot.refresh([RULE], rules="1")
+    with pytest.raises(ValueError, match="Stale"):
+        pilot.targets(source, "BK-314")
+
+
+def test_unrelated_or_conflicting_alias_cannot_promote_a_late_link():
+    pilot = CompilationPilot()
+    noise = replace(TERM, id="second", text="小票对应收货单。")
+    one, two, third, _ = pilot.refresh([TERM, noise, GUIDE, RULE], rules="1")
+    pilot.publish(third, row(GUIDE, refs=["BK-314"]))
+    pilot.publish(two, row(noise, aliases=[["小票", "收货单"]]))
+    ranked = [one, two, third]
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+    pilot.publish(one, row(TERM, aliases=[["小票", "付款凭证"]]))
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        ("原按 BK-314，现改按 XY-456。", "原按 BK-314"),
+        ("原按 BK-314，现改按 XY-456。", None),
+        ("详情见 BK-314-8。", "详情见 BK-314"),
+        ("依据已撤销的 BK-314。", "BK-314"),
+    ],
+)
+def test_shortened_or_incomplete_reference_cannot_displace_a_candidate(text, quote):
+    pilot = CompilationPilot()
+    doc = replace(GUIDE, text=text)
+    source, term, _ = pilot.refresh([doc, TERM, RULE], rules="1")
+    pilot.publish(source, row(doc, refs=["BK-314"], quote=quote))
+    assert pilot.read_order(doc.scope, [source, term]) == [source, term]
+
+
+def test_source_number_is_not_an_outgoing_reference():
+    pilot = CompilationPilot()
+    doc = replace(GUIDE, title="说明 BK-314")
+    source, _ = pilot.refresh([doc, RULE], rules="1")
+    assert pilot.publish(source, row(doc, refs=["BK-314"])).refs == ()
