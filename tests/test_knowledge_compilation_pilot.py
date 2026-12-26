@@ -1,5 +1,6 @@
 """Regression cases for the synthetic DeepSeek replay, including stale source hints."""
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -50,6 +51,88 @@ def test_only_exact_scoped_terms_with_current_provenance():
     }
     assert pilot.refresh([TERM], rules="1") == []
     assert pilot.alternatives(TERM.scope, TERM.subject, "小票") == {"付款凭证": [hint]}
+
+
+def test_checkpoint_restarts_with_only_current_verified_work(tmp_path):
+    path = tmp_path / "compiled.json"
+    first = CompilationPilot(checkpoint=path)
+    docs = [TERM, GUIDE, RULE]
+    term, guide, rule = first.refresh(docs, rules="1")
+    first.publish(term, row(TERM, aliases=[["小票", "付款凭证"], ["小票", "模型臆造"]]))
+    first.publish(guide, row(GUIDE, refs=["BK-314"]))
+    first.checkpoint()
+    assert "模型臆造" not in path.read_text("utf-8")
+
+    restarted = CompilationPilot(checkpoint=path)
+    (pending,) = restarted.refresh(docs, rules="1")
+    assert pending.id == rule.id
+    with pytest.raises(ValueError, match="Stale"):
+        restarted.publish(rule, row(RULE))
+    (hint,) = restarted.alternatives(TERM.scope, TERM.subject, "小票")["付款凭证"]
+    assert hint.source is not term and hint.source.fingerprint == term.fingerprint
+    assert hint.rejected == ("alias",)
+    assert restarted.targets(restarted.ticket(GUIDE.id), "BK-314") == (pending,)
+    restarted.publish(pending, row(RULE))
+    restarted.checkpoint()
+
+    # Same revision and different actual input. Force revalidation on restart.
+    changed = replace(TERM, text=TERM.text + "换版。")
+    updated = CompilationPilot(checkpoint=path)
+    (job,) = updated.refresh([changed, GUIDE, RULE], rules="1")
+    assert job.id == TERM.id and not updated.alternatives(TERM.scope, TERM.subject, "小票")
+    assert len(CompilationPilot(checkpoint=path).refresh(docs, rules="2")) == 3
+
+
+def test_failed_revoke_fences_reads_and_retries_from_last_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "compiled.json"
+    pilot = CompilationPilot(checkpoint=path)
+    (term,) = pilot.refresh([TERM], rules="1")
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.checkpoint()
+    saved = path.read_bytes()
+
+    def fail_sync(fd):
+        raise OSError("sync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tools.knowledge_compilation_pilot.os.fsync", fail_sync)
+        with pytest.raises(OSError, match="sync failed"):
+            pilot.refresh([], rules="1")
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == saved
+    assert not pilot.alternatives(TERM.scope, TERM.subject, "小票")
+    with pytest.raises(ValueError, match="Refresh"):
+        pilot.checkpoint()
+    assert pilot.refresh([], rules="1") == []
+    assert json.loads(path.read_text("utf-8")) == []
+    (fresh,) = CompilationPilot(checkpoint=path).refresh([TERM], rules="1")
+    assert fresh is not term
+
+
+def test_checkpoint_fences_revocation_and_invalid_cached_quote(tmp_path):
+    path = tmp_path / "compiled.json"
+    pilot = CompilationPilot(checkpoint=path)
+    (term,) = pilot.refresh([TERM], rules="1")
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.checkpoint()
+    restored = CompilationPilot(checkpoint=path)
+    assert not restored.refresh([replace(TERM, allowed=False)], rules="1")
+    with pytest.raises(ValueError, match="Stale"):
+        restored.ticket(TERM.id)
+    assert json.loads(path.read_text("utf-8")) == []
+    new = CompilationPilot(checkpoint=path)
+    (fresh,) = new.refresh([TERM], rules="1")
+    new.publish(fresh, row(TERM, aliases=[["小票", "付款凭证"]]))
+    new.checkpoint()
+    altered = json.loads(path.read_text("utf-8"))
+    altered[0]["quote"] = "不是原句"
+    path.write_text(json.dumps(altered), encoding="utf-8")
+    bad = CompilationPilot(checkpoint=path)
+    with pytest.raises(ValueError, match="literal"):
+        bad.refresh([TERM], rules="1")
+    assert not bad.alternatives(TERM.scope, TERM.subject, "小票")
+    with pytest.raises(ValueError, match="Stale"):
+        bad.ticket(TERM.id)
 
 
 @pytest.mark.parametrize(

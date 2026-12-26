@@ -1,4 +1,4 @@
-"""In-memory replay of DeepSeek rows for synthetic, single-fragment documents.
+"""Replay of DeepSeek rows for synthetic, single-fragment documents.
 
 The caller owns the complete current inventory and binds each returned row to
 its original ticket. Only the approved synthetic fragment is eligible for the
@@ -8,9 +8,12 @@ pilot. See docs/SEARCH_PHASE_07.zh-CN.md for the limits of these search hints.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable
-from dataclasses import astuple, dataclass
+from dataclasses import asdict, astuple, dataclass, replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from library.document_revisions.archive import sha256
 
@@ -147,9 +150,11 @@ def _verify(source: Fragment, ticket: Ticket, row: dict) -> Clues:
 
 
 class CompilationPilot:
-    """A single-process pilot with one trusted inventory per refresh."""
+    """Single writer. Supply a private checkpoint path to resume an isolated replay."""
 
-    def __init__(self):
+    def __init__(self, *, checkpoint: Path | None = None):
+        self._checkpoint = checkpoint
+        self._loaded = False
         self._current: dict[str, Ticket] = {}
         self._fragments: dict[str, Fragment] = {}
         self._clues: dict[Ticket, Clues] = {}
@@ -166,6 +171,8 @@ class CompilationPilot:
         # Fence the previous inventory first. A failed refresh must not leave
         # previously authorized work readable, even if the failure is unrelated.
         previous, compiled = self._current, self._clues
+        loaded = self._loaded
+        self._loaded = False
         self._current = {}
         self._fragments = {}
         self._clues = {}
@@ -195,13 +202,98 @@ class CompilationPilot:
             fragments[doc.id] = doc
             for number in set(_NUMBER.findall(doc.title)):
                 titles.setdefault((doc.scope, number), []).append(ticket)
+        # A new process must validate the checkpoint against a fresh inventory.
+        # Restored clues bind to new tickets. Old workers cannot publish again.
+        if self._checkpoint is not None and not loaded:
+            retained = self._restore(self._checkpoint, current, fragments)
+        else:
+            retained = {t: compiled[t] for t in current.values() if t in compiled}
+            if self._checkpoint is not None and len(retained) != len(compiled):
+                self._write(retained.values())
         self._current = current
         self._fragments = fragments
         self._titles = titles
-        for ticket in current.values():
-            if ticket in compiled:
-                self._index(fragments[ticket.id], compiled[ticket])
+        for ticket, clues in retained.items():
+            self._index(fragments[ticket.id], clues)
+        self._loaded = True
         return [t for t in current.values() if t not in self._clues]
+
+    def _restore(
+        self, path: Path, current: dict[str, Ticket], fragments: dict[str, Fragment]
+    ) -> dict[Ticket, Clues]:
+        try:
+            records = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(records, list):
+            raise ValueError("Invalid compilation checkpoint")
+        compiled = {}
+        seen = set()
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("source"), dict):
+                raise ValueError("Invalid checkpoint record")
+            key = record["source"].get("id")
+            if not isinstance(key, str) or key in seen:
+                raise ValueError("Invalid or duplicate checkpoint identity")
+            seen.add(key)
+            ticket = current.get(key)
+            if ticket is None or record["source"] != asdict(ticket):
+                continue
+            # Only approved term entries can contribute persisted aliases.
+            # Recheck those pairs and the references against today's source.
+            checked = _verify(
+                fragments[key],
+                ticket,
+                {
+                    "id": key,
+                    "role": "术语" if record.get("aliases") else "导航",
+                    "quote": record.get("quote"),
+                    "aliases": record.get("aliases"),
+                    "refs": record.get("refs"),
+                },
+            )
+            rejected = record.get("rejected")
+            if (
+                checked.rejected
+                or type(record.get("start")) is not int
+                or checked.start != record.get("start")
+                or record["aliases"] != [list(pair) for pair in checked.aliases]
+                or record["refs"] != list(checked.refs)
+                or not isinstance(rejected, list)
+                or any(reason not in ("alias", "reference") for reason in rejected)
+            ):
+                raise ValueError("Invalid checkpoint evidence")
+            compiled[ticket] = replace(checked, rejected=tuple(rejected))
+        if len(compiled) != len(records):
+            self._write(compiled.values())
+        return compiled
+
+    def _write(self, clues: Iterable[Clues]) -> None:
+        path = self._checkpoint
+        if path is None:
+            raise ValueError("Configure a checkpoint path first")
+        handle = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        temp = Path(handle.name)
+        try:
+            with handle as f:
+                json.dump([asdict(item) for item in clues], f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def checkpoint(self) -> None:
+        """Save the current batch's verified clues, excluding drafts and raw model rows."""
+        if not self._loaded:
+            raise ValueError("Refresh the inventory before saving")
+        self._write(self._clues.values())
+
+    def ticket(self, source_id: str) -> Ticket:
+        ticket = self._current.get(source_id)
+        if ticket is None:
+            raise ValueError("Stale or unauthorized fragment")
+        return ticket
 
     def _check(self, ticket: Ticket) -> Fragment:
         if self._current.get(ticket.id) is not ticket:
