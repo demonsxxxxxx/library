@@ -35,7 +35,7 @@ flowchart TB
     P -->|"扫描页或图片区域"| O["识别模型 · PaddleOCR"]
     O --> I
     I -.->|"获准的变更片段，排除公盘 OCR 数据"| D["离线模型 · DeepSeek<br/>编译别名、用途和文档关系"]
-    D -.-> K[("带来源的知识索引")]
+    D -.->|"逐项核对引文、范围与修订"| K[("带来源的知识索引")]
     S -.-> K
     classDef online fill:#ede9fe,stroke:#7c3aed,color:#3b0764
     classDef offline fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
@@ -105,7 +105,7 @@ Library 返回授权范围内的证据，DeepSeek 负责离线知识编译。现
 | 3. 项目与版本 | **试点**：在本机[分析命名规律](docs/CATALOGUE_DISCOVERY.md)，按项目、地区与交付阶段[登记和检索当前稿](docs/PROJECT_QUEUE_POC.md)，[核对两类 Word 表单的字段位置](docs/PROJECT_FORM_PILOT.md)。 | 识别用途不明的目录，分开保存业务版本记录与文件修订。内部稿不能证明已递交。 |
 | 4. 检索 | 默认词法检索；可选 PDF / [Word 正文召回](docs/WORD_REVISION_RECALL.md)、向量召回和重排序，已有 RRF 排名融合。[WeKnora 检索试点](docs/WEKNORA_RETRIEVAL_PILOT.md)仅用于已核对的上传样本。 | 分别验证关键词和向量召回，核对原件定位及失效版本拦截，再决定是否切换默认检索。 |
 | 5. Agentic Search | 上传库已有 Python 多轮调查。企业 Harness 已用合成材料验证只读搜索、批量回读、缺证回答和会话隔离方案。 | 在企业桌面验证账号、工具发现、引用复开与撤权。 |
-| 6. 知识编译 | 上传库已有目录、标签、关联与调查笔记。 | 由 DeepSeek 增量编译带来源的别名、用途与关系。按实际复用需求评估 Wiki 主题页。 |
+| 6. 知识编译 | 已用合成档案验证 DeepSeek 提取业务别名、文件引用和用途的效果。 | 用新文档族验证[原件追溯和增量失效](docs/SEARCH_ARCHITECTURE.zh-CN.md#知识编译与检索验证)，再评估持久化成本及 Wiki 主题页的复用价值。 |
 
 **如何验收：** 公盘侧用扫描表内的词查正文，按返回路径和页码打开原件。上传库侧用不提示文件名或版本的问题，
 验收项目范围、当前稿、引文定位和证据不足时的回答。见[检索回归用例](docs/SEARCH_ACCEPTANCE.md)。
