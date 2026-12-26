@@ -6,6 +6,8 @@ Text indexing, selected catalogue extraction and owner-local source tools share 
 
 For incremental catalogues, advance directory clocks only for complete acknowledged listings. Apply path changes and extraction jobs in one transaction; unvisited siblings are not missing. Store one FTS row per digest, parser revision and format per private source. Search must join back to current paths and the active grant before limiting results. Last-reference deletion and migration rollback are covered in tests/test_share_partitions.py.
 
+Read paths, authorized body matches and page hints in one SQLite read transaction. Incremental refresh can change a path within a generation. Check the body plan with and without SQLite statistics. It should probe current items by generation and path after FTS lookup. See tests/test_share_body.py and docs/SEARCH_PHASE_06.zh-CN.md.
+
 `src/library/share_index/` serves the private Share Search surface. It does not create upload rows, use the mirror vault, or publish into Agent, export, and WebDAV paths. A relative SMB path is a source reference, not a `StorageBackend` object key. A standard document pipeline may initiate external model calls or use disk-backed scratch; the share index uses an explicit local extraction allowlist instead.
 
 Reserve the index store with the API process lock before reconciling interrupted runs. Publish the next generation only after consuming the terminal broker acknowledgement, which is sent after the read-only mount has been released. A lost or incomplete stream is not a completed scan. Clearing the index fences the active run before cancellation; it does not confirm broker unmount.

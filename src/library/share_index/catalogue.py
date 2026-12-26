@@ -10,6 +10,9 @@ from library.share_index import partitions
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
+_RESULT_LIMIT = 25
+_PATH_PREFIX = 15
+
 
 class CatalogueStore(IndexStore, InventoryLedger):
     _catalogue = True
@@ -48,16 +51,43 @@ class CatalogueStore(IndexStore, InventoryLedger):
     def search(self, query: str) -> list[dict]:
         if self.bodies and '::' in query:
             return self.bodies.matches(query)
+        # SQLite lower() folds ASCII letters only. Skip per-path folding when
+        # it cannot change whether the literal matches.
+        match = "instr(i.path, ?)"
+        if any(c.isascii() and c.isalpha() for c in query):
+            match = "instr(lower(i.path), lower(?))"
         with self._transaction() as db:
-            rows = db.execute("""SELECT i.path,i.size FROM items i JOIN binding b ON b.published=i.generation
-                WHERE i.directory=0 AND b.root=? AND instr(lower(i.path),lower(?))
-                ORDER BY length(i.path),i.path LIMIT 25""",
-                              ("broker:" + self.source, query))
-            hits = [{"id": row[0], "path": row[0], "excerpt": f"{row[1]:,} B"} for row in rows]
-        if self.bodies and len(hits) < 25:
-            paths = {hit['path'] for hit in hits}
-            hits.extend(hit for hit in self.bodies.matches(query) if hit['path'] not in paths)
-        return hits[:25]
+            # Incremental refresh can replace items within one generation.
+            db.execute("BEGIN")
+            # item_types covers generation, directory and path. Look up file
+            # sizes only for the short list, even after SQLite runs ANALYZE.
+            rows = db.execute(
+                f"""WITH candidates AS (
+                    SELECT i.generation,i.path FROM items i JOIN binding b ON b.published=i.generation
+                    WHERE i.directory=0 AND b.root=? AND {match}
+                    ORDER BY length(i.path),i.path LIMIT ?
+                )
+                SELECT c.path,f.size FROM candidates c CROSS JOIN items f
+                ON f.generation=c.generation AND f.path=c.path
+                ORDER BY length(c.path),c.path""",
+                ("broker:" + self.source, query, _RESULT_LIMIT),
+            )
+            sizes = {path: f"{size:,} B" for path, size in rows}
+            selected = list(sizes)
+            locations = {}
+            if self.bodies:
+                matches = self.bodies.match_ids(db, query)
+                # A high-ranking text match can also be far down the path list.
+                order = dict.fromkeys([*selected[:_PATH_PREFIX], *matches, *selected])
+                selected = list(order)[:_RESULT_LIMIT]
+                visible = {path: matches[path] for path in selected if path in matches}
+                locations = self.bodies.locations(db, query, visible)
+
+        hits = []
+        for path in selected:
+            hints = [source[path] for source in (sizes, locations) if path in source]
+            hits.append(dict(id=path, path=path, excerpt=" · ".join(hints)))
+        return hits
 
     def document(self, entry_id: str) -> None:
         # Catalogue search returns locations, never a cached body or a preview ID.

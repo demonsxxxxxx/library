@@ -136,6 +136,53 @@ async def test_live_policy_and_generation_change(store):
         assert db.execute("SELECT count(*) FROM documents").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(("query", "body_count"), [("验收编号", 2), ("SPEC", 12)])
+async def test_search_merges_full_path_window(store, monkeypatch, query, body_count):
+    async def parse(path, data, **kwargs):
+        return data.decode()
+
+    monkeypatch.setattr("library.share_index.body.extract", parse)
+    monkeypatch.setenv("LIBRARY_PRIVATE_OCR_QUEUE", "1")
+    store.bodies = BodyQueue(store, Plan(SCOPE))
+    paths = [f"active/Alpha/data/{i}-{query.lower()}.pdf" for i in range(26)]
+    body_only = [f"active/Alpha/data/证据-{i:02}.pdf" for i in range(body_count)]
+    files = dict.fromkeys(paths, b"[Page 1]\ncover")
+    data = f"[Page 1]\ncover\n[Page 2]\n{query} private text".encode().ljust(1234)
+    files.update(dict.fromkeys([paths[0], paths[16], *body_only], data))
+    publish(store, {path: (value, 1) for path, value in files.items()})
+    await run(store, Session(files))
+
+    hits = store.search(query)
+    # The path ranked 17th is also a top text match. Count it only once.
+    expected = paths[:15] + [paths[16]] + body_only + [paths[15]] + paths[17:]
+    assert [hit["path"] for hit in hits] == expected[:25]
+    page = "正文匹配 · 第 2 页"
+    for hit in hits:
+        if hit["path"] in (paths[0], paths[16]):
+            assert "1,234 B" in hit["excerpt"] and page in hit["excerpt"]
+            assert "private text" not in hit["excerpt"]
+    assert hits[16] == dict(id=body_only[0], path=body_only[0], excerpt=page)
+    assert store.search(f"{paths[0]} :: {query}") == [dict(id=paths[0], path=paths[0], excerpt=page)]
+
+    path_hits = [dict(id=p, path=p, excerpt=f"{len(files[p]):,} B") for p in paths[:25]]
+    assert store.search(paths[0]) == path_hits[:1]
+    assert store.search(query[:2]) == path_hits
+    assert not store.search(f":: {query[:2]}")
+    store.pause_grant()
+    assert store.search(query) == path_hits
+
+
+def test_body_search_probes_current_paths_after_fts(store):
+    statements = []
+    with store._transaction() as db:
+        db.set_trace_callback(statements.append)
+        store.bodies.match_ids(db, "交接编号")
+        db.set_trace_callback(None)
+        query = next(s for s in statements if "content_fts MATCH" in s)
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("SEARCH i USING PRIMARY KEY" in step and "path=?" in step for step in plan), plan
+
+
 async def test_skip_classification(store):
     files = {
         "active/Alpha/data/blank.pdf": pdf(),

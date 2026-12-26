@@ -425,41 +425,53 @@ class BodyQueue:
         self.read_seconds += read_seconds
 
     def matches(self, query):
-        # Return locations only. Never expose private text via the catalogue preview API.
         path_filter, _, query = query.rpartition("::")
+        with self.store._transaction() as db:
+            db.execute("BEGIN")
+            matches = self.match_ids(db, query, path_filter)
+            hints = self.locations(db, query, matches)
+        return [dict(id=path, path=path, excerpt=hint) for path, hint in hints.items()]
+
+    def match_ids(self, db, query: str, path_filter: str = "") -> dict[str, int]:
+        """Rank authorized current paths in the caller's read snapshot."""
         query = query.strip()
         if len(query) < 3:
-            return []
+            return {}
         phrase = 'text : "' + query.replace('"', '""') + '"'
-        with self.store._transaction() as db:
-            rows = db.execute(
-                """SELECT j.path,d.id FROM content_fts JOIN body_content d ON d.id=content_fts.rowid
-                JOIN body_job j ON j.digest=d.digest AND j.parser=d.parser AND j.status='ready'
-                    AND lower(substr(j.path,-length(d.suffix)))=d.suffix
-                JOIN binding b ON b.root=? JOIN body_plan p ON p.generation=b.published AND p.policy=?
-                JOIN items i ON i.generation=b.published AND i.path=j.path AND i.size=j.size AND i.modified=j.modified
-                JOIN saved_grant g ON g.state='active' WHERE j.parser=? AND content_fts MATCH ?
-                AND instr(lower(j.path),lower(?)) ORDER BY rank, j.path LIMIT 25""",
-                (
-                    "broker:" + self.store.source,
-                    self.plan.key,
-                    DOCREADER_REVISION,
-                    phrase,
-                    path_filter.strip(),
-                ),
-            ).fetchall()
-            locations = {}
-            if self.ocr:
-                from .ocr_queue import pages
+        path_filter = path_filter.strip()
+        # Keep FTS ahead of the path tables even before SQLite has statistics.
+        # Check the current item and grant for each match before applying LIMIT.
+        rows = db.execute(
+            """SELECT j.path,d.id FROM binding b
+            JOIN body_plan p ON p.generation=b.published AND p.policy=?
+            JOIN saved_grant g ON g.state='active'
+            CROSS JOIN content_fts
+            CROSS JOIN body_content d ON d.id=content_fts.rowid
+            CROSS JOIN body_job j ON j.digest=d.digest AND j.parser=d.parser AND j.status='ready'
+                AND lower(substr(j.path,-length(d.suffix)))=d.suffix
+            CROSS JOIN items i ON i.generation=b.published AND i.path=j.path AND i.size=j.size AND i.modified=j.modified
+            WHERE b.root=? AND j.parser=? AND content_fts MATCH ?
+            AND (?='' OR instr(lower(j.path),lower(?))) ORDER BY rank, j.path LIMIT 25""",
+            (self.plan.key, "broker:" + self.store.source, DOCREADER_REVISION, phrase, path_filter, path_filter),
+        )
+        return dict(rows)
 
-                for path, key in rows:
-                    if key in locations or not path.lower().endswith('.pdf'):
-                        continue
-                    text = db.execute('SELECT text FROM body_content WHERE id=?', (key,)).fetchone()[0]
-                    try:
-                        found = [str(n) for n, value in pages(text).items() if query.casefold() in value.casefold()]
-                    except ExtractError:
-                        continue
-                    if found:
-                        locations[key] = '正文匹配 · 第 ' + '、'.join(found[:6]) + ' 页'
-        return [dict(id=p, path=p, excerpt=locations.get(key,'正文匹配')) for p,key in rows]
+    def locations(self, db, query: str, matches: dict[str, int]) -> dict[str, str]:
+        """Locate the phrase in selected documents. Return hints only."""
+        locations = {}
+        if self.ocr and matches:
+            from .ocr_queue import pages
+
+            folded = query.strip().casefold()
+            for path, key in matches.items():
+                if key in locations or not path.lower().endswith('.pdf'):
+                    continue
+                locations[key] = '正文匹配'
+                text = db.execute('SELECT text FROM body_content WHERE id=?', (key,)).fetchone()[0]
+                try:
+                    found = [str(n) for n, value in pages(text).items() if folded in value.casefold()]
+                except ExtractError:
+                    continue
+                if found:
+                    locations[key] = '正文匹配 · 第 ' + '、'.join(found[:6]) + ' 页'
+        return {path: locations.get(key, '正文匹配') for path, key in matches.items()}

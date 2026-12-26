@@ -26,3 +26,7 @@ Record each logical change in `CHANGELOG.md` under `Unreleased` in the same
 change set. Include the date, affected behavior or documentation, and verification
 result or outstanding checks. Update the architecture diagrams when a data flow
 or model responsibility changes.
+
+Keep one Markdown record in `docs/` for each formal phase. Link it from the
+changelog and the relevant design document. Include the date, goal, changes,
+verification results, limitations and next decision.
