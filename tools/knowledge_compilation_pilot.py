@@ -62,7 +62,7 @@ class Clues:
     rejected: tuple[str, ...]
 
 
-def _directed_pair(quote: str, pair: object) -> bool:
+def _directed_pair(quote: str, pair: object, *, following: str) -> bool:
     if not isinstance(pair, list) or len(pair) != 2:
         return False
     if not all(isinstance(term, str) and term.strip() and quote.count(term) == 1 for term in pair):
@@ -82,6 +82,10 @@ def _directed_pair(quote: str, pair: object) -> bool:
         )
     if left < right:
         middle = quote[left + len(spoken) : right]
+        if re.fullmatch(r"[”’]?[，,]?说的是[“‘]?", middle):
+            # The quote may stop before the second option of a question.
+            tail = quote[right + len(formal) :] + following
+            return not re.search(r"还是|或|[?？]", re.split(r"[。！；\n]", tail, maxsplit=1)[0])
         if re.fullmatch(r"[”’]?是[“‘]?", middle):
             return bool(re.match(r"[”’]?的(?:简称|俗称|别称)", quote[right + len(formal) :]))
         cue = r"(?<!就)叫(?!作|做)|对应|登记为|指|用语为|写作|就是|表示|即(?!将)|(?<![简俗])称为|正式名称是"
@@ -115,7 +119,7 @@ def _verify(source: Fragment, ticket: Ticket, row: dict) -> Clues:
         row.get("role") == "术语" and not qualified and not _CONDITIONAL.search(source.text)
     )
     for pair in row["aliases"]:
-        if term_entry and _directed_pair(quote, pair):
+        if term_entry and _directed_pair(quote, pair, following=source.text[start + len(quote) :]):
             aliases.append((pair[0], pair[1]))
         else:
             rejected.append("alias")
@@ -151,6 +155,7 @@ class CompilationPilot:
         self._clues: dict[Ticket, Clues] = {}
         self._titles: dict[tuple[str, str], list[Ticket]] = {}
         self._terms: dict[tuple[str, str, str], list[tuple[str, Clues]]] = {}
+        self._formal: set[tuple[str, str, str]] = set()
 
     def refresh(self, inventory: Iterable[Fragment], *, rules: str) -> list[Ticket]:
         """Reconcile a full authorized snapshot and return outstanding work.
@@ -166,6 +171,7 @@ class CompilationPilot:
         self._clues = {}
         self._titles = {}
         self._terms = {}
+        self._formal.clear()
         current = {}
         fragments = {}
         titles: dict[tuple[str, str], list[Ticket]] = {}
@@ -215,6 +221,7 @@ class CompilationPilot:
         for spoken, formal in clues.aliases:
             key = (doc.scope, doc.subject, spoken)
             self._terms.setdefault(key, []).append((formal, clues))
+            self._formal.add((doc.scope, doc.subject, formal))
 
     def alternatives(self, scope: str, subject: str, term: str) -> dict[str, list[Clues]]:
         """Exact, caller-selected term. Keep conflicting expansions with their sources."""
@@ -241,7 +248,9 @@ class CompilationPilot:
         if not seeds:
             return []
         subject = self._fragments[seeds[0].id].subject
-        choices = self.alternatives(scope, subject, term) if term else {}
+        choices = set(self.alternatives(scope, subject, term)) if term else set()
+        if (scope, subject, term) in self._formal:
+            choices.add(term)
         expansion = next(iter(choices)) if len(choices) == 1 else None
         for rank, ticket in enumerate(seeds):
             clues = self._clues.get(ticket)
@@ -250,10 +259,14 @@ class CompilationPilot:
             doc = self._fragments[ticket.id]
             # Later matches can displace both supporting documents. Require
             # a unique, scoped term in the actual quote that carries the link.
-            if rank >= 2 and (
-                doc.subject != subject or not expansion or expansion not in clues.quote
-            ):
-                continue
+            if rank >= 2:
+                if doc.subject != subject or not expansion:
+                    continue
+                if not any(
+                    expansion in sentence and clues.refs[0] in sentence
+                    for sentence in re.split(r"[。！？；\n]", clues.quote)
+                ):
+                    continue
             external = set(_NUMBER.findall(doc.text)).difference(_NUMBER.findall(doc.title))
             if external != set(clues.refs):
                 continue

@@ -127,6 +127,10 @@ def test_quote_identity_and_individual_fields():
         ("小票代号为付款凭证。", None, ()),
         ("付款凭证叫作小票。", None, (("小票", "付款凭证"),)),
         ("付款凭证，柜台平时就叫小票。", None, (("小票", "付款凭证"),)),
+        ("顾客问能否开‘小票’，说的是付款凭证。", None, (("小票", "付款凭证"),)),
+        ("小票已打印，另一位顾客说的是付款凭证。", None, ()),
+        ("‘小票’，说的是付款凭证还是进场单？", None, ()),
+        ("‘小票’，说的是付款凭证还是进场单？", "‘小票’，说的是付款凭证", ()),
         ("演练时把付款凭证临时叫作小票。", None, ()),
         ("旧规把付款凭证俗称为小票，现已改用新称呼。", None, ()),
         ("曾提议将付款凭证简称为小票，提议未获通过。", "付款凭证简称为小票", ()),
@@ -168,12 +172,15 @@ def test_recheck_both_sides_of_reference_before_budgeted_read():
     ranked = [one, two, source]
     assert pilot.read_order(TERM.scope, ranked) == ranked
     assert pilot.read_order(TERM.scope, ranked, term="小票") == [one, source, target]
+    assert pilot.read_order(TERM.scope, ranked, term="付款凭证") == [one, source, target]
+    assert pilot.read_order(TERM.scope, ranked, term="受理条件") == ranked
     assert pilot.read_order(TERM.scope, [one, source, two]) == [one, source, target]
     with pytest.raises(ValueError, match="scope"):
         pilot.read_order(TERM.scope, [one, outside])
     pilot.refresh([*docs, replace(RULE, id="copy")], rules="1")
     assert len(pilot.targets(source, "BK-314")) == 2
     assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+    assert pilot.read_order(TERM.scope, ranked, term="付款凭证") == ranked
     pilot.refresh([TERM, reply, GUIDE, replace(RULE, allowed=False)], rules="1")
     assert pilot.targets(source, "BK-314") == ()
     assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
@@ -197,6 +204,38 @@ def test_unrelated_or_conflicting_alias_cannot_promote_a_late_link():
     assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
     pilot.publish(one, row(TERM, aliases=[["小票", "付款凭证"]]))
     assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked
+
+
+def test_formal_phrase_requires_a_current_same_subject_glossary():
+    pilot = CompilationPilot()
+    first = replace(RULE, subject=GUIDE.subject)
+    other = replace(TERM, id="work", text="收款记录。")
+    docs = [first, other, GUIDE, TERM]
+    rule, work, guide, term = pilot.refresh(docs, rules="1")
+    pilot.publish(rule, row(first))
+    pilot.publish(work, row(other))
+    pilot.publish(guide, row(GUIDE, refs=["BK-314"]))
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    ranked = [rule, work, term, guide]
+    assert pilot.read_order(TERM.scope, ranked, term="付款凭证") == [rule, guide, work]
+    pilot.refresh([first, other, GUIDE, replace(TERM, allowed=False)], rules="1")
+    assert pilot.read_order(TERM.scope, [rule, work, guide], term="付款凭证") == [rule, work, guide]
+    elsewhere = replace(TERM, subject="其他服务点")
+    (new,) = pilot.refresh([first, other, GUIDE, elsewhere], rules="1")
+    pilot.publish(new, row(elsewhere, aliases=[["小票", "付款凭证"]]))
+    assert pilot.read_order(TERM.scope, [rule, work, guide], term="付款凭证") == [rule, work, guide]
+
+
+def test_term_and_number_in_separate_sentences_do_not_promote_an_unrelated_rule():
+    pilot = CompilationPilot()
+    notice = replace(GUIDE, text="付款凭证请到柜台领取。收货单的受理条件见 BK-314。")
+    noise = replace(TERM, id="work", text="收款记录。")
+    term, work, guide, _ = pilot.refresh([TERM, noise, notice, RULE], rules="1")
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(guide, row(notice, refs=["BK-314"]))
+    ranked = [term, work, guide]
+    for term_text in ("小票", "付款凭证"):
+        assert pilot.read_order(TERM.scope, ranked, term=term_text) == ranked
 
 
 @pytest.mark.parametrize(
