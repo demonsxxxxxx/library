@@ -255,6 +255,34 @@ async def test_version_question_balances_title_and_body_matches_across_terms(sto
     assert store.search("采购协议")[0]["path"] == f"{root}/采购协议.pdf"
 
 
+async def test_question_uses_filename_of_body_hit_beyond_path_window(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/Alpha/data"
+    files = {f"{root}/{i:02}验收协议.pdf": b"[Page 1]\ncover" for i in range(25)}
+    long_name = f"{root}/供应商/设备移交验收协议.pdf"
+    files[long_name] = "[Page 1]\n验收协议".encode()
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    await run(store, Session(files))
+    hits = store.search("帮我找一下验收协议")
+    assert hits[0]["path"] == long_name
+    assert hits[0]["excerpt"] == f"{len(files[long_name])} B · 正文匹配 · 第 1 页"
+    assert len(hits) == 25
+
+
+@pytest.mark.parametrize("body_only", [True, False])
+async def test_question_reserves_a_turn_for_each_requested_subject(store, monkeypatch, body_only):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/Alpha/data"
+    files = {f"{root}/{i:02}采购协议.pdf": "[Page 1]\n采购协议".encode() for i in range(25)}
+    second = f"{root}/附件.pdf" if body_only else f"{root}/验收协议.pdf"
+    files[second] = "[Page 1]\n验收协议".encode() if body_only else b"[Page 1]\ncover"
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    await run(store, Session(files))
+    hits = store.search("采购和验收协议应该用哪版？")
+    assert len(hits) == 25
+    assert hits[1]["path"] == second
+
+
 async def test_question_without_project_searches_globally_after_literal_miss(store, monkeypatch):
     configure_pdf_search(store, monkeypatch)
     policy = "公司制度/差旅报销规定.pdf"

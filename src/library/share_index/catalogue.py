@@ -132,33 +132,55 @@ class CatalogueStore(IndexStore, InventoryLedger):
         )
         return {path: (f"{size:,} B", int(modified)) for path, size, modified in rows}
 
-    def _search_terms(self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "") -> list[dict]:
+    def _question_leads(self, db, question, terms, paths, bodies, metadata) -> dict:
+        # The name of a text hit can be outside the top 25 shortest paths.
+        # Check the actual filename and fetch metadata for just those hits.
+        groups = []
+        missing = set()
+        for term, texts in zip(terms, bodies, strict=True):
+            folded = term.casefold()
+            both = [p for p in texts if folded in p.rsplit('/', 1)[-1].casefold()]
+            missing.update(p for p in both if p not in metadata)
+            groups.append(both)
+        if missing:
+            rows = db.execute(
+                """SELECT i.path,i.size,i.modified FROM binding b CROSS JOIN json_each(?) h
+                CROSS JOIN items i ON i.generation=b.published AND i.path=h.value
+                WHERE b.root=? AND i.directory=0""",
+                (json.dumps(sorted(missing)), "broker:" + self.source),
+            )
+            for path, size, modified in rows:
+                metadata[path] = (f"{size:,} B", int(modified))
+
+        recent = prefers_recent(question)
+        leads = []
+        for both, names, texts in zip(groups, paths, bodies, strict=True):
+            if recent:
+                both.sort(key=lambda p: metadata[p][1], reverse=True)
+            # Reserve the first round for every requested subject, even when
+            # one phrase has only a path or only a body match.
+            if not both and (names or texts):
+                both = [next(iter(names or texts))]
+            leads.append(dict.fromkeys(both))
+        return _interleave(leads)
+
+    def _search_terms(
+        self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "",
+    ) -> list[dict]:
         paths = [self._path_metadata(db, term, scopes) for term in terms]
         metadata = _interleave(paths)
-        sizes = {path: size for path, (size, _) in metadata.items()}
-        selected = list(sizes)[:_RESULT_LIMIT]
+        selected = list(metadata)[:_RESULT_LIMIT]
         locations = {}
         if self.bodies:
             bodies = [self.bodies.match_ids(db, term, scoped=bool(scopes)) for term in terms]
             matches = _interleave(bodies)
-            corroborated = {}
-            if question:
-                # For natural questions, lead with same-phrase filename and
-                # body matches. Recency orders reads only for version requests.
-                recent = prefers_recent(question)
-                groups = []
-                for term, names, texts in zip(terms, paths, bodies, strict=True):
-                    both = [p for p in texts if p in names and term.casefold() in p.rsplit('/', 1)[-1].casefold()]
-                    if recent:
-                        both.sort(key=lambda p: names[p][1], reverse=True)
-                    groups.append(dict.fromkeys(both))
-                corroborated = _interleave(groups)
-            # A high-ranking text match can also be far down the path list.
-            order = dict.fromkeys([*corroborated, *selected[:_PATH_PREFIX], *matches, *selected])
+            leads = self._question_leads(db, question, terms, paths, bodies, metadata) if question else {}
+            order = dict.fromkeys([*leads, *selected[:_PATH_PREFIX], *matches, *selected])
             selected = list(order)[:_RESULT_LIMIT]
             visible = {path: matches[path] for path in selected if path in matches}
             locations = self.bodies.locations(db, terms, visible)
 
+        sizes = {path: size for path, (size, _) in metadata.items()}
         hits = []
         for path in selected:
             hints = [source[path] for source in (sizes, locations) if path in source]
