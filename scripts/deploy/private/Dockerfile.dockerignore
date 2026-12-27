@@ -11,6 +11,9 @@
 src/library/share_index/knowledge.py
 src/library/share_index/knowledge_clues.py
 tools/knowledge_compilation_pilot.py
+tools/wiki_evidence.py
+tools/wiki_navigation.py
+tools/llm_wiki_pilot.py
 tools/share_search_eval.py
 tools/sag_wiki*.py
 **/__pycache__

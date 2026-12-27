@@ -36,6 +36,11 @@ flowchart TB
     I -.->|"核对片段授权和来源"| D["DeepSeek · 离线知识编译"]
     D -.->|"逐项核对引文、范围与修订"| K[("私有知识表 · 合成验证")]
     S -.-> K
+    D -.-> Wiki["LLM Wiki 合成主题页 · 逐条核验原句与关联原件"]
+    Wiki -.->|"合成回放"| Reads["按引用分支选择原件"]
+    I -.-> Nav["空结果补查 · 原名、正文开头与通用文种"]
+    I -.-> SAG["独立 SAG 快搜 · 全库只读快照"]
+    SAG -.->|"合成决策排名"| Reads
     classDef online fill:#ede9fe,stroke:#7c3aed,color:#3b0764
     classDef offline fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
     classDef ocr fill:#ffedd5,stroke:#c2410c,color:#7c2d12
@@ -44,7 +49,7 @@ flowchart TB
     class O ocr
 ```
 
-图中虚线表示待验收的私有工具与知识编译链路。公盘 OCR 和来源不明的混合片段仅供私有检索定位。SAG-Wiki 在独立对照环境使用自己的决策模型配置。[企业检索详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [数据库分工](docs/SEARCH_PHASE_12.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
+图中虚线表示隔离验证及待接入环节。公盘 OCR 和混合片段仅供私有检索定位。SAG-Wiki 实测在断网环境查询原名和全文，决策模型使用独立合成实验配置。[企业检索详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [全库检索与知识页](docs/SEARCH_PHASE_16.zh-CN.md) · [数据库分工](docs/SEARCH_PHASE_12.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
 
 ### 当前可用的两条数据路径
 
