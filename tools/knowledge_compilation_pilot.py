@@ -22,6 +22,7 @@ from library.share_index.knowledge_clues import (
     Fragment,
     Ticket,
     bind_fragment,
+    term_boundary,
     verify_clues,
 )
 
@@ -31,6 +32,21 @@ if TYPE_CHECKING:
 
 def _external_numbers(doc: Fragment) -> set[str]:
     return set(DOCUMENT_NUMBER.findall(doc.text)).difference(DOCUMENT_NUMBER.findall(doc.title))
+
+
+def _mentions(question: str, term: str, subject: str) -> bool:
+    for match in re.finditer(re.escape(term), question):
+        if not term_boundary(question, match.start(), term):
+            continue
+        # Two-character words can straddle adjacent Chinese words. Require a
+        # visible boundary, the confirmed subject or a verbal cue on the left.
+        prefix = question[: match.start()]
+        if len(term) == 2 and term.isalpha() and not term.isascii() and prefix:
+            cues = (subject, "的", "要", "能", "怎么", "开始", "和", "或", "与", "及", "以及")
+            if prefix[-1].isalnum() and not prefix.endswith(cues):
+                continue
+        return True
+    return False
 
 
 class CompilationPilot:
@@ -242,6 +258,35 @@ class CompilationPilot:
             self._check(clues.source)
             choices.setdefault(formal, []).append(clues)
         return choices
+
+    def query_terms(self, scope: str, subject: str, question: str) -> tuple[str, ...]:
+        """Keep the original and add at most one verified term before ranking.
+
+        The caller confirms the subject independently of the candidate list.
+        A read-only replay has already checked completeness in verified().
+        """
+        original = (question,)
+        if not subject.strip() or not question.strip():
+            return original
+        if not self._read_only and any(
+            doc.scope == scope and self._current[key] not in self._clues
+            for key, doc in self._fragments.items()
+        ):
+            return original
+        matches = [
+            spoken
+            for region, owner, spoken in self._terms
+            if (region, owner) == (scope, subject) and _mentions(question, spoken, subject)
+        ]
+        if len(matches) != 1 or (scope, subject, matches[0]) in self._formal:
+            return original
+        choices = self.alternatives(scope, subject, matches[0])
+        if len(choices) != 1:
+            return original
+        formal = next(iter(choices))
+        if formal in question or (scope, subject, formal) in self._terms:
+            return original
+        return question, formal
 
     def targets(self, ticket: Ticket, number: str) -> tuple[Ticket, ...]:
         """Resolve at use time. Multiple current matches require clarification."""

@@ -413,6 +413,100 @@ async def reopened(store, tmp_path):
     return KnowledgeIndex(open_store(tmp_path).bodies, rules="1")
 
 
+def test_query_terms_follow_reopened_scope_subject_and_grant(reopened):
+    replay = CompilationPilot.from_index(reopened, TERM.scope)
+    question = "小票什么时候受理？"
+    formal = "付款凭证什么时候受理？"
+    assert replay.query_terms(TERM.scope, TERM.subject, question) == (question, "付款凭证")
+    assert replay.query_terms(TERM.scope, TERM.subject, formal) == (formal,)
+    assert replay.query_terms("其他", TERM.subject, question) == (question,)
+    for subject in ("", RULE.subject):
+        assert replay.query_terms(TERM.scope, subject, question) == (question,)
+
+    reopened.queue.store.pause_grant(revoke=True)
+    revoked = CompilationPilot.from_index(reopened, TERM.scope)
+    assert revoked.query_terms(TERM.scope, TERM.subject, question) == (question,)
+
+
+def test_query_terms_wait_for_complete_scope():
+    pilot = CompilationPilot()
+    outside = replace(RULE, id="outside", scope="其他")
+    term, guide, rule, _ = pilot.refresh([TERM, GUIDE, RULE, outside], rules="1")
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(guide, row(GUIDE, refs=["BK-314"]))
+    question = "小票什么时候受理？"
+    assert pilot.query_terms(TERM.scope, TERM.subject, question) == (question,)
+    pilot.publish(rule, row(RULE))
+    assert pilot.query_terms(TERM.scope, TERM.subject, question) == (question, "付款凭证")
+
+
+@pytest.mark.parametrize(("formal", "extra"), [("付款凭证", ("付款凭证",)), ("进场单", ())])
+def test_query_terms_require_agreement_across_sources(formal, extra):
+    pilot = CompilationPilot()
+    other = replace(TERM, id="other", text=f"小票对应{formal}。")
+    one, two = pilot.refresh([TERM, other], rules="1")
+    pilot.publish(one, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(two, row(other, aliases=[["小票", formal]]))
+    question = "小票什么时候受理？"
+    assert pilot.query_terms(TERM.scope, TERM.subject, question) == (question, *extra)
+
+
+def test_query_terms_do_not_choose_between_two_spoken_terms():
+    pilot = CompilationPilot()
+    other = replace(TERM, id="other", text="白单对应进场单。")
+    one, two = pilot.refresh([TERM, other], rules="1")
+    pilot.publish(one, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(two, row(other, aliases=[["白单", "进场单"]]))
+    assert pilot.query_terms(TERM.scope, TERM.subject, "白单") == ("白单", "进场单")
+    for conjunction in ("、", "和", "或", "以及"):
+        for first, second in (("小票", "白单"), ("白单", "小票")):
+            question = f"{first}{conjunction}{second}什么时候受理？"
+            assert pilot.query_terms(TERM.scope, TERM.subject, question) == (question,)
+
+
+def test_query_terms_match_whole_aliases():
+    pilot = CompilationPilot()
+    doc = replace(TERM, text="ABC对应付款凭证。二看对应复诊登记。")
+    (ticket,) = pilot.refresh([doc], rules="1")
+    pilot.publish(ticket, row(doc, aliases=[["ABC", "付款凭证"], ["二看", "复诊登记"]]))
+    assert pilot.query_terms(doc.scope, doc.subject, "二看") == ("二看", "复诊登记")
+    question = "ABC 什么时候受理？"
+    assert pilot.query_terms(doc.scope, doc.subject, question) == (question, "付款凭证")
+    for embedded in ("XABC 什么时候受理？", "ABC-2 什么时候受理？", "大二看病怎么报销？"):
+        assert pilot.query_terms(doc.scope, doc.subject, embedded) == (embedded,)
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken", "quote"),
+    [
+        ("XABC对应付款凭证。", "ABC", "ABC对应付款凭证。"),
+        ("开票小票对应付款凭证。", "小票", "小票对应付款凭证。"),
+        ("小票对应付款凭证补发申请。", "小票", "小票对应付款凭证"),
+    ],
+)
+def test_clipped_alias_cannot_seed_query_terms(text, spoken, quote):
+    pilot = CompilationPilot()
+    doc = replace(TERM, text=text)
+    (ticket,) = pilot.refresh([doc], rules="1")
+    candidate = row(doc, aliases=[[spoken, "付款凭证"]], quote=quote)
+    hint = pilot.publish(ticket, candidate)
+    assert not hint.aliases and hint.rejected == ("alias",)
+    question = f"{spoken}什么时候受理？"
+    assert pilot.query_terms(doc.scope, doc.subject, question) == (question,)
+
+
+def test_exact_phrase_inside_quoted_definition_and_refresh():
+    pilot = CompilationPilot()
+    doc = replace(TERM, text="柜台解释：‘小票对应付款凭证补发申请’。")
+    (ticket,) = pilot.refresh([doc], rules="1")
+    pair = ["小票", "付款凭证补发申请"]
+    pilot.publish(ticket, row(doc, aliases=[pair], quote="小票对应付款凭证补发申请"))
+    question = "  小票怎么办理？  "
+    assert pilot.query_terms(doc.scope, doc.subject, question) == (question, pair[1])
+    pilot.refresh([replace(doc, revision="r2")], rules="1")
+    assert pilot.query_terms(doc.scope, doc.subject, question) == (question,)
+
+
 def test_replay_reads_verified_evidence_and_metadata_only(reopened):
     replay = CompilationPilot.from_index(reopened, TERM.scope)
     ids = ("term", "reply", "guide", "rule", "clipped")

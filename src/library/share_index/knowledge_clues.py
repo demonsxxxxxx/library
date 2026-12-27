@@ -72,13 +72,35 @@ def bind_fragment(doc: Fragment, rules: str) -> Ticket | None:
     return Ticket(doc.id, doc.revision, doc.locator, fingerprint)
 
 
-def _directed_pair(quote: str, pair: object, *, following: str) -> bool:
+def term_boundary(text: str, start: int, term: str) -> bool:
+    """Check an already matched term against the original identifier edges."""
+
+    def identifier(char: str) -> bool:
+        return char.isascii() and (char.isalnum() or char in "_-")
+
+    end = start + len(term)
+    return not (
+        (start > 0 and identifier(term[0]) and identifier(text[start - 1]))
+        or (end < len(text) and identifier(term[-1]) and identifier(text[end]))
+    )
+
+
+def _directed_pair(quote: str, pair: object, *, text: str, start: int) -> bool:
     if not isinstance(pair, list) or len(pair) != 2:
         return False
     if not all(isinstance(term, str) and term.strip() and quote.count(term) == 1 for term in pair):
         return False
     spoken, formal = pair
     left, right = quote.index(spoken), quote.index(formal)
+    for term, offset in ((spoken, left), (formal, right)):
+        if not term_boundary(text, start + offset, term):
+            return False
+        # Quotation edges can cut through a longer Chinese name on either side.
+        if offset == 0 and start and text[start - 1].isalnum():
+            return False
+        end = start + len(quote)
+        if offset + len(term) == len(quote) and end < len(text) and text[end].isalnum():
+            return False
     if left == right or spoken in formal or formal in spoken:
         return False
     lines = quote.splitlines()
@@ -94,7 +116,7 @@ def _directed_pair(quote: str, pair: object, *, following: str) -> bool:
         middle = quote[left + len(spoken) : right]
         if re.fullmatch(r"[”’]?[，,]?说的是[“‘]?", middle):
             # The quote may stop before the second option of a question.
-            tail = quote[right + len(formal) :] + following
+            tail = text[start + right + len(formal) :]
             return not re.search(r"还是|或|[?？]", re.split(r"[。！；\n]", tail, maxsplit=1)[0])
         if re.fullmatch(r"[”’]?是[“‘]?", middle):
             return bool(re.match(r"[”’]?的(?:简称|俗称|别称)", quote[right + len(formal) :]))
@@ -129,7 +151,7 @@ def verify_clues(source: Fragment, ticket: Ticket, row: dict) -> Clues:
         row.get("role") == "术语" and not qualified and not _CONDITIONAL.search(source.text)
     )
     for pair in row["aliases"]:
-        if term_entry and _directed_pair(quote, pair, following=source.text[start + len(quote) :]):
+        if term_entry and _directed_pair(quote, pair, text=source.text, start=start):
             aliases.append((pair[0], pair[1]))
         else:
             rejected.append("alias")
