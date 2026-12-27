@@ -26,7 +26,8 @@ flowchart TB
     T --> G["Library · 核验身份与可见范围"]
     G --> S["整句直查 · 未命中时按范围和短语补查"]
     G --> R["回读修订、定位原文与校验引用"]
-    S --> I[("路径与正文索引")]
+    G --> Main[("主库 PostgreSQL · 上传文件与目录项")]
+    S --> I[("公盘私有 SQLite · 路径与正文索引")]
     R --> F[("获准访问的原件")]
     F --> A["增量扫描"]
     A -->|"清单"| I
@@ -45,7 +46,7 @@ flowchart TB
     class O ocr
 ```
 
-图示为企业接入设计。虚线标出待接入的知识编译链路。合成材料已用于只读 MCP 工具隔离联调、知识编译与断点恢复。
+图示为企业接入设计。虚线标出待接入的知识编译链路。试点主库运行 PostgreSQL，公盘所有者私有索引使用 SQLite。两张知识表已在合成库验证。[数据库分工与验收](docs/SEARCH_PHASE_12.zh-CN.md)
 实际公盘由所有者专用入口访问。公盘 OCR 补文仅在私有索引内检索定位。[离线编译与在线调查详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
 
 ### 当前可用的两条数据路径
@@ -105,7 +106,7 @@ Library 返回授权范围内的证据，DeepSeek 负责离线知识编译。现
 | 3. 项目与版本 | **试点**：在本机[分析命名规律](docs/CATALOGUE_DISCOVERY.md)，按项目、地区与交付阶段[登记和检索当前稿](docs/PROJECT_QUEUE_POC.md)，[核对两类 Word 表单的字段位置](docs/PROJECT_FORM_PILOT.md)。 | 识别用途不明的目录，分开保存业务版本记录与文件修订。内部稿不能证明已递交。 |
 | 4. 检索 | 公盘支持整句直查和自然问句补查。上传库可选 PDF 和 Word 正文召回、向量召回与重排序，已有 RRF 排名融合。[公盘实测](docs/SEARCH_PHASE_10.zh-CN.md) · [Word 正文](docs/WORD_REVISION_RECALL.md) · [上传库试点](docs/WEKNORA_RETRIEVAL_PILOT.md) | 分别验证关键词和向量召回，核对原件定位及失效版本拦截。 |
 | 5. Agentic Search | 上传库已有 Python 多轮调查。企业 Harness 已用合成材料验证只读搜索、批量回读、缺证回答和会话隔离方案。 | 在企业桌面验证账号、工具发现、引用复开与撤权。 |
-| 6. 知识编译 | 使用 DeepSeek 合成输出验证术语、文号、增量失效、回读顺序和跨进程恢复。[检索对照](docs/SEARCH_PHASE_08.zh-CN.md) · [断点恢复](docs/SEARCH_PHASE_09.zh-CN.md) | 正式知识表、片段级授权和真实业务问答待验。 |
+| 6. 知识编译 | 使用 DeepSeek 合成输出验证术语、文号、增量失效、回读顺序和跨进程恢复。[检索对照](docs/SEARCH_PHASE_08.zh-CN.md) · [断点恢复](docs/SEARCH_PHASE_09.zh-CN.md) · [私有知识表](docs/SEARCH_PHASE_12.zh-CN.md) | 真实片段来源授权、同步期间任务吞吐和业务问答待验。 |
 
 **如何验收：** 公盘侧用扫描表内的词查正文，按返回路径和页码打开原件。上传库侧用不提示文件名或版本的问题，
 验收项目范围、当前稿、引文定位和证据不足时的回答。见[检索回归用例](docs/SEARCH_ACCEPTANCE.md)。

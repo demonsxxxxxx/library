@@ -49,6 +49,10 @@ class CatalogueStore(IndexStore, InventoryLedger):
             )""")
             db.execute("INSERT OR IGNORE INTO catalogue_status(singleton) VALUES(1)")
             partitions.initialize(db)
+            # The private owner holds the catalogue lease before this open.
+            # Fence interrupted workers once per owner, not once per claimant.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_task'").fetchone():
+                db.execute("UPDATE knowledge_task SET token=NULL,deadline=0 WHERE token IS NOT NULL")
         super()._initialize()
 
     def status(self) -> dict:

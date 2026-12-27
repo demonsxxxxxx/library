@@ -134,8 +134,10 @@ class IndexStore:
         with self._transaction() as db:
             db.execute("PRAGMA secure_delete=ON")
             return db.execute("""
-                INSERT OR REPLACE INTO saved_grant(singleton,envelope,state,due)
+                INSERT INTO saved_grant(singleton,envelope,state,due)
                 SELECT 1,?,'active',? FROM state WHERE source=? AND run_id=? AND phase='scanning'
+                ON CONFLICT(singleton) DO UPDATE SET
+                    envelope=excluded.envelope,state=excluded.state,due=excluded.due
             """, (envelope, due, self.source, run_id)).rowcount == 1
 
     def pause_grant(self, *, revoke: bool = False, run_id: str | None = None) -> None:

@@ -11,142 +11,18 @@ import json
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import asdict, astuple, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from library.document_revisions.archive import sha256
-
-
-# The pilot corpus uses letter-number identifiers. Match whole identifiers,
-# including at Chinese word boundaries, so AB-123 cannot match AB-123-4.
-_NUMBER = re.compile(r"(?<![A-Za-z0-9_-])[A-Z]{2,6}-[0-9]{3,8}(?![A-Za-z0-9_-])")
-_QUALIFIED = re.compile(
-    r"可能|不再|不是|并非|不得|不等于|不代表|旧称|曾用|停用|失效|废止|撤销|撤回|已取消|尚未生效"
+from library.share_index.knowledge_clues import (
+    DOCUMENT_NUMBER,
+    Clues,
+    Fragment,
+    Ticket,
+    bind_fragment,
+    verify_clues,
 )
-_CONDITIONAL = re.compile(
-    r"只有|如果|仅在|改指|改称|改为|改用|原指|曾指|过去|此前|去年|旧版|旧时|旧规"
-    r"|临时|代号|提议|拟定|拟将|未获|未通过|建议|待批"
-)
-
-
-@dataclass(frozen=True)
-class Fragment:
-    """Trusted inventory fields. The ID identifies one source location across edits."""
-
-    id: str
-    scope: str
-    subject: str
-    title: str
-    revision: str
-    locator: str
-    text: str
-    origin: str
-    allowed: bool
-
-
-@dataclass(frozen=True, eq=False)
-class Ticket:
-    """Object identity fences delayed work, even after removal and identical re-add."""
-
-    id: str
-    revision: str
-    locator: str
-    fingerprint: str
-
-
-@dataclass(frozen=True)
-class Clues:
-    source: Ticket
-    quote: str
-    start: int
-    aliases: tuple[tuple[str, str], ...]
-    refs: tuple[str, ...]
-    rejected: tuple[str, ...]
-
-
-def _directed_pair(quote: str, pair: object, *, following: str) -> bool:
-    if not isinstance(pair, list) or len(pair) != 2:
-        return False
-    if not all(isinstance(term, str) and term.strip() and quote.count(term) == 1 for term in pair):
-        return False
-    spoken, formal = pair
-    left, right = quote.index(spoken), quote.index(formal)
-    if left == right or spoken in formal or formal in spoken:
-        return False
-    lines = quote.splitlines()
-    if len(lines) == 2 and "｜" in lines[0]:
-        columns = lines[0].split("｜")
-        return (
-            len(columns) >= 2
-            and columns[0].endswith(("用语", "俗称", "简称"))
-            and columns[1].endswith(("名称", "术语"))
-            and lines[1].split("｜")[:2] == pair
-        )
-    if left < right:
-        middle = quote[left + len(spoken) : right]
-        if re.fullmatch(r"[”’]?[，,]?说的是[“‘]?", middle):
-            # The quote may stop before the second option of a question.
-            tail = quote[right + len(formal) :] + following
-            return not re.search(r"还是|或|[?？]", re.split(r"[。！；\n]", tail, maxsplit=1)[0])
-        if re.fullmatch(r"[”’]?是[“‘]?", middle):
-            return bool(re.match(r"[”’]?的(?:简称|俗称|别称)", quote[right + len(formal) :]))
-        cue = r"(?<!就)叫(?!作|做)|对应|登记为|指|用语为|写作|就是|表示|即(?!将)|(?<![简俗])称为|正式名称是"
-    else:
-        middle = quote[right + len(formal) : left]
-        cue = r"叫作|叫做|简称为|俗称|就叫"
-    # Keep the relation in one clause. A cue introducing another object before
-    # a comma cannot connect the candidate on the far side of that comma.
-    if re.search(r"[。！？；\n]|才|之后|然后|完成后", middle):
-        return False
-    return bool(re.search(cue, re.split(r"[，,]", middle)[-1]))
-
-
-def _verify(source: Fragment, ticket: Ticket, row: dict) -> Clues:
-    if not isinstance(row, dict) or row.get("id") != source.id:
-        raise ValueError("Mismatched document")
-    quote = row.get("quote")
-    if not isinstance(quote, str) or not quote.strip() or len(quote) > 70 or "\ufffd" in quote:
-        raise ValueError("Invalid quote")
-    start = source.text.find(quote)
-    if start < 0 or source.text.find(quote, start + 1) >= 0:
-        raise ValueError("Expected one literal quote in the assigned fragment")
-    if not isinstance(row.get("aliases"), list) or not isinstance(row.get("refs"), list):
-        raise ValueError("Expected alias and reference lists")
-    aliases = []
-    refs = []
-    rejected = []
-    # A model may quote just the affirmative part of a qualified statement.
-    qualified = _QUALIFIED.search(source.text)
-    term_entry = (
-        row.get("role") == "术语" and not qualified and not _CONDITIONAL.search(source.text)
-    )
-    for pair in row["aliases"]:
-        if term_entry and _directed_pair(quote, pair, following=source.text[start + len(quote) :]):
-            aliases.append((pair[0], pair[1]))
-        else:
-            rejected.append("alias")
-    # Check boundaries in the full fragment. A clipped quote may end halfway
-    # through the number. Own-title identifiers cannot serve as outgoing links.
-    numbers = {
-        m.group()
-        for m in _NUMBER.finditer(source.text)
-        if start <= m.start() and m.end() <= start + len(quote)
-    }
-    numbers.difference_update(_NUMBER.findall(source.title))
-    for ref in row["refs"]:
-        if not qualified and isinstance(ref, str) and ref in numbers:
-            refs.append(ref)
-        else:
-            rejected.append("reference")
-    return Clues(
-        ticket,
-        quote,
-        start,
-        tuple(dict.fromkeys(aliases)),
-        tuple(dict.fromkeys(refs)),
-        tuple(rejected),
-    )
 
 
 class CompilationPilot:
@@ -187,20 +63,15 @@ class CompilationPilot:
             if doc.id in seen:
                 raise ValueError("Duplicate source identity")
             seen.add(doc.id)
-            if doc.origin != "synthetic" or doc.allowed is not True:
+            candidate = bind_fragment(doc, rules)
+            if candidate is None:
                 continue
-            if not all(
-                s.strip()
-                for s in (doc.id, doc.scope, doc.subject, doc.revision, doc.locator, rules)
-            ):
-                raise ValueError("Missing source binding")
-            fingerprint = sha256(json.dumps([rules, astuple(doc)], ensure_ascii=False).encode())
             ticket = previous.get(doc.id)
-            if ticket is None or ticket.fingerprint != fingerprint:
-                ticket = Ticket(doc.id, doc.revision, doc.locator, fingerprint)
+            if ticket is None or ticket.fingerprint != candidate.fingerprint:
+                ticket = candidate
             current[doc.id] = ticket
             fragments[doc.id] = doc
-            for number in set(_NUMBER.findall(doc.title)):
+            for number in set(DOCUMENT_NUMBER.findall(doc.title)):
                 titles.setdefault((doc.scope, number), []).append(ticket)
         # A new process must validate the checkpoint against a fresh inventory.
         # Restored clues bind to new tickets. Old workers cannot publish again.
@@ -241,7 +112,7 @@ class CompilationPilot:
                 continue
             # Only approved term entries can contribute persisted aliases.
             # Recheck those pairs and the references against today's source.
-            checked = _verify(
+            checked = verify_clues(
                 fragments[key],
                 ticket,
                 {
@@ -304,7 +175,7 @@ class CompilationPilot:
         doc = self._check(ticket)
         if ticket in self._clues:
             raise ValueError("Duplicate compilation result")
-        clues = _verify(doc, ticket, row)
+        clues = verify_clues(doc, ticket, row)
         self._index(doc, clues)
         return clues
 
@@ -359,7 +230,9 @@ class CompilationPilot:
                     for sentence in re.split(r"[。！？；\n]", clues.quote)
                 ):
                     continue
-            external = set(_NUMBER.findall(doc.text)).difference(_NUMBER.findall(doc.title))
+            external = set(DOCUMENT_NUMBER.findall(doc.text)).difference(
+                DOCUMENT_NUMBER.findall(doc.title)
+            )
             if external != set(clues.refs):
                 continue
             targets = self.targets(ticket, clues.refs[0])
