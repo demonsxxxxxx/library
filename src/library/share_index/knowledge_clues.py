@@ -15,9 +15,9 @@ DOCUMENT_NUMBER = re.compile(r"(?<![A-Za-z0-9_-])[A-Z]{2,6}-[0-9]{3,8}(?![A-Za-z
 _QUALIFIED = re.compile(
     r"可能|不再|不是|并非|不得|不等于|不代表|旧称|曾用|停用|失效|废止|撤销|撤回|已取消|尚未生效"
 )
+_NONCURRENT = re.compile(r"旧版|旧规|拟定|拟将|未获|未通过|待批")
 _CONDITIONAL = re.compile(
-    r"只有|如果|仅在|改指|改称|改为|改用|原指|曾指|过去|此前|去年|旧版|旧时|旧规"
-    r"|临时|代号|提议|拟定|拟将|未获|未通过|建议|待批"
+    r"只有|如果|仅在|改指|改称|改为|改用|原指|曾指|过去|此前|去年|旧时|临时|代号|提议|建议"
 )
 
 
@@ -124,7 +124,7 @@ def verify_clues(source: Fragment, ticket: Ticket, row: dict) -> Clues:
     refs = []
     rejected = []
     # A model may quote just the affirmative part of a qualified statement.
-    qualified = _QUALIFIED.search(source.text)
+    qualified = _QUALIFIED.search(source.text) or _NONCURRENT.search(source.text)
     term_entry = (
         row.get("role") == "术语" and not qualified and not _CONDITIONAL.search(source.text)
     )
@@ -135,11 +135,17 @@ def verify_clues(source: Fragment, ticket: Ticket, row: dict) -> Clues:
             rejected.append("alias")
     # Check boundaries in the full fragment. A clipped quote may end halfway
     # through the number. Own-title identifiers cannot serve as outgoing links.
-    numbers = {
-        m.group()
-        for m in DOCUMENT_NUMBER.finditer(source.text)
-        if start <= m.start() and m.end() <= start + len(quote)
-    }
+    # A repeated identifier can be complete once and clipped elsewhere in the
+    # same quote. Every occurrence used by sentence matching must be whole.
+    numbers = set()
+    clipped = set()
+    for match in DOCUMENT_NUMBER.finditer(quote):
+        original = DOCUMENT_NUMBER.match(source.text, start + match.start())
+        if original and original.end() == start + match.end():
+            numbers.add(match.group())
+        else:
+            clipped.add(match.group())
+    numbers.difference_update(clipped)
     numbers.difference_update(DOCUMENT_NUMBER.findall(source.title))
     for ref in row["refs"]:
         if not qualified and isinstance(ref, str) and ref in numbers:

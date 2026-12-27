@@ -9,7 +9,7 @@ from itertools import zip_longest
 
 from library.share_index.connector import CatalogueSession, ConnectorError
 from library.share_index import partitions
-from library.share_index.question import QuestionScope, prefers_recent, question_terms
+from library.share_index.question import parse_question, prefers_recent
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
@@ -69,15 +69,16 @@ class CatalogueStore(IndexStore, InventoryLedger):
         with self._transaction() as db:
             # Incremental refresh can replace items within one generation.
             db.execute("BEGIN")
-            hits = self._search_terms(db, (query,))
-            if hits:
-                return hits
-            terms = question_terms(query)
-            if not terms:
+            request = parse_question(query)
+            if request is None:
+                return self._search_terms(db, (query,))
+            scope = request.scope
+            if not request.terms and (scope.codes or scope.stages):
                 return []
-            scope = QuestionScope.parse(query)
             scopes = []
             if scope.codes or scope.stages:
+                # A different project's notes may quote the whole question.
+                # Confirm explicit scope before either retrieval channel runs.
                 rows = db.execute(
                     """SELECT i.path FROM items i JOIN binding b ON b.published=i.generation
                     WHERE b.root=? AND i.directory=1""", ("broker:" + self.source,),
@@ -99,7 +100,18 @@ class CatalogueStore(IndexStore, InventoryLedger):
                     return False
 
                 db.create_function("in_question_scope", 1, in_scope)
-            return self._search_terms(db, terms, tuple(scopes), question=query)
+                db.create_function("filename", 1, lambda path: path.rpartition("/")[2])
+            else:
+                hits = self._search_terms(db, (query,))
+                if hits or not request.terms:
+                    return hits
+            hits = self._search_terms(
+                db, request.terms, tuple(scopes), question=query,
+                page_title=request.title if request.page else None,
+            )
+            if not hits and request.fallback:
+                return self._search_terms(db, request.fallback, tuple(scopes), question=query)
+            return hits
 
     def _path_metadata(self, db, query: str, scopes: tuple[str, ...]) -> dict[str, tuple[str, int]]:
         # SQLite lower() folds ASCII letters only. Skip per-path folding when
@@ -111,23 +123,28 @@ class CatalogueStore(IndexStore, InventoryLedger):
         # '/' sorts immediately before '0', including for literal % and _.
         directories = ""
         bounds = ""
+        priority = "0"
         params = ()
         if scopes:
             directories = "json_each(?) s CROSS JOIN"
             bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'"
             match += " AND in_question_scope(i.path)"
-            params = (json.dumps(scopes),)
+            # A matching folder can supply hundreds of unrelated short names.
+            # Rank file names before the limit, with the same ASCII folding.
+            priority = "instr(lower(filename(i.path)),lower(?))>0"
+            params = (query, json.dumps(scopes))
         # item_types covers generation, directory and path. Look up file
         # sizes only for the short list, even after SQLite runs ANALYZE.
         rows = db.execute(
             f"""WITH candidates AS (
-                SELECT i.generation,i.path FROM {directories} items i JOIN binding b ON b.published=i.generation
+                SELECT i.generation,i.path,{priority} AS named
+                FROM {directories} items i JOIN binding b ON b.published=i.generation
                 WHERE i.directory=0 AND b.root=? {bounds} AND {match}
-                ORDER BY length(i.path),i.path LIMIT ?
+                ORDER BY named DESC,length(i.path),i.path LIMIT ?
             )
             SELECT c.path,f.size,f.modified FROM candidates c CROSS JOIN items f
             ON f.generation=c.generation AND f.path=c.path
-            ORDER BY length(c.path),c.path""",
+            ORDER BY c.named DESC,length(c.path),c.path""",
             (*params, "broker:" + self.source, query, _RESULT_LIMIT),
         )
         return {path: (f"{size:,} B", int(modified)) for path, size, modified in rows}
@@ -166,19 +183,28 @@ class CatalogueStore(IndexStore, InventoryLedger):
 
     def _search_terms(
         self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "",
+        page_title: str | None = None,
     ) -> list[dict]:
         paths = [self._path_metadata(db, term, scopes) for term in terms]
         metadata = _interleave(paths)
         selected = list(metadata)[:_RESULT_LIMIT]
         locations = {}
         if self.bodies:
-            bodies = [self.bodies.match_ids(db, term, scoped=bool(scopes)) for term in terms]
+            bodies = [
+                self.bodies.match_ids(db, term, scoped=bool(scopes), prefer_title=page_title)
+                for term in terms
+            ]
             matches = _interleave(bodies)
-            leads = self._question_leads(db, question, terms, paths, bodies, metadata) if question else {}
-            order = dict.fromkeys([*leads, *selected[:_PATH_PREFIX], *matches, *selected])
+            if page_title is not None:
+                order = dict.fromkeys([*matches, *selected])
+            else:
+                leads = self._question_leads(db, question, terms, paths, bodies, metadata) if question else {}
+                order = dict.fromkeys([*leads, *selected[:_PATH_PREFIX], *matches, *selected])
             selected = list(order)[:_RESULT_LIMIT]
             visible = {path: matches[path] for path in selected if path in matches}
-            locations = self.bodies.locations(db, terms, visible)
+            locations = self.bodies.locations(db, terms, visible, page_first=page_title is not None)
+            if page_title is not None:
+                selected = list(dict.fromkeys([*locations, *selected]))
 
         sizes = {path: size for path, (size, _) in metadata.items()}
         hits = []

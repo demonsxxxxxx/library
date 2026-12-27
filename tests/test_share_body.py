@@ -210,6 +210,98 @@ async def test_question_scopes_paths_and_bodies_before_limit(store, monkeypatch)
     assert store.search(question) == [path_hit]
 
 
+async def test_question_ignores_verbatim_echo_outside_requested_project(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    request = "帮我找 XY21 美国 IND 的采购和验收协议"
+    root = "active/XY21 美国 IND"
+    wrong = "active/XY22 美国 IND/data/纪要.pdf"
+    contracts = [f"{root}/data/{name}协议.pdf" for name in ("采购", "验收")]
+    files = dict.fromkeys(contracts, b"[Page 1]\ncover")
+    files[wrong] = f"[Page 1]\n{request}".encode()
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    with store._transaction() as db:
+        db.execute("INSERT INTO items VALUES('one',?,1,0,1)", (root,))
+    await run(store, Session(files))
+    assert [h["path"] for h in store.search(request)] == contracts
+    assert [h["path"] for h in store.search("::" + request)] == [wrong]
+
+
+@pytest.mark.parametrize("question", ["帮我找 XY22 的文件", "帮我找 XY21 和 XY22 的文件"])
+async def test_project_request_without_subject_ignores_verbatim_echo(store, monkeypatch, question):
+    configure_pdf_search(store, monkeypatch)
+    wrong = "active/XY23/data/纪要.pdf"
+    data = f"[Page 1]\n{question}".encode()
+    publish(store, {wrong: (data, 1)})
+    with store._transaction() as db:
+        db.executemany(
+            "INSERT INTO items VALUES('one',?,1,0,1)", [("active/XY21",), ("active/XY22",)]
+        )
+    await run(store, Session({wrong: data}))
+    assert store.search(question) == []
+    assert [hit["path"] for hit in store.search("::" + question)] == [wrong]
+
+
+@pytest.mark.parametrize("title", ["《质量手册》", "质量手册"])
+async def test_page_question_uses_named_document_and_only_the_topic_page(store, monkeypatch, title):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/Alpha/data"
+    files = {f"{root}/{i:02}.pdf": "[Page 1]\n验收标准".encode() for i in range(25)}
+    target = f"{root}/质量手册.pdf"
+    files[target] = "[Page 1]\n质量手册\n[Page 7]\n验收标准".encode()
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    await run(store, Session(files))
+
+    hits = store.search(f"{title}哪一页提到了验收标准？")
+    assert hits[0]["path"] == target
+    assert hits[0]["excerpt"].endswith("正文匹配 · 第 7 页")
+    assert store.search(f"{target} :: 验收标准") == [
+        dict(id=target, path=target, excerpt="正文匹配 · 第 7 页")
+    ]
+
+
+async def test_page_question_prioritizes_physical_page_over_title_window(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/XY21/data"
+    files = {f"{root}/验收标准-{i}.pdf": b"[Page 1]\ncover" for i in range(26)}
+    target = f"{root}/附件.pdf"
+    files[target] = "[Page 1]\ncover\n[Page 4]\n验收标准".encode()
+    publish(store, {p: (data, 1) for p, data in files.items()})
+    with store._transaction() as db:
+        db.execute("INSERT INTO items VALUES('one','active/XY21',1,0,1)")
+    await run(store, Session(files))
+    request = "XY21 的哪一页提到了验收标准？"
+    assert store.search(request)[0] == dict(id=target, path=target, excerpt="正文匹配 · 第 4 页")
+    assert store.search("验收标准")[0]["path"] != target
+    store.pause_grant()
+    assert all("正文匹配" not in hit["excerpt"] for hit in store.search(request))
+
+
+def test_scoped_question_prefers_matching_filename_over_short_parent_hits(store):
+    root = "active/XY21"
+    paths = [f"{root}/data/设备交接/{n:02}.pdf" for n in range(26)]
+    target = f"{root}/data/设备交接/入库登记与设备交接确认单.pdf"
+    publish(store, dict.fromkeys([*paths, target], (b"cover", 1)))
+    with store._transaction() as db:
+        db.execute("INSERT INTO items VALUES('one',?,1,0,1)", (root,))
+    hits = store.search("XY21 的设备交接材料帮我找找。")
+    assert len(hits) == 25
+    assert hits[0]["path"] == target
+    assert [h["path"] for h in store.search("设备交接")] == paths[:25]
+
+
+def test_scoped_lookup_relaxes_generic_suffix_only_after_miss(store):
+    root = "active/XY21"
+    paths = [f"{root}/data/{name}.pdf" for name in ("验收记录", "采购申请材料", "采购申请单", "原料")]
+    publish(store, dict.fromkeys(paths, (b"cover", 1)))
+    with store._transaction() as db:
+        db.execute("INSERT INTO items VALUES('one',?,1,0,1)", (root,))
+    assert [h["path"] for h in store.search("XY21 的验收记录材料在哪？")] == paths[:1]
+    assert [h["path"] for h in store.search("XY21 的采购申请材料在哪？")] == paths[1:2]
+    assert not store.search("XY21 的原料材料在哪？")
+    assert not store.search("XY21 的《验收记录材料》在哪？")
+    assert not store.search("验收记录材料")
+
+
 async def test_question_excludes_nested_conflicts_before_both_limits(store, monkeypatch):
     configure_pdf_search(store, monkeypatch)
     project = "active/XY21（美国IND）_%"

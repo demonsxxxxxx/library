@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 from library.share_index.knowledge_clues import (
     DOCUMENT_NUMBER,
@@ -24,12 +25,20 @@ from library.share_index.knowledge_clues import (
     verify_clues,
 )
 
+if TYPE_CHECKING:
+    from library.share_index.knowledge import KnowledgeIndex
+
+
+def _external_numbers(doc: Fragment) -> set[str]:
+    return set(DOCUMENT_NUMBER.findall(doc.text)).difference(DOCUMENT_NUMBER.findall(doc.title))
+
 
 class CompilationPilot:
     """Single writer. Supply a private checkpoint path to resume an isolated replay."""
 
     def __init__(self, *, checkpoint: Path | None = None):
         self._checkpoint = checkpoint
+        self._read_only = False
         self._loaded = False
         self._current: dict[str, Ticket] = {}
         self._fragments: dict[str, Fragment] = {}
@@ -38,12 +47,52 @@ class CompilationPilot:
         self._terms: dict[tuple[str, str, str], list[tuple[str, Clues]]] = {}
         self._formal: set[tuple[str, str, str]] = set()
 
+    @classmethod
+    def from_index(cls, index: KnowledgeIndex, scope: str) -> CompilationPilot:
+        """Read one authorized snapshot for an isolated synthetic replay.
+
+        Discard the snapshot and its tickets after the replay. Rebuild it on
+        any change to the inventory, grant, or rules.
+        """
+        pilot = cls()
+        pilot._read_only = True
+        for doc, clues in index.verified(scope):
+            ticket = clues.source
+            if (
+                not doc.eligible
+                or doc.scope != scope
+                or doc.id in pilot._current
+                or doc.id != ticket.id
+                or doc.revision != ticket.revision
+                or doc.locator != ticket.locator
+            ):
+                raise ValueError("Invalid verified source binding")
+            pilot._current[doc.id] = ticket
+            pilot._fragments[doc.id] = replace(doc, text="")
+            pilot._index_title(doc, ticket)
+            # A short quote can omit a second reference. Resolve this before
+            # discarding the fragment, preserving any independent alias evidence.
+            if clues.refs and (len(clues.refs) != 1 or _external_numbers(doc) != set(clues.refs)):
+                clues = replace(clues, refs=())
+            if clues.aliases or clues.refs:
+                pilot._index(doc, clues)
+        return pilot
+
+    def _require_writer(self) -> None:
+        if self._read_only:
+            raise ValueError("Read-only replay snapshot")
+
+    def _index_title(self, doc: Fragment, ticket: Ticket) -> None:
+        for number in set(DOCUMENT_NUMBER.findall(doc.title)):
+            self._titles.setdefault((doc.scope, number), []).append(ticket)
+
     def refresh(self, inventory: Iterable[Fragment], *, rules: str) -> list[Ticket]:
         """Reconcile a full authorized snapshot and return outstanding work.
 
         Callers must distinguish a confirmed withdrawal from an unvisited path
         before supplying this inventory. A partial scan is insufficient.
         """
+        self._require_writer()
         # Fence the previous inventory first. A failed refresh must not leave
         # previously authorized work readable, even if the failure is unrelated.
         previous, compiled = self._current, self._clues
@@ -57,7 +106,6 @@ class CompilationPilot:
         self._formal.clear()
         current = {}
         fragments = {}
-        titles: dict[tuple[str, str], list[Ticket]] = {}
         seen = set()
         for doc in inventory:
             if doc.id in seen:
@@ -71,8 +119,6 @@ class CompilationPilot:
                 ticket = candidate
             current[doc.id] = ticket
             fragments[doc.id] = doc
-            for number in set(DOCUMENT_NUMBER.findall(doc.title)):
-                titles.setdefault((doc.scope, number), []).append(ticket)
         # A new process must validate the checkpoint against a fresh inventory.
         # Restored clues bind to new tickets. Old workers cannot publish again.
         if self._checkpoint is not None and not loaded:
@@ -83,7 +129,8 @@ class CompilationPilot:
                 self._write(retained.values())
         self._current = current
         self._fragments = fragments
-        self._titles = titles
+        for key, ticket in current.items():
+            self._index_title(fragments[key], ticket)
         for ticket, clues in retained.items():
             self._index(fragments[ticket.id], clues)
         self._loaded = True
@@ -156,6 +203,7 @@ class CompilationPilot:
 
     def checkpoint(self) -> None:
         """Save the current batch's verified clues, excluding drafts and raw model rows."""
+        self._require_writer()
         if not self._loaded:
             raise ValueError("Refresh the inventory before saving")
         self._write(self._clues.values())
@@ -172,6 +220,7 @@ class CompilationPilot:
         return self._fragments[ticket.id]
 
     def publish(self, ticket: Ticket, row: dict) -> Clues:
+        self._require_writer()
         doc = self._check(ticket)
         if ticket in self._clues:
             raise ValueError("Duplicate compilation result")
@@ -220,20 +269,17 @@ class CompilationPilot:
             if not clues or len(clues.refs) != 1:
                 continue
             doc = self._fragments[ticket.id]
-            # Later matches can displace both supporting documents. Require
-            # a unique, scoped term in the actual quote that carries the link.
-            if rank >= 2:
+            # When a term was supplied, even a high-ranked navigation hit
+            # must connect that term to the exact number in the same sentence.
+            if term or rank >= 2:
                 if doc.subject != subject or not expansion:
                     continue
                 if not any(
-                    expansion in sentence and clues.refs[0] in sentence
+                    expansion in sentence and clues.refs[0] in DOCUMENT_NUMBER.findall(sentence)
                     for sentence in re.split(r"[。！？；\n]", clues.quote)
                 ):
                     continue
-            external = set(DOCUMENT_NUMBER.findall(doc.text)).difference(
-                DOCUMENT_NUMBER.findall(doc.title)
-            )
-            if external != set(clues.refs):
+            if not self._read_only and _external_numbers(doc) != set(clues.refs):
                 continue
             targets = self.targets(ticket, clues.refs[0])
             if len(targets) == 1:

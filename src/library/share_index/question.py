@@ -1,4 +1,4 @@
-"""Local phrase and directory hints for a missed literal share search."""
+"""Local phrase, page and directory hints for private catalogue searches."""
 
 from __future__ import annotations
 
@@ -90,7 +90,14 @@ _FIND = re.compile(
 _ASK = re.compile(
     r"(?:(?:放|存|保存)?在哪(?:里|儿|个目录|个文件夹)?(?:能找到|可以找到)?"
     r"|(?:应该|需要|该|要)?(?:使用|用|是|选|参考)?哪(?:一|个)?版本?"
-    r"|怎么(?:找|查)|有哪些|是什么|有吗)(?:呢|啊|吗)?$"
+    r"|(?:请|能|可以)?(?:帮我|帮忙|给我)(?:找一份|找找|找(?:到|出来)|翻出来|一份)"
+    r"|能找到|找得到|哪(?:里)?找|怎么(?:找|查)|有哪些|是什么|有吗)(?:呢|啊|吗)?$"
+)
+_PAGE_BEFORE = re.compile(
+    r"(?:哪一?页|第几页|哪里)(?:能|可以)?(?:提到|写|看到|查到|找到|出现)(?:了)?(.+)$"
+)
+_PAGE_AFTER = re.compile(
+    r"(.+)在([^，,。？！?]*?)(?:哪一?页|第几页|哪里)(?:(?:能|可以)?(?:看到|查到|找到))?$"
 )
 _GENERIC = re.compile(
     r"(?:这[个份些]?|那[个份些]?|相关|最新|所有|的|项目|阶段|文件|资料|材料|文档|版本|"
@@ -113,15 +120,44 @@ def _specific(phrases: Iterable[str]) -> tuple[str, ...]:
     return tuple(terms)[:3]
 
 
-def question_terms(query: str) -> tuple[str, ...]:
-    """Keep literal titles or strip a recognized lookup request down to its subject."""
+def _phrase(value: str) -> str:
+    return value.strip(" ,，").removeprefix("的").strip()
+
+
+def _unquote(text: str) -> str:
+    match = _QUOTED.fullmatch(text)
+    return "".join(match.groups(default="")).strip() if match else text
+
+
+@dataclass(frozen=True)
+class Question:
+    scope: QuestionScope
+    terms: tuple[str, ...]
+    page: bool = False
+    title: str = ""
+    fallback: tuple[str, ...] = ()
+
+
+def _page_terms(text: str) -> tuple[str, str] | None:
+    # A locator phrase and a document title play different roles. Only the
+    # locator phrase can establish that a physical page contains the answer.
+    if match := _PAGE_BEFORE.search(text):
+        title = _phrase(text[: match.start()]).removeprefix("在").removeprefix("哪份")
+        title = re.sub(r"(?:里面|里|中|的|在|第)$", "", title).strip()
+        topic = match[1]
+    elif not text.endswith("在哪里") and (match := _PAGE_AFTER.fullmatch(text)):
+        topic, title = match.groups()
+        title = title.removeprefix("哪份").removesuffix("的").strip()
+    else:
+        return None
+    return _unquote(_phrase(topic)), _unquote(title.strip())
+
+
+def parse_question(query: str) -> Question | None:
+    """Return None for literal input, empty terms for a recognized vague request."""
     normalized = unicodedata.normalize("NFKC", query)
     if any(marker in normalized for marker in ("/", "\\", "::")):
-        return ()
-    quoted = ["".join(groups).strip() for groups in _QUOTED.findall(query)]
-    if quoted:
-        return _specific(quoted)
-
+        return None
     scope = QuestionScope.parse(query)
     text = (normalized if scope.codes or scope.stages else query).strip().rstrip("?？。!！")
     if scope.codes or scope.stages:
@@ -133,12 +169,30 @@ def question_terms(query: str) -> tuple[str, ...]:
         text = re.sub(r"项目(?:的)?(?=\s|的|,|$)", "", text)
     text = re.sub(r"^(?:请问|请|麻烦)?(?:我要写|我想写)?[ ,，]*", "", text.strip())
     text, find = _FIND.subn("", text)
+    if page := _page_terms(text):
+        topic, title = page
+        return Question(scope, _specific([topic]), page=True, title=title)
+    quoted = ["".join(groups).strip() for groups in _QUOTED.findall(query)]
+    if quoted:
+        return Question(scope, _specific(quoted))
     text, ask = _ASK.subn("", text)
     if not (find or ask):
-        return ()
-    subject = text.strip(" ,，").removeprefix("的").strip()
-    if find:
-        subject = re.sub(r"(?:的(?:文件|资料|原件|文档))?(?:吗|呢)?$", "", subject)
+        return None
+    subject = _phrase(text)
+    subject = re.sub(r"(?:的(?:文件|资料|原件|文档))?(?:吗|呢)?$", "", subject)
     if shared := _PARALLEL.fullmatch(subject):
-        return _specific(name + shared[2] for name in re.split("[和与及、]", shared[1]))
-    return _specific(part.strip() for part in subject.split("、"))
+        terms = _specific(name + shared[2] for name in re.split("[和与及、]", shared[1]))
+    else:
+        terms = _specific(part.strip() for part in subject.split("、"))
+    # Preserve the more specific name first. Within a confirmed scope only,
+    # allow one retry for an unquoted, single subject with a generic suffix.
+    fallback = ()
+    if (scope.codes or scope.stages) and len(terms) == 1:
+        if match := re.fullmatch(r"(.{3,}?)(?:材料|资料)", terms[0]):
+            fallback = _specific([match[1]])
+    return Question(scope, terms, fallback=fallback)
+
+
+def question_terms(query: str) -> tuple[str, ...]:
+    question = parse_question(query)
+    return question.terms if question else ()

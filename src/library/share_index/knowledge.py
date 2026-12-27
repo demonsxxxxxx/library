@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import PurePosixPath
 from threading import Lock
 from uuid import uuid4
@@ -17,7 +18,7 @@ from weakref import WeakSet
 
 from .body import BodyQueue
 from .extract import DOCREADER_REVISION
-from .knowledge_clues import Clues, Fragment, bind_fragment, verify_clues
+from .knowledge_clues import Clues, Fragment, Ticket, bind_fragment, verify_clues
 
 _SCHEMA = """
 BEGIN IMMEDIATE;
@@ -301,6 +302,69 @@ class KnowledgeIndex:
                 "UPDATE knowledge_task SET verified=1,token=NULL,deadline=0 WHERE id=?", (job.id,)
             )
             return verified
+
+    def verified(self, scope: str) -> list[tuple[Fragment, Clues]]:
+        """Rebuild one small synthetic replay from a single authorized snapshot.
+
+        Targets without links need only their identity and title. Recheck linked
+        fragments against the original source before using their saved edges.
+        """
+        result = []
+        with self.queue.store._transaction() as db:
+            rows = db.execute(
+                """SELECT t.id,t.subject,t.title,t.digest,t.locator,t.fingerprint,t.verified,
+                          l.kind,l.term,l.target,l.start-t.start AS offset,l.length,
+                          CASE WHEN l.task IS NOT NULL THEN substr(c.text,t.start+1,t.length)
+                               ELSE '' END AS fragment
+                   FROM knowledge_task t LEFT JOIN knowledge_link l ON l.task=t.id """
+                + _CURRENT
+                + " AND t.scope=:scope ORDER BY t.id,l.kind,l.term,l.target",
+                dict(self._params(), scope=scope),
+            )
+            for key, group in groupby(rows, lambda row: row["id"]):
+                links = list(group)
+                first = links[0]
+                # A pending title can invalidate an apparently unique reference.
+                if not first["verified"]:
+                    raise ValueError("Incomplete compilation snapshot")
+                doc = Fragment(
+                    key,
+                    scope,
+                    first["subject"],
+                    first["title"],
+                    first["digest"],
+                    first["locator"],
+                    first["fragment"],
+                    "synthetic",
+                    True,
+                )
+                ticket = Ticket(key, doc.revision, doc.locator, first["fingerprint"])
+                if first["kind"] is None:
+                    result.append((doc, Clues(ticket, "", 0, (), (), ())))
+                    continue
+                current = bind_fragment(doc, self.rules)
+                if current is None or current.fingerprint != ticket.fingerprint:
+                    raise ValueError("Changed compilation source")
+                start, length = first["offset"], first["length"]
+                if not 0 <= start < start + length <= len(doc.text) or any(
+                    (row["offset"], row["length"]) != (start, length) for row in links
+                ):
+                    raise ValueError("Invalid saved quotation range")
+                aliases = [[r["term"], r["target"]] for r in links if r["kind"] == "alias"]
+                refs = [r["term"] for r in links if r["kind"] == "reference"]
+                clues = verify_clues(
+                    doc,
+                    ticket,
+                    dict(
+                        id=key,
+                        role="术语" if aliases else "导航",
+                        aliases=aliases,
+                        refs=refs,
+                        quote=doc.text[start : start + length],
+                    ),
+                )
+                result.append((doc, clues))
+        return result
 
     def links(self, scope: str, subject: str, term: str) -> list[Link]:
         """Return all current alternatives for the caller's exact subject and term."""

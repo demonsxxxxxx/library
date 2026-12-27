@@ -5,9 +5,13 @@ from dataclasses import replace
 
 import pytest
 
+from library.share_index.knowledge import KnowledgeIndex
+from test_share_partitions import P, Q, fixture_tree, open_store, tick
+from test_share_partitions import store as fixture
 from tools.knowledge_compilation_pilot import CompilationPilot, Fragment
 
 
+store = fixture
 TERM = Fragment(
     id="term",
     scope="现场",
@@ -309,16 +313,44 @@ def test_formal_phrase_requires_a_current_same_subject_glossary():
     assert pilot.read_order(TERM.scope, [rule, work, guide], term="付款凭证") == [rule, work, guide]
 
 
-def test_term_and_number_in_separate_sentences_do_not_promote_an_unrelated_rule():
+@pytest.mark.parametrize("rank", [2, 3, 4, 5])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "付款凭证请到柜台领取。收货单的受理条件见 BK-314。",
+        "付款凭证的受理条件见 BK-314-8。收货单的受理条件见 BK-314。",
+    ],
+)
+def test_term_and_number_in_separate_sentences_do_not_promote_an_unrelated_rule(text, rank):
     pilot = CompilationPilot()
-    notice = replace(GUIDE, text="付款凭证请到柜台领取。收货单的受理条件见 BK-314。")
-    noise = replace(TERM, id="work", text="收款记录。")
-    term, work, guide, _ = pilot.refresh([TERM, noise, notice, RULE], rules="1")
+    notice = replace(GUIDE, text=text)
+    noise = [replace(TERM, id=f"work-{n}", text="收款记录。") for n in range(3)]
+    term, guide, target, *work = pilot.refresh([TERM, notice, RULE, *noise], rules="1")
     pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
     pilot.publish(guide, row(notice, refs=["BK-314"]))
-    ranked = [term, work, guide]
+    assert pilot.targets(guide, "BK-314") == (target,)
+    ranked = [term, *work]
+    ranked.insert(rank - 1, guide)
+    expected = ranked[:3]
     for term_text in ("小票", "付款凭证"):
-        assert pilot.read_order(TERM.scope, ranked, term=term_text) == ranked
+        assert pilot.read_order(TERM.scope, ranked, term=term_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "refs", "rejected"),
+    [
+        ("付款凭证的受理条件见旧版办理细则 BK-314。", (), ("reference",)),
+        ("付款凭证的受理条件见办理细则 BK-314（待批）。", (), ("reference",)),
+        (GUIDE.text, ("BK-314",), ()),
+    ],
+)
+def test_clipped_reference_keeps_the_status_from_its_fragment(text, refs, rejected):
+    pilot = CompilationPilot()
+    doc = replace(GUIDE, text=text)
+    (source,) = pilot.refresh([doc], rules="1")
+    hint = pilot.publish(source, row(doc, refs=["BK-314"], quote="办理细则 BK-314"))
+    assert hint.refs == refs
+    assert hint.rejected == rejected
 
 
 @pytest.mark.parametrize(
@@ -343,3 +375,98 @@ def test_source_number_is_not_an_outgoing_reference():
     doc = replace(GUIDE, title="说明 BK-314")
     source, _ = pilot.refresh([doc, RULE], rules="1")
     assert pilot.publish(source, row(doc, refs=["BK-314"])).refs == ()
+
+
+@pytest.fixture
+async def reopened(store, tmp_path):
+    clipped = "付款凭证办理见 BK-314。"
+    ambiguous = replace(GUIDE, id="clipped", text=clipped + "退回材料见 XY-456。")
+    docs = [
+        replace(TERM, text="前言。" + TERM.text),
+        replace(TERM, id="reply", text="收款记录。"),
+        GUIDE,
+        ambiguous,
+        RULE,
+        replace(RULE, id="copy", scope="其他", text="周五受理。"),
+    ]
+    files = {f"{P}/{d.id}.docx": replace(d, revision=d.id) for d in docs}
+    tree = fixture_tree()
+    tree[P] = {f"{d.id}.docx": 1 for d in docs}
+    tree[Q] = {}
+    for _ in range(4):
+        await tick(store, tree)
+    generation, entries = store.bodies.batch()
+    bodies = [
+        (path, size, stamp, files[path].revision, "ready", files[path].text, False)
+        for path, size, stamp in entries
+    ]
+    store.bodies.publish((generation, bodies, 0, 0))
+    index = KnowledgeIndex(store.bodies, rules="1")
+    for path, doc in files.items():
+        assert index.refresh(path, [doc]) == 1
+    rows = {doc.id: row(doc) for doc in docs}
+    rows[TERM.id] = row(TERM, aliases=[["小票", "付款凭证"], ["小票", "收款记录"]])
+    rows[GUIDE.id] = row(GUIDE, refs=["BK-314"])
+    rows[ambiguous.id] = row(ambiguous, refs=["BK-314"], quote=clipped)
+    for job in index.claim(limit=len(docs)):
+        index.publish(job, rows[job.id])
+    return KnowledgeIndex(open_store(tmp_path).bodies, rules="1")
+
+
+def test_replay_reads_verified_evidence_and_metadata_only(reopened):
+    replay = CompilationPilot.from_index(reopened, TERM.scope)
+    ids = ("term", "reply", "guide", "rule", "clipped")
+    term, reply, guide, rule, clipped = map(replay.ticket, ids)
+    assert all(not doc.text for doc in replay._fragments.values())
+    with pytest.raises(ValueError, match="Stale"):
+        replay.ticket("copy")
+    aliases = replay.alternatives(TERM.scope, TERM.subject, "小票")
+    assert list(aliases) == ["付款凭证"]
+    (hint,) = aliases["付款凭证"]
+    assert (hint.source, hint.quote, hint.start) == (term, TERM.text, len("前言。"))
+    for phrase in ("小票", "付款凭证"):
+        ranked = [term, reply, guide]
+        assert replay.read_order(TERM.scope, ranked, term=phrase) == [term, guide, rule]
+        ranked = [term, reply, clipped]
+        assert replay.read_order(TERM.scope, ranked, term=phrase) == ranked
+    with pytest.raises(ValueError, match="Read-only"):
+        replay.publish(rule, row(RULE))
+    with pytest.raises(ValueError, match="Read-only"):
+        replay.refresh([TERM], rules="1")
+    with pytest.raises(ValueError, match="Read-only"):
+        replay.checkpoint()
+
+
+def test_rebuilt_replay_fences_old_tickets_duplicate_numbers_and_revocation(reopened):
+    previous = CompilationPilot.from_index(reopened, TERM.scope)
+    copy = replace(RULE, id="copy", revision="copy", text="周五受理。")
+    assert reopened.refresh(f"{P}/copy.docx", [copy]) == 1
+    with pytest.raises(ValueError, match="Incomplete"):
+        CompilationPilot.from_index(reopened, TERM.scope)
+    (job,) = reopened.claim(limit=1)
+    reopened.publish(job, row(copy))
+    replay = CompilationPilot.from_index(reopened, TERM.scope)
+    with pytest.raises(ValueError, match="Stale"):
+        replay.read_order(TERM.scope, [previous.ticket(TERM.id)])
+    ranked = [replay.ticket(key) for key in ("term", "reply", "guide")]
+    assert len(replay.targets(ranked[-1], "BK-314")) == 2
+    assert replay.read_order(TERM.scope, ranked, term="小票") == ranked
+
+    reopened.queue.store.pause_grant(revoke=True)
+    revoked = CompilationPilot.from_index(reopened, TERM.scope)
+    assert not revoked.alternatives(TERM.scope, TERM.subject, "小票")
+    with pytest.raises(ValueError, match="Stale"):
+        revoked.ticket(RULE.id)
+    with pytest.raises(ValueError, match="Stale"):
+        revoked.read_order(TERM.scope, ranked, term="小票")
+
+
+def test_quote_ending_at_a_partial_second_number_cannot_connect_the_term():
+    pilot = CompilationPilot()
+    notice = replace(GUIDE, text="收货单见 BK-314。付款凭证见 BK-314-8。")
+    reply = replace(TERM, id="reply")
+    term, work, guide, _ = pilot.refresh([TERM, reply, notice, RULE], rules="1")
+    pilot.publish(term, row(TERM, aliases=[["小票", "付款凭证"]]))
+    pilot.publish(guide, row(notice, refs=["BK-314"], quote=notice.text[:-3]))
+    ranked = [term, work, guide]
+    assert pilot.read_order(TERM.scope, ranked, term="小票") == ranked

@@ -2,7 +2,7 @@
 
 import pytest
 
-from library.share_index.question import QuestionScope, question_terms
+from library.share_index.question import QuestionScope, parse_question, question_terms
 
 
 @pytest.mark.parametrize(
@@ -17,12 +17,30 @@ from library.share_index.question import QuestionScope, question_terms
         ("帮我找美国 IND 的质量协议", ("质量协议",)),
         ("请问差旅报销规定在哪里？", ("差旅报销规定",)),
         ("差旅报销规定在哪里？", ("差旅报销规定",)),
+        ("员工在职证明在哪里？", ("员工在职证明",)),
+        ("员工在岗记录在哪里？", ("员工在岗记录",)),
+        ("XY21 项目的设备申请单请帮我找一份", ("设备申请单",)),
+        ("《质检手册》哪一页提到了验收标准？", ("验收标准",)),
         ("能帮我找一下供应商台账的原件吗？", ("供应商台账",)),
         ("帮我找差旅报销规定（修订版）", ("差旅报销规定（修订版）",)),
         ("哪里能找到员工手册？", ("员工手册",)),
         ("请查一下项目采购单", ("项目采购单",)),
         ("帮我找一下设计与验证报告", ("设计报告", "验证报告")),
         ("请找一下采购、运输和验收记录", ("采购记录", "运输记录", "验收记录")),
+        ("XY21 美国 IND 的采购协议帮我找一份。", ("采购协议",)),
+        ("验收记录能找到吗？", ("验收记录",)),
+        ("XY21 的登记页能帮我翻出来吗？", ("登记页",)),
+        ("差旅申请单能给我一份吗？", ("差旅申请单",)),
+        ("XY21 的差旅申请单的原件能找到吗？", ("差旅申请单",)),
+        ("XY21 的验收记录帮我找找。", ("验收记录",)),
+        ("XY21 的原件能帮忙找到吗？", ()),
+        ("美国 IND 哪份报告的哪一页提到了退货期限？", ("退货期限",)),
+        ("质量手册里面哪里写了验收标准？", ("验收标准",)),
+        ("验收时间在哪份记录的哪一页能看到？", ("验收时间",)),
+        ("签收日期在送货单哪里？", ("签收日期",)),
+        ("运输条件在验收报告哪一页？", ("运输条件",)),
+        ("在哪页能看到付款日期？", ("付款日期",)),
+        ("送货单第几页提到设备数量？", ("设备数量",)),
         ("XY21（美国IND）的来函在哪？", ("来函",)),
         ("有“Abc 规则”和《差旅制度》吗？", ("Abc 规则", "差旅制度")),
         (
@@ -35,6 +53,13 @@ def test_specific_phrases_in_question_order(question, terms):
     assert question_terms(question) == terms
 
 
+def test_quoted_title_preserves_its_identifier_when_locating_a_topic():
+    request = parse_question("XY21 美国 IND 在《ISO9001 规范》哪一页写了验收标准？")
+    assert request.page and request.scope.codes == ("XY21",)
+    assert request.title == "ISO9001 规范"
+    assert request.terms == ("验收标准",)
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -45,6 +70,9 @@ def test_specific_phrases_in_question_order(question, terms):
         "搜一下 XY21 美国 IND 的相关文件",
         "怎么样？",
         "怎么处理差旅报销规定？",
+        "哪一页提到的？",
+        "这份协议一共几页？",
+        "没有找到验收记录怎么办？",
         "应该用哪版？",
         "部门/XY21/质量协议在哪？",
         r"部门\XY21\差旅规定在哪？",
