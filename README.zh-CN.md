@@ -15,39 +15,36 @@
 
 ### 企业检索架构
 
-企业入口采用基于 DeepSeek Harness 的 InnovateX Harness。**DeepSeek 离线编译知识，GPT-6 Luna 在线调查和回答，PaddleOCR 按需补识别。** Library 管理访问权限、检索、原件与引用。
+**InnovateX Harness 按运行环境选择在线模型，具体型号待定。** 该模型决定搜索和回读步骤、判断证据并生成回答。Library 核对权限、检索范围、来源修订和引用。离线知识编译使用 DeepSeek，图片文字由 PaddleOCR 按需识别。
 
 ```mermaid
 flowchart TB
-    U["用户原问"] --> H["InnovateX Harness · Agent Loop"]
-    H <-->|"仅传获准内容，排除公盘 OCR 数据"| L["在线模型 · GPT-6 Luna<br/>DSH-Assistant<br/>检索决策、证据判断与回答"]
-    H <-->|"核对工作区与会话候选"| C["MCP Connector · stdio"]
-    C <--> T["Library 只读工具<br/>搜索与原件回读"]
-    T --> G["Library · 核验身份与可见范围"]
-    G --> S["整句直查 · 未命中时按范围和短语补查"]
-    G --> R["回读修订、定位原文与校验引用"]
-    G --> Main[("主库 PostgreSQL · 上传文件与目录项")]
-    S --> I[("公盘私有 SQLite · 路径与正文索引")]
-    R --> F[("获准访问的原件")]
-    F --> A["增量扫描"]
-    A -->|"清单"| I
-    A -->|"计划内文件"| P["WeKnora DocReader"]
+    U["用户原问"] --> H["InnovateX Harness"]
+    H <-->|"原问、获准的工具结果与调查决策"| Model["环境配置的在线模型 · 型号待定<br/>调查、证据判断与回答"]
+    H --> C["MCP Connector · stdio"]
+    C --> T["Library 搜索与回读工具"]
+    T --> A["上传库检索 · 按当前身份验权"]
+    A --> PG[("PostgreSQL 17 · 上传文件和目录项")]
+    Owner["所有者私有入口"] --> S["公盘检索 · 路径、正文与位置提示"]
+    T -.->|"私有连接待验收"| S
+    S --> I[("私有 SQLite · 清单、正文、FTS 与授权")]
+    F["只读公盘"] -->|"增量扫描"| I
+    F -->|"计划内文件"| P["WeKnora DocReader"]
     P --> I
-    P -->|"扫描页或图片区域"| O["识别模型 · PaddleOCR"]
+    P -->|"需要补识别的图片区域"| O["PaddleOCR"]
     O --> I
-    I -.->|"获准的变更片段，排除公盘 OCR 数据"| D["离线模型 · DeepSeek<br/>编译别名、用途和文档关系"]
-    D -.->|"逐项核对引文、范围与修订"| K[("带来源的知识索引")]
+    I -.->|"核对片段授权和来源"| D["DeepSeek · 离线知识编译"]
+    D -.->|"逐项核对引文、范围与修订"| K[("私有知识表 · 合成验证")]
     S -.-> K
     classDef online fill:#ede9fe,stroke:#7c3aed,color:#3b0764
     classDef offline fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
     classDef ocr fill:#ffedd5,stroke:#c2410c,color:#7c2d12
-    class L online
+    class Model online
     class D offline
     class O ocr
 ```
 
-图示为企业接入设计。虚线标出待接入的知识编译链路。试点主库运行 PostgreSQL，公盘所有者私有索引使用 SQLite。两张知识表已在合成库验证。[数据库分工与验收](docs/SEARCH_PHASE_12.zh-CN.md)
-实际公盘由所有者专用入口访问。公盘 OCR 补文仅在私有索引内检索定位。[离线编译与在线调查详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
+图中虚线表示待验收的私有工具与知识编译链路。公盘 OCR 和来源不明的混合片段仅供私有检索定位。SAG-Wiki 在独立对照环境使用自己的决策模型配置。[企业检索详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [数据库分工](docs/SEARCH_PHASE_12.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
 
 ### 当前可用的两条数据路径
 
@@ -92,8 +89,7 @@ Library 重新打开当前授权修订，核对原文和位置后才能引用。
 权限检查、检索排序、原文定位和[引用校验](src/library/agent/citation_manifest.py)由 Library 负责，版本选择规则也留在检索层。
 外部 Agent 可通过 REST、CLI 或 MCP 直接检索和阅读，无需再启动一轮 Library 问答。
 
-企业接入采用 InnovateX Harness 的 MCP Connector。在线调查由 Luna 调度搜索和回读，
-Library 返回授权范围内的证据，DeepSeek 负责离线知识编译。现有 Python Agent 继续服务上传库。
+企业接入复用 InnovateX Harness 的 MCP Connector。宿主按环境配置调度模型和工具，Library 提供获准的检索结果和原件证据。上传库的 Python Agent 使用 Library 自己的聊天配置。
 
 ## 技术路线与进度
 

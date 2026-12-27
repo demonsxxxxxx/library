@@ -180,7 +180,12 @@ def test_owner_restart_releases_claims_but_second_worker_does_not(index, store, 
     first, old = index.claim(limit=2)
     index.publish(first, ROW)
     assert KnowledgeIndex(store.bodies, rules="1").claim(limit=2) == []
-    reopened = KnowledgeIndex(open_store(tmp_path).bodies, rules="1")
+    owner = open_store(tmp_path)
+    # Merely opening the search catalogue must not invalidate compiler work.
+    with owner._transaction() as db:
+        token = db.execute("SELECT token FROM knowledge_task WHERE id=?", (old.id,)).fetchone()[0]
+        assert token == old.token
+    reopened = KnowledgeIndex(owner.bodies, rules="1")
     assert reopened.links(DOC.scope, DOC.subject, "工牌")
     with pytest.raises(ValueError):
         reopened.publish(old, REF)

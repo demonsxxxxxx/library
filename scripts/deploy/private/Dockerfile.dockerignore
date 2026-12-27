@@ -7,6 +7,12 @@
 !scripts/share_index_broker.py
 !scripts/deploy/private/*.py
 !scripts/deploy/private/nginx.conf
+# Synthetic compilation and comparison tools have their own isolated checkouts.
+src/library/share_index/knowledge.py
+src/library/share_index/knowledge_clues.py
+tools/knowledge_compilation_pilot.py
+tools/share_search_eval.py
+tools/sag_wiki*.py
 **/__pycache__
 **/*.pyc
 **/.env*

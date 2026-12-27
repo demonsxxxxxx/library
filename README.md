@@ -15,9 +15,9 @@ or table behind an answer. A departmental file share is the first large-scale pi
 
 ## Architecture
 
-The enterprise design uses DeepSeek for offline knowledge compilation and
-GPT-6 Luna (`DSH-Assistant`) for online investigation and answers in InnovateX
-Harness. Library owns retrieval, authorization and source verification.
+InnovateX Harness selects the online model from its runtime environment.
+The model choice is open. DeepSeek handles offline knowledge compilation in
+the target design. Library owns retrieval, authorization and source verification.
 Share OCR data stays in the private index for search and source location.
 The isolated Harness pilot tested per-session checks before batch reads.
 [Architecture diagram](README.zh-CN.md#企业检索架构) · [Data flows](docs/SEARCH_ARCHITECTURE.zh-CN.md)

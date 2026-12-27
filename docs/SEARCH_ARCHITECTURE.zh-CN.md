@@ -9,7 +9,7 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 | 文档解析 | Library、WeKnora DocReader v0.9.1 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
 | 图片文字识别 | PaddleOCR | 扫描页、混合页的候选图片区域 → 合并到对应物理页的文本 | 可选，按需处理 |
 | 离线知识编译 | **DeepSeek** | 获准的归档片段 → 业务别名、实体、文档用途、关系与来源 | 合成库已验证知识任务、别名与文号关联、增量失效和重启恢复。真实片段授权待验。 |
-| 在线调查与回答 | **GPT-6 Luna**（`DSH-Assistant`） | 原问和工具结果 → 搜索决策、回读选择、澄清或带引用的回答 | 企业连接器已用合成材料验证 |
+| 在线调查与回答 | **InnovateX Harness 当前环境配置的模型** | 原问和工具结果 → 搜索决策、回读选择、澄清或带引用的回答 | 具体型号待定，企业连接器已用合成材料验证 |
 | 来源与访问控制 | Library | 当前身份、来源、代次、修订和位置 → 授权核验与原件交付 | 已有私有索引和原件核对机制，桌面端到端验收待完成 |
 
 ## 正式阶段记录
@@ -23,6 +23,7 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 | 2026-12-27 | [P10 公盘自然问句检索](SEARCH_PHASE_10.zh-CN.md) | 一条已知原问在只读对照中找齐两份材料，稳定排第 1、2 位。独立盲测与 Word 环境待验。 |
 | 2026-12-27 | [P11 InnovateX Harness 私有检索接入核验](SEARCH_PHASE_11.zh-CN.md) | 18 项入口与引用测试通过。宿主还需核对空引文、候选归属和日志内容。正式桌面接入待验。 |
 | 2026-12-27 | [P12 公盘知识存储与增量验收](SEARCH_PHASE_12.zh-CN.md) | 两张私有表在合成库通过验收，115 项定向测试通过。公盘真实编译与工具接入待验。 |
+| 2026-12-27 | [P13 模型职责清理与重新部署](SEARCH_PHASE_13.zh-CN.md) | 在线型号由运行环境决定，公盘检索和编译实验分别启动。 |
 
 ## 离线加工
 
@@ -75,22 +76,22 @@ OCR 补文可以在原件摘要与解析版本相同的情况下改变正文。�
 sequenceDiagram
     actor User as 用户
     participant Harness as InnovateX Harness
-    participant Luna as GPT-6 Luna
+    participant Model as 环境配置的在线模型（型号待定）
     participant Tools as Library 搜索与回读
     participant Source as 授权索引与原件
     User->>Harness: 业务原问与可用上文
-    Harness->>Luna: 问题和工具说明
+    Harness->>Model: 问题和工具说明
     loop 在工具预算内按证据补查
-        Luna-->>Harness: 选择检索词或需要回读的候选
+        Model-->>Harness: 选择检索词或需要回读的候选
         Harness->>Harness: 检查工具范围，回读前逐项核对本会话候选 ID
         Harness->>Tools: 执行通过检查的搜索或批量回读
         Tools->>Source: 核验当前权限、来源与修订
         Source-->>Tools: 命中线索、原文位置或覆盖缺口
         Tools-->>Harness: 返回会话候选 ID 或已读证据，排除公盘 OCR 数据
         Harness->>Harness: 记录本次搜索返回的候选和成功回读的证据
-        Harness->>Luna: 提交获准的工具结果
+        Harness->>Model: 提交获准的工具结果
     end
-    Luna-->>Harness: 结论及引用，或待澄清事项
+    Model-->>Harness: 结论及引用，或待澄清事项
     opt 回答包含事实引用
         Harness->>Harness: 交付前对照 Library 已读证据核验引用（待接入）
     end
@@ -109,7 +110,7 @@ sequenceDiagram
     end
 ```
 
-图示为目标交互。Harness 复用 MCP Connector 和 stdio，向 Luna 提供搜索和回读能力。隔离实验中的 `share_search`、`share_read` 是临时工具名。现有 Python Agent 在 `finish_research` 时核对 `read_files` 历史。企业入口还需把 Library 的核验规则接入回答交付环节，并在用户复开时重新验权。[上传库引用校验](../src/library/agent/citation_manifest.py)
+图示为目标交互。Harness 复用 MCP Connector 和 stdio，向当前在线模型提供搜索和回读能力。隔离实验中的 `share_search`、`share_read` 是临时工具名。现有 Python Agent 在 `finish_research` 时核对 `read_files` 历史。企业入口还需把 Library 的核验规则接入回答交付环节，并在用户复开时重新验权。[上传库引用校验](../src/library/agent/citation_manifest.py)
 
 - **搜索**先按当前权限限定范围，文件名与正文独立召回，合并排序后保留来源。路径用于初筛和交付。正文覆盖不足时返回可回读的标题候选，并说明缺口。
 - **回读**使用本次会话候选 ID，核对来源、代次和修订。按用户目的区分草稿、递交件与批准件，页码描述原件中的物理位置。
@@ -120,6 +121,8 @@ sequenceDiagram
 现有上传库使用 Python Agent 和通用 MCP。公盘保留所有者专用私有索引。企业只读入口应在工具发现和实际调用两处限定搜索与回读，并沿用现有账号认证。真实文件进入编译模型或在线模型前，分别核实允许的内容范围。员工试用前完成按账号过滤与撤权复验。[公盘隔离验收](SEARCH_ACCEPTANCE.md#verify-the-private-catalogue-separately)
 
 ### 合成材料联调
+
+本节和下节中的 Luna 指当时的合成实验记录。GPT-6 Luna（DSH-Assistant）在 SAG-Wiki 对照中承担候选决策。企业在线模型由宿主环境选择，上传库 Python Agent 使用各自的聊天配置。
 
 | 验证对象 | 观察结果 | 适用范围 |
 | --- | --- | --- |

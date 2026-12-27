@@ -6,9 +6,11 @@ investigation for uploaded material. It is one client of the engine.
 
 ## Enterprise search design
 
-InnovateX Harness uses GPT-6 Luna (`DSH-Assistant`) to choose searches and
-source reads, assess evidence and answer. DeepSeek handles offline knowledge
-compilation in the target architecture. Library controls authorization,
+InnovateX Harness chooses its online model at runtime. The model selection
+for the enterprise environment is open. The host directs search and source
+reads using the selected model. The SAG-Wiki comparison has its own decision
+model configuration. DeepSeek handles offline knowledge compilation in the
+target architecture. Library controls authorization,
 retrieval, revision identity and citation checks. PaddleOCR supplies text
 for selected PDF regions during indexing. Private share OCR data stays in
 the private index. Both model input paths exclude OCR data and mixed text

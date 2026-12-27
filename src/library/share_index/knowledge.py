@@ -11,7 +11,9 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from threading import Lock
 from uuid import uuid4
+from weakref import WeakSet
 
 from .body import BodyQueue
 from .extract import DOCREADER_REVISION
@@ -123,13 +125,23 @@ class Link:
 class KnowledgeIndex:
     """Explicitly install the two tables in a synthetic private catalogue."""
 
+    # One catalogue instance per owner lease. Workers share that instance.
+    _owners: WeakSet = WeakSet()
+    _startup = Lock()
+
     def __init__(self, queue: BodyQueue, *, rules: str):
         if not rules.strip():
             raise ValueError("Missing compilation rules version")
         self.queue = queue
         self.rules = rules
-        with queue.store._transaction() as db:
-            db.executescript(_SCHEMA)
+        with self._startup:
+            if queue.store not in self._owners:
+                with queue.store._transaction() as db:
+                    db.executescript(_SCHEMA)
+                    db.execute(
+                        "UPDATE knowledge_task SET token=NULL,deadline=0 WHERE token IS NOT NULL"
+                    )
+                self._owners.add(queue.store)
 
     def _params(self) -> dict:
         return dict(
