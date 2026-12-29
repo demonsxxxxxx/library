@@ -13,9 +13,12 @@ from pathlib import Path, PurePosixPath
 
 from library.document_revisions._weknora_worker import WEKNORA_COMMIT
 
+from . import publication
 from .connector import BodyScope, CatalogueSession, ConnectorError, is_sidecar, valid_path
 from .content import initialize_content
-from .extract import DOCREADER_REVISION, MAX_BODY_BYTES, MAX_TEXT_BYTES, ExtractError, extract
+from .extract import (
+    DOCREADER_REVISION, MAX_BODY_BYTES, MAX_TEXT_BYTES, PUBLISHED_READERS, ExtractError, extract,
+)
 
 log = logging.getLogger(__name__)
 
@@ -49,15 +52,21 @@ class Plan:
 
     @property
     def key(self):
-        return json.dumps(
-            [
-                self.scope.root,
-                self.scope.branches,
-                self.project,
-                WEKNORA_COMMIT,
-                DOCREADER_REVISION,
-            ]
-        )
+        # The scope controls visibility. The reader pin only controls new work.
+        return json.dumps([self.scope.root, self.scope.branches, self.project])
+
+    def adopt_scope(self, db):
+        # Match the entire historical key. Changing scope still requires reconciliation.
+        for commit, revision in (
+            ("71c32af9273482e0dad013d0e3bea2f4d719516c", 4),
+            (WEKNORA_COMMIT, DOCREADER_REVISION),
+        ):
+            old = json.dumps([self.scope.root, self.scope.branches, self.project, commit, revision])
+            db.execute("UPDATE directory_cursor SET policy=? WHERE policy=?", (self.key, old))
+            db.execute("UPDATE body_plan SET policy=? WHERE policy=?", (self.key, old))
+        db.execute("""UPDATE body_job SET parser=?,attempts=0,digest=NULL,reused=0
+            WHERE status='pending' AND parser!=? AND EXISTS (SELECT 1 FROM body_plan WHERE policy=?)""",
+            (DOCREADER_REVISION, DOCREADER_REVISION, self.key))
 
 
 class BodyQueue:
@@ -85,11 +94,6 @@ class BodyQueue:
                 CREATE INDEX IF NOT EXISTS body_digest ON body_job(digest, parser);
             """)
             initialize_content(db)
-            if os.getenv('LIBRARY_PRIVATE_OCR_QUEUE') == '1':
-                from .ocr_queue import Completion, initialize
-
-                initialize(db)
-                self.ocr = Completion(self)
             # Fresh edits in an already inspected directory should not wait for
             # the initial backlog. Keep this hint separate from extraction attempts.
             db.executescript("""
@@ -102,6 +106,15 @@ class BodyQueue:
                     DELETE FROM body_edits WHERE path=old.path;
                 END;
             """)
+            if os.getenv('LIBRARY_PRIVATE_OCR_QUEUE') == '1':
+                from .ocr_queue import Completion, initialize
+
+                initialize(db)
+                self.ocr = Completion(self)
+            else:
+                db.execute("BEGIN IMMEDIATE")
+            publication.initialize(db)
+            self.plan.adopt_scope(db)
             # Unchanged paths never reappear in a delta. Retire just their derived
             # jobs, without changing the plan key or invalidating unrelated clues.
             candidates = db.execute("SELECT path FROM body_job WHERE instr(path, '/._') > 0")
@@ -157,8 +170,7 @@ class BodyQueue:
         )
         db.execute("""DELETE FROM body_job WHERE NOT EXISTS (SELECT 1 FROM eligible e
             WHERE e.path=body_job.path AND e.size=body_job.size AND e.modified=body_job.modified)""")
-        # Switch only work that has not run. Retain completed historical rows for
-        # explicit migration, never use their text as DocReader evidence.
+        # Switch only work that has not run. Existing publications keep their provenance.
         db.execute(
             """UPDATE body_job SET parser=?, attempts=0, digest=NULL, reused=0
             WHERE status='pending' AND parser!=?""",
@@ -210,17 +222,20 @@ class BodyQueue:
             result = dict(db.execute("SELECT updated,error FROM body_plan").fetchone())
             result["counts"] = dict(
                 db.execute(
-                    """SELECT CASE WHEN parser!=? AND status!='pending' THEN 'legacy'
+                    """SELECT CASE WHEN parser NOT IN (?,?) AND status!='pending' THEN 'legacy'
                     ELSE status END AS kind,count(*) FROM body_job GROUP BY kind""",
-                    (DOCREADER_REVISION,),
+                    PUBLISHED_READERS,
                 )
             )
             result["unique_texts"] = db.execute(
-                "SELECT count(*) FROM body_content WHERE parser=?", (DOCREADER_REVISION,)
+                """SELECT count(*) FROM body_content c WHERE c.parser IN (?,?)
+                   AND EXISTS (SELECT 1 FROM body_job j WHERE j.digest=c.digest
+                       AND j.parser=c.parser AND j.status='ready'
+                       AND lower(substr(j.path,-length(c.suffix)))=c.suffix)""", PUBLISHED_READERS
             ).fetchone()[0]
             result["pending_edits"] = db.execute("SELECT count(*) FROM body_edits").fetchone()[0]
             result["reused"] = db.execute(
-                "SELECT coalesce(sum(reused),0) FROM body_job WHERE parser=?", (DOCREADER_REVISION,)
+                "SELECT coalesce(sum(reused),0) FROM body_job WHERE parser IN (?,?)", PUBLISHED_READERS
             ).fetchone()[0]
             result["stage"] = "pilot" if self.plan.project else "full"
             if self.ocr:
@@ -271,6 +286,8 @@ class BodyQueue:
                     "SELECT path,size,modified FROM body_job WHERE status='pending' "
                     "AND attempts>0 ORDER BY attempts,rowid LIMIT ?", (min(self.plan.workers, 2),)
                 ).fetchall()
+            if not rows and scan_id is None:
+                rows = publication.batch(db)
         if not rows:
             return None
         return generation, rows
@@ -429,7 +446,10 @@ class BodyQueue:
                     WHERE status='pending' AND path=? AND size=? AND modified=? AND parser=?""",
                     (status, status, digest, reused, path, size, stamp, DOCREADER_REVISION),
                 ).rowcount:
-                    raise ConnectorError("interrupted")
+                    if scan_id is not None:
+                        raise ConnectorError("interrupted")
+                    publication.stage(db, self, path, size, stamp, digest, status, body)
+                    continue
                 if status == "ready":
                     db.execute(
                         """INSERT INTO body_content(digest,parser,suffix,text) VALUES (?,?,?,?)
@@ -481,9 +501,9 @@ class BodyQueue:
             CROSS JOIN body_job j ON j.digest=d.digest AND j.parser=d.parser AND j.status='ready'
                 AND lower(substr(j.path,-length(d.suffix)))=d.suffix
             CROSS JOIN items i ON i.generation=b.published AND i.path=j.path AND i.size=j.size AND i.modified=j.modified
-            WHERE b.root=? AND j.parser=? AND content_fts MATCH ?
+            WHERE b.root=? AND i.directory=0 AND j.parser IN (?,?) AND content_fts MATCH ?
             AND (?='' OR instr(lower(j.path),lower(?))) {bounds} ORDER BY {ordering}rank, j.path LIMIT 25""",
-            (self.plan.key, "broker:" + self.store.source, DOCREADER_REVISION, phrase,
+            (self.plan.key, "broker:" + self.store.source, *PUBLISHED_READERS, phrase,
              path_filter, path_filter, *priority),
         )
         return dict(rows)

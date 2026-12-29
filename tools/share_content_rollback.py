@@ -17,6 +17,9 @@ def restore_paths(db: sqlite3.Connection) -> int:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM documents LIMIT 1").fetchone():
             raise ValueError("Legacy rows already present")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='reader_refresh'").fetchone():
+            if db.execute("SELECT 1 FROM reader_refresh WHERE state IN ('pending','ocr') LIMIT 1").fetchone():
+                raise ValueError("Finish the selected reader upgrades before changing storage")
         if db.execute("SELECT phase FROM state").fetchone()[0] in {
             "connecting",
             "scanning",

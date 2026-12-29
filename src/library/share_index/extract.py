@@ -13,8 +13,11 @@ MAX_TEXT_BYTES = 512 * 1024
 # A protected queue document may contain several independently bounded
 # pages or Word lines. Preview, local sync and the OCR wire keep their caps.
 MAX_BODY_BYTES = 4 * MAX_TEXT_BYTES
-# v0.9.3 changes table and source projection. Do not reuse R4 transcripts.
+# v0.9.3 changes table and source projection. Never label R4 text as an R5 extraction.
 DOCREADER_REVISION = 5
+# Reading a published transcript and reusing an extraction have different contracts.
+# v2/v3 predate the private DocReader page map and are not eligible.
+PUBLISHED_READERS = (4, DOCREADER_REVISION)
 LIMIT_EXITS = {3: "memory", 8: "package", 9: "output", 10: "raster", 11: "input"}
 
 

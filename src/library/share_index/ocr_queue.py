@@ -10,12 +10,17 @@ import logging
 import re
 import time
 
+from . import publication
 from .connector import ConnectorError
-from .extract import DOCREADER_REVISION, MAX_BODY_BYTES, MAX_TEXT_BYTES, ExtractError, extract
+from .extract import (
+    MAX_BODY_BYTES, MAX_TEXT_BYTES, PUBLISHED_READERS, ExtractError, extract,
+)
 from .ocr_relay import MAX_RASTER, OCR_CONCURRENCY, recognize
 
 _MARK = re.compile(r"(?m)^\[Page ([1-9][0-9]{0,2})\]\n")
 log = logging.getLogger(__name__)
+# Bump on changes to the pinned layout model, recognition options or projection.
+LAYOUT_POLICY = "private-paddle-layout-v1"
 
 
 def pages(text):
@@ -60,29 +65,45 @@ def _complete(native, additions, total):
 
 
 def initialize(db):
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS body_ocr(
-          digest TEXT PRIMARY KEY, parser INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+    # Checkpoints are bound to their own native transcript. Migrating the key
+    # must not reset page numbers, retry deadlines or unpublished OCR additions.
+    db.execute("BEGIN IMMEDIATE")
+    key = [r[1] for r in db.execute("PRAGMA table_info(body_ocr)") if r[5]]
+    if key and key not in (["digest"], ["digest", "parser"]):
+        raise ValueError("Unknown private OCR checkpoint schema")
+    if key == ["digest"]:
+        db.execute("DROP TRIGGER IF EXISTS release_ocr")
+        db.execute("ALTER TABLE body_ocr RENAME TO prior_ocr")
+    db.execute("""CREATE TABLE IF NOT EXISTS body_ocr(
+          digest TEXT NOT NULL, parser INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
           total INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0,
           sent INTEGER NOT NULL DEFAULT 0, extra TEXT NOT NULL DEFAULT '{}',
           evidence TEXT NOT NULL DEFAULT '[]', attempts INTEGER NOT NULL DEFAULT 0,
-          due REAL NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS ocr_due ON body_ocr(state,due);
-        CREATE TRIGGER IF NOT EXISTS release_ocr AFTER DELETE ON body_job
+          due REAL NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0,
+          PRIMARY KEY(digest,parser))""")
+    if key == ["digest"]:
+        db.execute("""INSERT INTO body_ocr SELECT digest,parser,state,total,seen,sent,extra,
+            evidence,attempts,due,updated FROM prior_ocr ORDER BY rowid""")
+        db.execute("DROP TABLE prior_ocr")
+    db.execute("CREATE INDEX IF NOT EXISTS ocr_due ON body_ocr(state,due)")
+    db.execute("""CREATE TABLE IF NOT EXISTS layout_cache(
+        digest TEXT NOT NULL, page INTEGER NOT NULL, raster TEXT NOT NULL,
+        policy TEXT NOT NULL, report TEXT NOT NULL,
+        PRIMARY KEY(digest,page,raster,policy)) WITHOUT ROWID""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS release_layout AFTER DELETE ON body_job
         WHEN old.digest IS NOT NULL AND lower(substr(old.path,-4))='.pdf' BEGIN
-            DELETE FROM body_ocr WHERE digest=old.digest AND parser=old.parser
-            AND NOT EXISTS(SELECT 1 FROM body_job j WHERE j.digest=old.digest AND j.parser=old.parser
-              AND lower(substr(j.path,-4))='.pdf' AND j.status IN ('no_text','ready'));
-        END;
-    """)
+            DELETE FROM layout_cache WHERE digest=old.digest AND NOT EXISTS(
+                SELECT 1 FROM body_job j WHERE j.digest=old.digest
+                AND lower(substr(j.path,-4))='.pdf' AND j.status IN ('ready','no_text'));
+        END""")
 
 
 def enroll(db, rowid=None):
     # Explicit operator backfill. Fresh results join through BodyQueue.publish.
     query = """INSERT OR IGNORE INTO body_ocr(digest,parser)
-        SELECT digest,parser FROM body_job WHERE parser=? AND digest IS NOT NULL
+        SELECT digest,parser FROM body_job WHERE parser IN (?,?) AND digest IS NOT NULL
         AND status IN ('ready','no_text') AND lower(substr(path,-4))='.pdf' """
-    params = [DOCREADER_REVISION]
+    params = list(PUBLISHED_READERS)
     if rowid is not None:
         query += " AND rowid=?"
         params.append(rowid)
@@ -90,13 +111,27 @@ def enroll(db, rowid=None):
 
 
 def status(db):
+    # One source can have two reader checkpoints. Keep the public unit a PDF.
+    # A delayed retry must remain visible even if another reader finished it.
+    # Page checkpoints are continuous prefixes, so their union is the longest.
+    rows = db.execute("""WITH checkpoints AS (
+        SELECT digest, state, seen, sent, updated, row_number() OVER (
+            PARTITION BY digest ORDER BY CASE
+                WHEN state='pending' THEN 0
+                WHEN state IN ('checked','enriched','reused','no_text') THEN 2
+                ELSE 1 END, parser DESC) AS priority
+        FROM body_ocr
+    ), files AS (
+        SELECT max(CASE WHEN priority=1 THEN state END) AS outcome,
+               max(seen) AS covered, sum(sent) AS responses, max(updated) AS last_update
+        FROM checkpoints GROUP BY digest
+    ) SELECT outcome,count(*),sum(covered),sum(responses),max(last_update)
+        FROM files GROUP BY outcome""").fetchall()
     return dict(
-        counts=dict(db.execute("SELECT state,count(*) FROM body_ocr GROUP BY state")),
-        **dict(
-            db.execute(
-                "SELECT coalesce(sum(seen),0) AS checked_pages,coalesce(sum(sent),0) AS layout_pages, max(updated) AS updated FROM body_ocr"
-            ).fetchone()
-        ),
+        counts={r[0]: r[1] for r in rows},
+        checked_pages=sum(r[2] for r in rows),
+        layout_pages=sum(r[3] for r in rows),
+        updated=max((r[4] for r in rows), default=None),
     )
 
 
@@ -116,7 +151,10 @@ class Completion:
                 FROM body_ocr o INDEXED BY ocr_due CROSS JOIN body_job j INDEXED BY body_digest
                 JOIN binding b ON b.root=? JOIN body_plan p ON p.generation=b.published AND p.policy=?
                 JOIN saved_grant g ON g.state='active' JOIN state s ON s.source=? AND s.phase='succeeded'
-                WHERE o.state='pending' AND o.due<=? AND o.parser=? AND j.digest=o.digest AND j.parser=o.parser
+                WHERE o.state='pending' AND o.due<=? AND o.parser IN (?,?)
+                AND j.digest=o.digest AND (j.parser=o.parser OR EXISTS (
+                    SELECT 1 FROM reader_refresh r WHERE r.path=j.path AND r.digest=j.digest
+                    AND r.previous=j.parser AND r.target=o.parser AND r.state='ocr'))
                 AND lower(substr(j.path,-4))='.pdf' AND j.status IN ('ready','no_text')
                 ORDER BY o.due,o.rowid LIMIT 1""",
                 (
@@ -124,7 +162,7 @@ class Completion:
                     self.queue.plan.key,
                     self.store.source,
                     time.time(),
-                    DOCREADER_REVISION,
+                    *PUBLISHED_READERS,
                 ),
             ).fetchone()
             if not row:
@@ -134,17 +172,21 @@ class Completion:
 
     def guard(self, db, row):
         if (
-            not self.queue.plan.accepts(row["path"], row["size"])
+            row["parser"] not in PUBLISHED_READERS
+            or not self.queue.plan.accepts(row["path"], row["size"])
             or not db.execute(
                 """
-            SELECT 1 FROM body_job j JOIN body_ocr o ON o.digest=j.digest AND j.parser=o.parser
+            SELECT 1 FROM body_job j JOIN body_ocr o ON o.digest=j.digest AND o.parser=:parser
               JOIN binding b ON b.published=:generation AND b.root=:root
               JOIN items i ON i.generation=b.published AND i.path=j.path AND i.directory=0
                 AND i.modified=j.modified AND i.size=j.size
               JOIN body_plan p ON p.generation=b.published AND p.policy=:policy AND p.error IS NULL
               JOIN saved_grant g ON g.state='active' JOIN state s ON s.phase='succeeded' AND s.source=:source
             WHERE j.path=:path AND j.modified=:modified AND j.size=:size AND j.digest=:digest
-              AND j.status IN ('ready','no_text') AND j.parser=:parser AND o.state='pending'
+              AND j.status IN ('ready','no_text') AND o.state='pending'
+              AND (j.parser=o.parser OR EXISTS (
+                  SELECT 1 FROM reader_refresh r WHERE r.path=j.path AND r.digest=j.digest
+                  AND r.previous=j.parser AND r.target=o.parser AND r.state='ocr'))
               AND o.seen=:seen""",
                 dict(
                     row,
@@ -169,25 +211,42 @@ class Completion:
             self.guard(db, row)
             retry = code in {"unavailable", "ocr_error"} and row["attempts"] < 2
             db.execute(
-                "UPDATE body_ocr SET attempts=attempts+1,state=?,due=?,updated=? WHERE digest=?",
-                ("pending" if retry else code, time.time() + 120, time.time(), row["digest"]),
+                """UPDATE body_ocr SET attempts=attempts+1,state=?,due=?,updated=?
+                   WHERE digest=? AND parser=?""",
+                ("pending" if retry else code, time.time() + 120, time.time(), row["digest"], row["parser"]),
             )
+            if not retry:
+                publication.finish(db, row["digest"], row["parser"], '.pdf', code)
         self.error = code
 
     async def process(self, row, raw, *, isolated_memory):
-        if not raw or len(raw) != row["size"] or sha256(raw).hexdigest() != row["digest"]:
+        if not raw:
             self.fail(row, "unavailable")
+            return
+        if len(raw) != row["size"] or sha256(raw).hexdigest() != row["digest"]:
+            # A verified change between extraction and the next page read is not
+            # a reader failure. Only this path has been shown to have changed.
+            with self.store._transaction() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.guard(db, row)
+                publication.withdraw(db, row["path"], row["size"], row["modified"])
+            self.error = "unavailable"
             return
         pending = {}
 
-        async def submit(jpeg):
+        async def submit(number, jpeg):
             raster = base64.b64decode(jpeg, validate=True)
             if not 0 < len(raster) <= MAX_RASTER:
                 raise ExtractError("limit", reason="raster")
-            # Read the current checkpoint at dispatch, not at task creation.
+            # Never reconstruct recognition by subtracting another reader's text.
+            identity = (row["digest"], number, sha256(raster).hexdigest(), LAYOUT_POLICY)
             with self.store._transaction() as db:
                 self.guard(db, row)
-            return await recognize(raster)
+                cached = db.execute("""SELECT report FROM layout_cache
+                    WHERE digest=? AND page=? AND raster=? AND policy=?""", identity).fetchone()
+            if cached:
+                return json.loads(cached[0]), None
+            return await recognize(raster), identity
 
         self.active = True
         try:
@@ -224,6 +283,7 @@ class Completion:
             candidates = iter((n, data) for n, _, data in records if data)
             for n, kind, jpeg in records:
                 extra = ""
+                layout = identity = None
                 evidence = {"page": n, "route": kind}
                 if jpeg:
                     while len(pending) < OCR_CONCURRENCY:
@@ -231,11 +291,13 @@ class Completion:
                         if candidate is None:
                             break
                         number, data = candidate
-                        pending[number] = asyncio.create_task(submit(data))
-                    report = await pending.pop(n)
+                        pending[number] = asyncio.create_task(submit(number, data))
+                    report, identity = await pending.pop(n)
+                    if identity and not report.get("review") and report["text"].strip():
+                        layout = (*identity, json.dumps(report, ensure_ascii=False))
                     extra = addition(native.get(n, ""), report.pop("text"))
-                    evidence.update(report, added=bool(extra))
-                row = self.save(row, n, total, native, extra, evidence, bool(jpeg))
+                    evidence.update(report, added=bool(extra), reused=identity is None)
+                row = self.save(row, n, total, native, extra, evidence, identity is not None, layout)
             self.error = None
         except ExtractError as exc:
             if exc.code == "limit":
@@ -250,7 +312,7 @@ class Completion:
                 await asyncio.gather(*pending.values(), return_exceptions=True)
             self.active = False
 
-    def save(self, row, n, total, native, extra, evidence, sent):
+    def save(self, row, n, total, native, extra, evidence, sent, layout=None):
         history = json.loads(row["evidence"])
         if (
             n != row["seen"] + 1 or n > total or row["total"] not in (0, total)
@@ -265,23 +327,26 @@ class Completion:
             raise ExtractError("limit", reason="output")
         state = "pending"
         text = ""
+        key = (row["digest"], row["parser"])
         with self.store._transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             self.guard(db, row)
+            if layout:
+                db.execute("INSERT OR IGNORE INTO layout_cache VALUES(?,?,?,?,?)", layout)
             if extra:
                 db.execute(
-                    "UPDATE body_ocr SET extra=json_set(extra,?,?) WHERE digest=?",
-                    (f'$."{n}"', extra, row["digest"]),
+                    "UPDATE body_ocr SET extra=json_set(extra,?,?) WHERE digest=? AND parser=?",
+                    (f'$."{n}"', extra, *key),
                 )
                 size = db.execute(
                     """SELECT sum(length(CAST(value AS BLOB))) FROM body_ocr o,
-                       json_each(o.extra) WHERE o.digest=?""", (row["digest"],)
+                       json_each(o.extra) WHERE o.digest=? AND o.parser=?""", key
                 ).fetchone()[0]
                 if size > MAX_BODY_BYTES:
                     raise ExtractError("limit", reason="output")
             if n == total:
                 additions = json.loads(
-                    db.execute("SELECT extra FROM body_ocr WHERE digest=?", (row["digest"],)).fetchone()[0]
+                    db.execute("SELECT extra FROM body_ocr WHERE digest=? AND parser=?", key).fetchone()[0]
                 )
                 if (
                     any(h.get("page") != p for p, h in enumerate(history, 1))
@@ -297,7 +362,6 @@ class Completion:
                     state = "checked" if native else "no_text"
             if text:
                 # The existing FTS contract has insert/delete triggers, not update.
-                key = (row["digest"], row["parser"])
                 db.execute(
                     "DELETE FROM body_content WHERE digest=? AND parser=? AND suffix='.pdf'", key
                 )
@@ -314,7 +378,7 @@ class Completion:
             db.execute(
                 """UPDATE body_ocr SET total=?,seen=?,sent=sent+?,
                        extra=CASE WHEN ? THEN '{}' ELSE extra END,evidence=?,state=?,
-                       attempts=0,due=0,updated=? WHERE digest=?""",
+                       attempts=0,due=0,updated=? WHERE digest=? AND parser=?""",
                 (
                     total,
                     n,
@@ -323,10 +387,15 @@ class Completion:
                     json.dumps(history),
                     state,
                     time.time(),
-                    row["digest"],
+                    *key,
                 ),
             )
-            return db.execute(
-                "SELECT o.*,? AS path,? AS size,? AS modified,? AS generation FROM body_ocr o WHERE digest=?",
-                (row["path"], row["size"], row["modified"], row["generation"], row["digest"]),
+            saved = db.execute(
+                """SELECT o.*,? AS path,? AS size,? AS modified,? AS generation FROM body_ocr o
+                   WHERE digest=? AND parser=?""",
+                (row["path"], row["size"], row["modified"], row["generation"], *key),
             ).fetchone()
+            if n == total:
+                outcome = 'review' if any(h.get('review') for h in history) else state
+                publication.finish(db, *key, '.pdf', outcome)
+            return saved
