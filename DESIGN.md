@@ -365,7 +365,7 @@ Ingest may index only a prefix or chunked section map for very large PDFs. Cover
 
 ### 3.2 Upload revisions, scanned PDFs and images
 
-`DOCUMENT_INGEST_PARSER=weknora` selects the pinned v0.9.1 DocReader for
+`DOCUMENT_INGEST_PARSER=weknora` selects the candidate v0.9.3 DocReader for
 PDF and Office uploads. The worker verifies the upstream modules. Library
 maps the result to physical pages or Word locations and archives coverage.
 The Word path removes section headers and footers from an in-memory copy;
@@ -394,8 +394,9 @@ then acknowledges release before the index publishes the results.
    branches. The catalogue reads PDF and DOCX originals in bounded batches
    through the pinned DocReader. It keeps a job per path and shares derived
    text by digest, format and parser revision within the private source.
-   It excludes legacy results from current matching. The separate preview
-   mode does not run catalogue OCR.
+   The [publication pointer](docs/SHARE-READER-PUBLICATION.md) keeps each
+   compatible R4 result searchable until that path passes its R5 checks.
+   The separate preview mode does not run catalogue OCR.
 3. **Complete PDFs when enabled.** A protected child checks physical pages.
    A native page without images needs no OCR. On mixed pages, the worker
    masks everything outside candidate image regions. Blank, photo and

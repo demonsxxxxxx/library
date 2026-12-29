@@ -17,7 +17,7 @@ from uuid import uuid4
 from weakref import WeakSet
 
 from .body import BodyQueue
-from .extract import DOCREADER_REVISION
+from .extract import PUBLISHED_READERS
 from .knowledge_clues import Clues, Fragment, Ticket, bind_fragment, verify_clues
 
 _SCHEMA = """
@@ -59,6 +59,10 @@ END;
 CREATE TRIGGER IF NOT EXISTS knowledge_unbind AFTER DELETE ON body_job BEGIN
     DELETE FROM knowledge_task WHERE path=OLD.path;
 END;
+CREATE TRIGGER IF NOT EXISTS knowledge_repoint AFTER UPDATE OF parser ON body_job
+WHEN OLD.parser!=NEW.parser BEGIN
+    DELETE FROM knowledge_task WHERE path=OLD.path;
+END;
 CREATE TRIGGER IF NOT EXISTS knowledge_replan AFTER UPDATE OF policy ON body_plan
 WHEN OLD.policy IS NOT NEW.policy BEGIN
     DELETE FROM knowledge_task;
@@ -91,7 +95,7 @@ _SOURCE = """
     JOIN state s ON s.source=:source
     JOIN body_content c ON c.digest=j.digest AND c.parser=j.parser
         AND lower(substr(j.path,-length(c.suffix)))=c.suffix
-    WHERE b.root=:root AND j.parser=:parser AND j.status='ready'
+    WHERE b.root=:root AND j.parser IN (:prior,:parser) AND j.status='ready'
 """
 _CURRENT = (
     """
@@ -149,7 +153,8 @@ class KnowledgeIndex:
             source=self.queue.store.source,
             root="broker:" + self.queue.store.source,
             policy=self.queue.plan.key,
-            parser=DOCREADER_REVISION,
+            prior=PUBLISHED_READERS[0],
+            parser=PUBLISHED_READERS[1],
             rules=self.rules,
         )
 
@@ -171,14 +176,14 @@ class KnowledgeIndex:
         with self.queue.store._transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             source = db.execute(
-                "SELECT j.digest,j.size,c.text FROM body_job j JOIN binding b ON b.root=:root "
+                "SELECT j.digest,j.size,c.text,j.parser FROM body_job j JOIN binding b ON b.root=:root "
                 + _SOURCE
                 + " AND j.path=:path",
                 dict(self._params(), path=path),
             ).fetchone()
             if not source or not self.queue.plan.accepts(path, source[1]):
                 raise ValueError("No authorized current source")
-            digest, _, text = source
+            digest, _, text, parser = source
             suffix = PurePosixPath(path).suffix.lower()
             if (
                 suffix == ".pdf"
@@ -187,7 +192,7 @@ class KnowledgeIndex:
                 ).fetchone()
                 and db.execute(
                     "SELECT 1 FROM body_ocr WHERE digest=? AND parser=? AND state='enriched'",
-                    (digest, DOCREADER_REVISION),
+                    (digest, parser),
                 ).fetchone()
             ):
                 raise ValueError("OCR-enriched source is ineligible")
@@ -224,7 +229,7 @@ class KnowledgeIndex:
                         fragment.subject,
                         fragment.title,
                         digest,
-                        DOCREADER_REVISION,
+                        parser,
                         suffix,
                         start,
                         len(fragment.text),

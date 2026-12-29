@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, is_sidecar, valid_path
-from library.share_index.extract import DOCREADER_REVISION, ExtractError, extract
+from library.share_index.extract import DOCREADER_REVISION, PUBLISHED_READERS, ExtractError, extract
 
 from .manifest import Inventory, Item, SourceUnavailable, _now
 
@@ -110,7 +110,7 @@ class SourceSync:
             retire_sidecar = state != 'metadata' and is_sidecar(path)
             if (old_size, old_stamp) == (size, stamp) and not retire_sidecar:
                 # Do not silently queue a full reparse when the parser changes.
-                # Historical rows stay available for targeted repair, not retrieval.
+                # Retrieval verifies compatible published rows against the live original.
                 if parser != DOCREADER_REVISION and state != 'pending':
                     counts['kept'] += 1
                     continue
@@ -142,9 +142,9 @@ class SourceSync:
                 b.published,s.owner FROM sync_state s CROSS JOIN binding b''').fetchone()
             current = bool(row[3] and row[3] == row[5] and not (row[4] or row[6] or row[2]))
             return {'current': current, 'last_full': row[0], 'last_run': row[1], 'error': row[2],
-                    'counts': dict(db.execute('''SELECT CASE WHEN parser!=? AND status NOT IN ('pending','metadata')
+                    'counts': dict(db.execute('''SELECT CASE WHEN parser NOT IN (?,?) AND status NOT IN ('pending','metadata')
                         THEN 'legacy' ELSE status END AS kind,count(*) FROM current_source GROUP BY kind''',
-                        (DOCREADER_REVISION,))),
+                        PUBLISHED_READERS)),
                     'history': db.execute('SELECT count(*) FROM source_revision').fetchone()[0],
                     'delta': dict(db.execute('SELECT status,count(*) FROM changes GROUP BY status'))}
 
@@ -267,8 +267,8 @@ class SourceSync:
             rows = db.execute('''SELECT c.path,c.size,c.modified,r.digest FROM current_source c
                 JOIN source_revision r ON c.revision=r.id AND c.path=r.path
                 WHERE c.path>=? AND c.path<? AND c.status='ready'
-                AND c.parser=? AND r.parser=c.parser AND r.status='ready'
-                AND instr(r.body,?)>0 ORDER BY c.path''', (prefix, scope + '0', DOCREADER_REVISION, term)).fetchall()
+                AND c.parser IN (?,?) AND r.parser=c.parser AND r.status='ready'
+                AND instr(r.body,?)>0 ORDER BY c.path''', (prefix, scope + '0', *PUBLISHED_READERS, term)).fetchall()
         # Do not hold the SQLite read lock during network reads.
         hits = []
         for path, size, stamp, digest in rows:

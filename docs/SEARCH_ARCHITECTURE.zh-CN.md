@@ -8,7 +8,7 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 
 | 环节 | 执行方 | 输入与产物 | 接入状态 |
 | --- | --- | --- | --- |
-| 文档解析 | Library、WeKnora DocReader v0.9.1 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
+| 文档解析 | Library、WeKnora DocReader v0.9.3 候选 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
 | 图片文字识别 | PaddleOCR | 解析扫描页和混合页时识别候选图像区域 → 按物理页归档 | 仅用于解析及异步补解析，检索复用归档文字 |
 | 路径编译 | Library 本地规则 | 文件名和目录层级 → 范围、标题、文种与版本线索 | P28 加入文种别名和直接父目录提示，跨部门目录词的业务含义待核 |
 | 单文档编译 | **DeepSeek** 与 Library | 同一修订的获准原文 → 摘要、术语、文号、表格线索与出处 | 已有合成原型和原生文字小样，业务验收待做。跨文档知识编译暂停 |
@@ -54,12 +54,15 @@ flowchart TB
     Source["只读公盘 · 已授权目录"] --> Scan["扫描并发布清单变更"]
     Scan --> Paths[("文件名、路径与来源代次")]
     Scan -->|"计划范围内的新增或修改"| Schedule["share-index 常驻调度 · 内容去重"]
-    Schedule -->|"普通任务最多 4 个进程，恢复任务最多 2 个"| Parse["WeKnora DocReader v0.9.1 · R4"]
+    Schedule -->|"普通任务最多 4 个进程，恢复任务最多 2 个"| Parse["WeKnora DocReader v0.9.3 · R5 候选"]
     Parse -->|"可恢复的资源超限仅重试一次"| Schedule
     Parse --> Merge["归档正文与位置，按物理页合并 PDF 补文"]
     Parse -->|"仅解析时按需补识别"| OCR["PaddleOCR · 提取图片文字"]
     OCR --> Merge
-    Merge --> FTS[("私有 SQLite · 正文与全文索引")]
+    Merge --> Publish["核对原件、授权与原页覆盖"]
+    Publish -->|"通过后按路径切换"| FTS[("私有 SQLite · 已发布的 R4 / R5 正文")]
+    Publish -->|"同一原件升级失败或缺页"| Prior["保留上一版命中和页码"]
+    Prior --> FTS
     Paths --> Search["同一快照 · 识别字面输入和自然问句"]
     FTS --> Search
     Search -->|"明确范围的问句"| Scope["核对项目和阶段 · 排除冲突目录"]
@@ -93,6 +96,10 @@ flowchart TB
 ```
 
 实线表示仓库中的公盘加工与搜索能力，问句处理对应 P28 本地候选版。试点运行 P13，使用词法检索。虚线表示隔离试验与待接入环节。路径按可见清单处理，单文档按授权、修订和解析覆盖处理。清单覆盖、正文就绪、页面覆盖分别计量。[公盘解析](SHARE-INDEX.md) · [PDF 补识别](SHARE-INDEX-BROKER.md#private-pdf-completion)
+
+**解析器升级与正文发布**
+
+升级不会自动重排全库。原件未变、范围与授权有效时，R4 正文可继续检索。指定路径的 R5 候选完成解析及已启用的补识别后，逐页核对旧正文是否保留；通过才在同一事务中换版。原件已变时不回退到旧文。[版本发布与恢复](SHARE-READER-PUBLICATION.md)
 
 **模型访问边界**
 

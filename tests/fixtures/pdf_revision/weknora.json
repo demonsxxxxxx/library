@@ -1,10 +1,10 @@
 {
-  "source_sha256": "442a8dce1a56bdddad7de294b1b57648d0b73be1507361e9e10d14478c20ba5e",
-  "parser_commit": "71c32af9273482e0dad013d0e3bea2f4d719516c",
+  "source_sha256": "5f46674f5834d11f8074d56e6f9531fdcad83a6cad314fba2b5c5c6448e11d5a",
+  "parser_commit": "4818e29f8a7dd6d33402181e4eb7441a6691270f",
   "runtime_versions": {
     "pypdfium2": "5.15.2",
     "Pillow": "13.0.0",
-    "pydantic": "2.14.4"
+    "pydantic": "2.14.3"
   },
   "has_native_text": [
     true,
@@ -12,11 +12,11 @@
     true
   ],
   "document": {
-    "content": "Mixed format calibration report\nLeft column sequence: Right column sequence:\nLEFT-ORDER-7419 appears first. RIGHT-ORDER-8102 appears second.\nThe first channel was checked twice. The second channel was checked once.\n![source_p1_fig1.jpg](images/source_p1_fig1.jpg)\n\nFigure 1. Sensor response over time.\nTable 1. Reference measurements\nChannel Identifier Reading\nNorth GRID-REF-5281 19.625\nSouth GRID-REF-3174 22.125\n\n![source_p1_img1.jpg](images/source_p1_img1.jpg)\n\n![source_page_2.jpg](images/source_page_2.jpg)\n\nIndependent closeout for the calibration\nRETENTION-KEY-6304 remains in the closeout.",
+    "content": "Mixed format calibration report\nLeft column sequence: Right column sequence:\nLEFT-ORDER-7419 appears first. RIGHT-ORDER-8102 appears second.\n![source_p1_fig1.jpg](images/source_p1_fig1.jpg)\n\nFigure 1. Sensor response over time.\nTable 1. Reference measurements\nNorth GRID-REF-5281 19.625\nSouth GRID-REF-3174 22.125\n\n![source_p1_img1.jpg](images/source_p1_img1.jpg)\n\n![source_page_2.jpg](images/source_page_2.jpg)\n\nIndependent closeout for the calibration\nRETENTION-KEY-6304 remains in the closeout.",
     "images": {
-      "images/source_p1_fig1.jpg": "source_p1_fig1.jpg",
-      "images/source_page_2.jpg": "source_page_2.jpg",
-      "images/source_p1_img1.jpg": "source_p1_img1.jpg"
+      "images/source_p1_fig1.jpg": "v093_source_p1_fig1.jpg",
+      "images/source_page_2.jpg": "v093_source_page_2.jpg",
+      "images/source_p1_img1.jpg": "v093_source_p1_img1.jpg"
     },
     "source_blocks": [
       {
@@ -27,49 +27,81 @@
           "page": 1,
           "mapping": "exact",
           "bbox": [
-            0.089,
-            0.0428,
-            0.5277,
-            0.071
+            0.0799,
+            0.0519,
+            0.3431,
+            0.0689
           ],
           "source_id": "pdf:1:0:32"
         }
       },
       {
         "start": 32,
+        "end": 54,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.0799,
+            0.1277,
+            0.2757,
+            0.1446
+          ],
+          "source_id": "pdf:1:32:54"
+        }
+      },
+      {
+        "start": 52,
         "end": 77,
         "locator": {
           "type": "pdf",
           "page": 1,
           "mapping": "exact",
           "bbox": [
-            0.088,
-            0.1214,
-            0.7315,
-            0.1383
+            0.5081,
+            0.1277,
+            0.7151,
+            0.1446
           ],
-          "source_id": "pdf:1:32:77"
+          "source_id": "pdf:1:52:77"
         }
       },
       {
         "start": 77,
-        "end": 215,
+        "end": 108,
         "locator": {
           "type": "pdf",
           "page": 1,
           "mapping": "exact",
           "bbox": [
-            0.087,
-            0.1466,
-            0.8601,
-            0.1911
+            0.0799,
+            0.1593,
+            0.3726,
+            0.1762
           ],
-          "source_id": "pdf:1:77:215"
+          "source_id": "pdf:1:77:108"
         }
       },
       {
-        "start": 215,
-        "end": 265,
+        "start": 106,
+        "end": 141,
+        "locator": {
+          "type": "pdf",
+          "page": 1,
+          "mapping": "exact",
+          "bbox": [
+            0.5081,
+            0.1593,
+            0.8437,
+            0.1762
+          ],
+          "source_id": "pdf:1:106:141"
+        }
+      },
+      {
+        "start": 141,
+        "end": 191,
         "locator": {
           "type": "pdf",
           "page": 1,
@@ -77,40 +109,40 @@
         }
       },
       {
-        "start": 265,
-        "end": 302,
+        "start": 191,
+        "end": 228,
         "locator": {
           "type": "pdf",
           "page": 1,
           "mapping": "exact",
           "bbox": [
-            0.0882,
-            0.5898,
-            0.4075,
-            0.6067
+            0.08,
+            0.5822,
+            0.3993,
+            0.5992
           ],
-          "source_id": "pdf:1:265:302"
+          "source_id": "pdf:1:191:228"
         }
       },
       {
-        "start": 302,
-        "end": 414,
+        "start": 228,
+        "end": 313,
         "locator": {
           "type": "pdf",
           "page": 1,
           "mapping": "exact",
           "bbox": [
-            0.087,
-            0.7223,
-            0.6572,
-            0.8678
+            0.0789,
+            0.6959,
+            0.3795,
+            0.7759
           ],
-          "source_id": "pdf:1:302:414"
+          "source_id": "pdf:1:228:313"
         }
       },
       {
-        "start": 416,
-        "end": 464,
+        "start": 315,
+        "end": 363,
         "locator": {
           "type": "pdf",
           "page": 1,
@@ -118,8 +150,8 @@
         }
       },
       {
-        "start": 466,
-        "end": 512,
+        "start": 365,
+        "end": 411,
         "locator": {
           "type": "pdf",
           "page": 2,
@@ -127,17 +159,17 @@
         }
       },
       {
-        "start": 514,
-        "end": 598,
+        "start": 413,
+        "end": 497,
         "locator": {
           "type": "pdf",
           "page": 3,
           "mapping": "exact",
           "bbox": [
-            0.0882,
-            0.051,
-            0.5141,
-            0.1219
+            0.08,
+            0.0519,
+            0.4984,
+            0.1194
           ],
           "source_id": "pdf:3:0:84"
         }

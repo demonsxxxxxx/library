@@ -21,7 +21,7 @@ from library.document_revisions._weknora_worker import MAX_PDF_PAGES
 from library.mcp_server import SessionImage
 from library.share_index.body import Plan
 from library.share_index.connector import CatalogueSession, ConnectorError, valid_path
-from library.share_index.extract import DOCREADER_REVISION
+from library.share_index.extract import PUBLISHED_READERS
 from library.share_index.grant import GrantUnavailable
 from library.share_index.question import QuestionScope
 from library.share_index.service import RunUnavailable, ShareIndexer
@@ -257,14 +257,14 @@ class _Session:
                JOIN saved_grant g ON g.state='active'
                JOIN body_content c ON c.digest=j.digest AND c.parser=j.parser
                     AND c.suffix=?
-               WHERE j.path=? AND j.parser=? AND j.status='ready'""",
+               WHERE j.path=? AND j.parser IN (?,?) AND j.status='ready'""",
             (
                 "broker:" + self.source,
                 self.source,
                 self.plan.key,
                 PurePosixPath(path).suffix.lower(),
                 path,
-                DOCREADER_REVISION,
+                *PUBLISHED_READERS,
             ),
         ).fetchone()
         if not row or not self.plan.accepts(path, row[0]):

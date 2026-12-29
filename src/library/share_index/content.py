@@ -20,14 +20,6 @@ def initialize_content(db: sqlite3.Connection) -> None:
         CREATE TRIGGER IF NOT EXISTS content_removed AFTER DELETE ON body_content BEGIN
             INSERT INTO content_fts(content_fts,rowid,text) VALUES('delete',old.id,old.text);
         END;
-        CREATE TRIGGER IF NOT EXISTS release_content AFTER DELETE ON body_job
-        WHEN old.status='ready' BEGIN
-            DELETE FROM body_content WHERE digest=old.digest AND parser=old.parser
-            AND suffix=lower(substr(old.path,-length(suffix)))
-            AND NOT EXISTS(SELECT 1 FROM body_job j WHERE j.status='ready'
-                AND j.digest=old.digest AND j.parser=old.parser
-                AND lower(substr(j.path,-length(body_content.suffix)))=body_content.suffix);
-        END;
     """)
     if not db.execute("SELECT 1 FROM documents LIMIT 1").fetchone():
         return

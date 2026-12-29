@@ -4,31 +4,47 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from types import ModuleType
 
-# WeKnora v0.9.1: same docreader tree as 7d064bc, including all verified blobs.
-WEKNORA_COMMIT = "71c32af9273482e0dad013d0e3bea2f4d719516c"
+# WeKnora v0.9.3, offline subset only. Refresh both worker manifests together.
+WEKNORA_COMMIT = "4818e29f8a7dd6d33402181e4eb7441a6691270f"
 MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_PDF_PAGES = 200
 # Git blob IDs at WEKNORA_COMMIT. This workspace can be a source archive, not a clone.
 # In order of imports. Do not execute the upstream eager parser package initializer.
 _BLOBS = {
-    "docreader.config": "2fb6faa75385112d19d52aaa35a14e0682d66b7a",
+    "docreader.config": "22294c21bf5f58f3523b69d6daad3f01a04befdb",
     "docreader.models.document": "a165e1c77373cce253c5e8cb2bd95fb2eb17ff00",
     "docreader.parser.base_parser": "b868c1e747ca03034db6dc1bfa616c61ff649b63",
     "docreader.parser.concurrency": "fc66ca67a2fd883a601232aab5c252ed28f2d3a9",
-    "docreader.parser.source_locator": "d5a1b7ad4cafd2dbf37a371f071f82dc2c5b34db",
+    "docreader.parser.source_locator": "5b341099ee0c79185251eb35bc25e740ae9615f6",
     "docreader.parser.stream": "7524d6bd3469e3ef74ef420ed7e8d8c61c52514e",
-    "docreader.parser.pdf_parser": "f5be3e5de891aca191e348131d6e4589636dab91",
+    "docreader.parser.pdf_parser": "b89e830886f1f647904f37da9da2188361051e89",
 }
+
+
+@contextmanager
+def private_scratch_policy():
+    # v0.9.3 uses gettempdir() to build a prefix on import. Point it at a
+    # regular file in the single-use child: it cannot be a writable directory.
+    import tempfile
+
+    previous = tempfile.tempdir
+    try:
+        tempfile.tempdir = str(Path(__file__).resolve())
+        yield
+    finally:
+        tempfile.tempdir = previous
 
 
 def _private_only(event, args):
     # The upload workflow may use scratch files. A share reader may not.
     if event.startswith("socket.") or event in {
         "subprocess.Popen", "os.system", "os.fork", "os.posix_spawn",
+        "os.mkdir", "os.remove", "os.rename", "os.rmdir",
     }:
         raise PermissionError("Private reader is offline")
     if event == "open" and args[2] & (
