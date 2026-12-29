@@ -33,11 +33,13 @@ page order, table text, source locations and unreadable cases before resuming.
 
 ## Upgrade from revision 4
 
-The private R5 candidate changes the parser version in the plan key. Do not
-open a serving R4 catalogue with R5. Old texts would be excluded from current
-matches; PDF checkpoints are keyed by digest and cannot simply be relabelled.
-Build and validate a separate candidate index, keep R4 available and defer
-cutover until existing results, OCR coverage and access controls are verified.
+The private R5 candidate serves compatible published R4 transcripts under their
+original revision. An upgrade alone does not enqueue the catalogue. Only a
+matching source and scope may adopt the old plan key. An R4 PDF checkpoint
+resumes against its R4 text; R5 jobs use separate checkpoints. Rehearse the
+[publication and recovery procedure](SHARE-READER-PUBLICATION.md) on an isolated
+copy before switching. Never run the old writer on the migrated database.
+
 The new reader verifies additional Office helpers and uses an unwritable
 scratch prefix for private children. Test PDF source block overlaps against the
 real v0.9.3 export; do not edit the revision stamp of a v0.9.1 fixture.

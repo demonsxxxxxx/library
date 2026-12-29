@@ -394,8 +394,9 @@ then acknowledges release before the index publishes the results.
    branches. The catalogue reads PDF and DOCX originals in bounded batches
    through the pinned DocReader. It keeps a job per path and shares derived
    text by digest, format and parser revision within the private source.
-   It excludes legacy results from current matching. The separate preview
-   mode does not run catalogue OCR.
+   The [publication pointer](docs/SHARE-READER-PUBLICATION.md) keeps each
+   compatible R4 result searchable until that path passes its R5 checks.
+   The separate preview mode does not run catalogue OCR.
 3. **Complete PDFs when enabled.** A protected child checks physical pages.
    A native page without images needs no OCR. On mixed pages, the worker
    masks everything outside candidate image regions. Blank, photo and

@@ -59,7 +59,10 @@ flowchart TB
     Parse --> Merge["归档正文与位置，按物理页合并 PDF 补文"]
     Parse -->|"仅解析时按需补识别"| OCR["PaddleOCR · 提取图片文字"]
     OCR --> Merge
-    Merge --> FTS[("私有 SQLite · 正文与全文索引")]
+    Merge --> Publish["核对原件、授权与原页覆盖"]
+    Publish -->|"通过后按路径切换"| FTS[("私有 SQLite · 已发布的 R4 / R5 正文")]
+    Publish -->|"同一原件升级失败或缺页"| Prior["保留上一版命中和页码"]
+    Prior --> FTS
     Paths --> Search["同一快照 · 识别字面输入和自然问句"]
     FTS --> Search
     Search -->|"明确范围的问句"| Scope["核对项目和阶段 · 排除冲突目录"]
@@ -93,6 +96,10 @@ flowchart TB
 ```
 
 实线表示仓库中的公盘加工与搜索能力，问句处理对应 P28 本地候选版。试点运行 P13，使用词法检索。虚线表示隔离试验与待接入环节。路径按可见清单处理，单文档按授权、修订和解析覆盖处理。清单覆盖、正文就绪、页面覆盖分别计量。[公盘解析](SHARE-INDEX.md) · [PDF 补识别](SHARE-INDEX-BROKER.md#private-pdf-completion)
+
+**解析器升级与正文发布**
+
+升级不会自动重排全库。原件未变、范围与授权有效时，R4 正文可继续检索。指定路径的 R5 候选完成解析及已启用的补识别后，逐页核对旧正文是否保留；通过才在同一事务中换版。原件已变时不回退到旧文。[版本发布与恢复](SHARE-READER-PUBLICATION.md)
 
 **模型访问边界**
 

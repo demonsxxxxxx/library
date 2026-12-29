@@ -4,6 +4,8 @@
 
 ### Changed
 
+- 2026-12-29 · [公盘正文跨版本发布](docs/SHARE-READER-PUBLICATION.md)：保留已发布 R4 命中和原页定位，按路径核验并切换 R5，分开保存 OCR 断点与可复用页面结果。公盘和本地同步回归 340 项通过，2 项平台相关用例跳过。生产副本与授权验收待完成。
+
 - 2026-12-29 · [R5 解析候选](docs/WEKNORA_INGEST.md#upgrade-from-revision-4) 固定 WeKnora v0.9.3。更新模拟 PDF 的真实上游导出，保留同页重叠与跨页错误的验证。126 项通过、7 项跳过。新旧索引切换前需核实历史正文及 OCR 覆盖。
 
 - 2026-12-29 · [R4 解析恢复](docs/SHARE-INDEX-BROKER.md#opt-in-to-selected-text-extraction) 将应用和 DocReader 环境统一到 python-docx 1.2.0、pypdf 6.14.2，保留 v0.9.1 及 R4 检索。过滤 macOS 附属文件，区分资源超限与硬限制，保留 OCR 断点并按文档完整发布。定向测试 288 项通过、7 项跳过，隔离容器验证混合 PDF、Word、加密跳过及超过 512 KiB 的正文。
