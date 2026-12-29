@@ -6,14 +6,16 @@ import asyncio
 import base64
 from hashlib import sha256
 import json
+import logging
 import re
 import time
 
 from .connector import ConnectorError
-from .extract import DOCREADER_REVISION, MAX_TEXT_BYTES, ExtractError, extract
+from .extract import DOCREADER_REVISION, MAX_BODY_BYTES, MAX_TEXT_BYTES, ExtractError, extract
 from .ocr_relay import MAX_RASTER, OCR_CONCURRENCY, recognize
 
 _MARK = re.compile(r"(?m)^\[Page ([1-9][0-9]{0,2})\]\n")
+log = logging.getLogger(__name__)
 
 
 def pages(text):
@@ -38,6 +40,23 @@ def addition(native, text):
     return "\n".join(
         row for row in text.splitlines() if "".join(row.split()) not in existing
     ).strip()
+
+
+def _complete(native, additions, total):
+    """Join the private page map only when all physical pages have committed."""
+    ordered = []
+    size = 0
+    for page in range(1, total + 1):
+        joined = "\n".join(t for t in (native.get(page), additions.get(str(page))) if t)
+        if not joined:
+            continue
+        block = f"[Page {page}]\n{joined}"
+        length = len(block.encode())
+        size += length + (2 if ordered else 0)
+        if length > MAX_TEXT_BYTES or size > MAX_BODY_BYTES:
+            raise ExtractError("limit", reason="output")
+        ordered.append(block)
+    return "\n\n".join(ordered)
 
 
 def initialize(db):
@@ -164,7 +183,7 @@ class Completion:
         async def submit(jpeg):
             raster = base64.b64decode(jpeg, validate=True)
             if not 0 < len(raster) <= MAX_RASTER:
-                raise ExtractError("limit")
+                raise ExtractError("limit", reason="raster")
             # Read the current checkpoint at dispatch, not at task creation.
             with self.store._transaction() as db:
                 self.guard(db, row)
@@ -219,6 +238,8 @@ class Completion:
                 row = self.save(row, n, total, native, extra, evidence, bool(jpeg))
             self.error = None
         except ExtractError as exc:
+            if exc.code == "limit":
+                log.info("Private OCR limit reason=%s", exc.reason or "unknown")
             self.fail(row, exc.code)
         except (TimeoutError, OSError, asyncio.IncompleteReadError, ValueError):
             self.fail(row, "ocr_error")
@@ -231,31 +252,49 @@ class Completion:
 
     def save(self, row, n, total, native, extra, evidence, sent):
         history = json.loads(row["evidence"])
+        if (
+            n != row["seen"] + 1 or n > total or row["total"] not in (0, total)
+            or len(history) != row["seen"] or evidence["page"] != n
+            or bool(evidence.get("added")) != bool(extra)
+        ):
+            raise ExtractError("mapping")
         history.append(evidence)
-        additions = json.loads(row["extra"])
-        if extra:
-            additions[str(n)] = extra
-        if sum(len(t.encode()) for t in additions.values()) > MAX_TEXT_BYTES:
-            raise ExtractError("limit")
+        # Keep the existing per-page checkpoint format. Unfinished pages are
+        # never a source for FTS, even after a restart or a failed final write.
+        if len(extra.encode()) > MAX_TEXT_BYTES:
+            raise ExtractError("limit", reason="output")
         state = "pending"
         text = ""
-        if n == total:
-            state = "checked"
-            if additions:
-                ordered = []
-                for p in range(1, total + 1):
-                    joined = "\n".join(t for t in (native.get(p), additions.get(str(p))) if t)
-                    if joined:
-                        ordered.append(f"[Page {p}]\n{joined}")
-                text = "\n\n".join(ordered)
-                if len(text.encode()) > MAX_TEXT_BYTES:
-                    raise ExtractError("limit")
-                state = "enriched"
-            elif not native:
-                state = "no_text"
         with self.store._transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             self.guard(db, row)
+            if extra:
+                db.execute(
+                    "UPDATE body_ocr SET extra=json_set(extra,?,?) WHERE digest=?",
+                    (f'$."{n}"', extra, row["digest"]),
+                )
+                size = db.execute(
+                    """SELECT sum(length(CAST(value AS BLOB))) FROM body_ocr o,
+                       json_each(o.extra) WHERE o.digest=?""", (row["digest"],)
+                ).fetchone()[0]
+                if size > MAX_BODY_BYTES:
+                    raise ExtractError("limit", reason="output")
+            if n == total:
+                additions = json.loads(
+                    db.execute("SELECT extra FROM body_ocr WHERE digest=?", (row["digest"],)).fetchone()[0]
+                )
+                if (
+                    any(h.get("page") != p for p, h in enumerate(history, 1))
+                    or set(additions) != {str(h["page"]) for h in history if h.get("added")}
+                    or any(not isinstance(t, str) or not t or _MARK.search(t) or "\x00" in t
+                           for t in additions.values())
+                ):
+                    raise ExtractError("mapping")
+                if additions:
+                    text = _complete(native, additions, total)
+                    state = "enriched"
+                else:
+                    state = "checked" if native else "no_text"
             if text:
                 # The existing FTS contract has insert/delete triggers, not update.
                 key = (row["digest"], row["parser"])
@@ -273,13 +312,14 @@ class Completion:
                 )
                 db.execute("UPDATE body_plan SET updated=?", (time.time(),))
             db.execute(
-                """UPDATE body_ocr SET total=?,seen=?,sent=sent+?,extra=?,evidence=?,state=?,
+                """UPDATE body_ocr SET total=?,seen=?,sent=sent+?,
+                       extra=CASE WHEN ? THEN '{}' ELSE extra END,evidence=?,state=?,
                        attempts=0,due=0,updated=? WHERE digest=?""",
                 (
                     total,
                     n,
                     int(sent),
-                    json.dumps(additions, ensure_ascii=False) if n < total else "{}",
+                    n == total,
                     json.dumps(history),
                     state,
                     time.time(),

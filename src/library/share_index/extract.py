@@ -4,19 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 from pathlib import Path, PurePosixPath
 
 from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES
 
 MAX_TEXT_BYTES = 512 * 1024
-# Revision 2/3 caches came from a different reader and cannot satisfy new work.
+# A protected queue document may contain several independently bounded
+# pages or Word lines. Preview, local sync and the OCR wire keep their caps.
+MAX_BODY_BYTES = 4 * MAX_TEXT_BYTES
+# Keep R4 identity: resource accounting does not change projected Markdown.
 DOCREADER_REVISION = 4
+LIMIT_EXITS = {3: "memory", 8: "package", 9: "output", 10: "raster", 11: "input"}
 
 
 class ExtractError(Exception):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, reason: str | None = None) -> None:
         self.code = code
+        self.reason = reason
         super().__init__(code)
+
+
+def check_child_exit(code: int) -> None:
+    # A hard CPU limit can also produce SIGKILL. Do not diagnose OOM from -9.
+    if code < 0:
+        if -code == getattr(signal, "SIGXCPU", None):
+            reason = "cpu"
+        elif -code == getattr(signal, "SIGKILL", None):
+            reason = "killed"
+        else:
+            reason = "signal"
+        raise ExtractError("limit", reason=reason)
+    if code in LIMIT_EXITS:
+        raise ExtractError("limit", reason=LIMIT_EXITS[code])
+    if code:
+        raise ExtractError("parse")
 
 
 def _runtime_paths(settings):
@@ -62,7 +84,7 @@ async def extract(
     if suffix not in SUPPORTED_SUFFIXES:
         raise ExtractError("parse")
     if len(body) > MAX_FILE_BYTES:
-        raise ExtractError("limit")
+        raise ExtractError("limit", reason="input")
     if repair_only and (not source_sync or suffix != ".docx"):
         raise ExtractError("not_applicable")
     if pdf_profile and (not source_sync or suffix != ".pdf"):
@@ -109,7 +131,7 @@ async def extract(
         async with asyncio.timeout(55 if recovery else 25):
             text, _ = await proc.communicate(body)
     except TimeoutError:
-        raise ExtractError("limit") from None
+        raise ExtractError("limit", reason="timeout") from None
     finally:
         if proc.returncode is None:
             try:
@@ -126,8 +148,9 @@ async def extract(
         raise ExtractError("encrypted" if source_sync else "parse")
     if proc.returncode == 5:
         raise ExtractError("long" if source_sync else "limit")
-    if proc.returncode != 0:
-        raise ExtractError("limit" if proc.returncode == 3 or proc.returncode < 0 else "parse")
-    if len(text) > (24 * 1024**2 if raster is not None else MAX_TEXT_BYTES):
-        raise ExtractError("limit")
+    check_child_exit(proc.returncode)
+    large = isolated_memory and source_sync and not (repair_only or pdf_profile)
+    cap = MAX_BODY_BYTES if large else MAX_TEXT_BYTES
+    if len(text) > (24 * 1024**2 if raster is not None else cap):
+        raise ExtractError("limit", reason="raster" if raster is not None else "output")
     return text.decode("utf-8")

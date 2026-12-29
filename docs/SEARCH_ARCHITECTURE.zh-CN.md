@@ -53,7 +53,9 @@ flowchart TB
     Upload["主 API · 上传库"] --> Main[("PostgreSQL · 上传文件与目录项")]
     Source["只读公盘 · 已授权目录"] --> Scan["扫描并发布清单变更"]
     Scan --> Paths[("文件名、路径与来源代次")]
-    Scan -->|"计划范围内的新增或修改"| Parse["WeKnora DocReader v0.9.1"]
+    Scan -->|"计划范围内的新增或修改"| Schedule["share-index 常驻调度 · 内容去重"]
+    Schedule -->|"普通任务最多 4 个进程，恢复任务最多 2 个"| Parse["WeKnora DocReader v0.9.1 · R4"]
+    Parse -->|"可恢复的资源超限仅重试一次"| Schedule
     Parse --> Merge["归档正文与位置，按物理页合并 PDF 补文"]
     Parse -->|"仅解析时按需补识别"| OCR["PaddleOCR · 提取图片文字"]
     OCR --> Merge

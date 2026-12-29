@@ -95,6 +95,10 @@ Each direct directory is bounded to 5,000 children. The API checkpoints groups o
 
 ### Opt in to selected text extraction
 
+The private queue skips macOS AppleDouble sidecars (basenames beginning
+with `._`) but keeps the directory entries. Reopening the catalogue retires
+their old derived jobs, not the original files.
+
 Both the text index and selected catalogue extraction use the pinned WeKnora DocReader PDF and DOCX modules from [upload ingest](WEKNORA_INGEST.md). Set `PDF_REVISION_WEKNORA_PYTHON` and `PDF_REVISION_WEKNORA_SOURCE` to absolute paths on the private service. Verify that the service user can read the pinned sources under the container's security policy. Startup checks the source modules before opening the index. Give each container its own read-only source mount if private security labels differ. Do not relabel another service's mount. Metadata-only listings do not require a reader.
 
 The private child runs offline. Its normal output is bounded text with physical PDF page anchors. The optional completion pass below can also render selected rasters into a private pipe. Reader revision 4 has no fallback parser. The selected catalogue reports completed results from older parsers as `legacy` and excludes them from current matching and reuse. They remain separate until a source changes or an operator explicitly rebuilds it.
@@ -107,7 +111,15 @@ The broker enforces the exact root and branch names independently; the private q
 
 The scheduler needs active saved access and a published listing. Batches start up to 96 reads within a 52-second window. A due listing takes priority between batches. The broker uses one verified mount at a time. Each batch needs a matching release receipt before publication. A pre-ready failure blocks automatic login attempts.
 
-The optional `workers` setting (integer 1–4, default 1) limits isolated parser subprocesses, not mount connections. First attempts use up to 512 MiB of address space, 18 CPU seconds and 25 elapsed seconds per child. Previously attempted jobs run separately from fresh work and never overlap a listing. Protected retries use at most two children with 1 GiB, 40 CPU seconds and 55 elapsed seconds each. Keep the parent, buffered inputs and SQLite within the existing 3 GiB no-swap budget. The higher budget does not relax the package, page or text-size checks. Changing only the worker count does not invalidate completed jobs.
+The optional `workers` setting (integer 1–4, default 1) limits isolated parser subprocesses, not mount connections. First attempts use up to 512 MiB of address space, 18 CPU seconds and 25 elapsed seconds per child. Previously attempted jobs run separately from fresh work and never overlap a listing. Protected retries use at most two children with 1 GiB, 40 CPU seconds and 55 elapsed seconds each. Keep the parent, buffered inputs and SQLite within the existing 3 GiB no-swap budget. Changing only the worker count does not invalidate completed jobs.
+
+On the protected queue a timeout, memory exhaustion, SIGXCPU or SIGKILL
+allows one recovery attempt. A kill alone does not prove memory exhaustion.
+Input, archive and output limits remain terminal. The worker checks each
+PDF page and Word line against 512 KiB, and each complete transcript against
+2 MiB. It reserves up to 8 MiB per batch. Preview, owner-local sync and OCR
+response limits are unchanged. OCR commits ordered page checkpoints. A gap
+or overflow prevents publication of the replacement text and FTS row.
 
 Private PDF extraction uses the metadata phase of the pinned WeKnora `PDFParser._route_locked` under its PDFium lock. It does not materialize scanned JPEGs or create the streaming reader's temporary PDF. For image-dominant pages, only an unfiltered visible layer qualifies for supplemental layout extraction. If hidden or off-page glyphs were filtered, leave that scan for review rather than indexing residual characters. For image classification, inspect PDF drawing operators with byte operands before attempting Unicode blank-page analysis. On a DocReader upgrade, retest the private routing, glyph filtering, layout and source-locator helpers as well as the upload reader.
 
