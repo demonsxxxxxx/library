@@ -23,7 +23,7 @@ from library.document_revisions._weknora_worker import (
 )
 from library.document_revisions.encrypted_input import EncryptedDocument, reject_encrypted_input
 from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES
-from library.share_index.extract import MAX_TEXT_BYTES, ExtractError
+from library.share_index.extract import LIMIT_EXITS, MAX_BODY_BYTES, MAX_TEXT_BYTES, ExtractError
 
 
 def _limits(*, recovery=False) -> None:
@@ -240,7 +240,7 @@ def _word_text(checkout, data, *, preview, repair_only):
     with ZipFile(io.BytesIO(data)) as archive:
         members = archive.infolist()
         if len(members) > 2048 or sum(m.file_size for m in members) > 48 * 1024**2:
-            raise ExtractError("limit")
+            raise ExtractError("limit", reason="package")
     check_package(data, "docx")
     prepared, repaired = word_without_headers_and_footers(data, repair_only=repair_only)
     if repair_only and not repaired:
@@ -266,24 +266,34 @@ def _word_text(checkout, data, *, preview, repair_only):
     return _word_preview(prepared, markdown) if preview and markdown else markdown
 
 
-def _project(checkout, suffix, data, *, preview=False, repair_only=False, pdf_profile=False):
+def _project(checkout, suffix, data, *, preview=False, repair_only=False, pdf_profile=False,
+             protected_body=False):
     if suffix not in SUPPORTED_SUFFIXES:
         raise ExtractError("parse")
     if len(data) > MAX_FILE_BYTES:
-        raise ExtractError("limit")
+        raise ExtractError("limit", reason="input")
     if suffix == ".pdf":
         chunks = _pdf_chunks(checkout, data, preview=preview, pdf_profile=pdf_profile)
     else:
         reject_encrypted_input(data, "docx")
         chunks = (_word_text(checkout, data, preview=preview, repair_only=repair_only),)
+    segmented = protected_body and not (preview or repair_only or pdf_profile)
+    cap = MAX_BODY_BYTES if segmented else MAX_TEXT_BYTES
     output = bytearray()
     for part in chunks:
         if part.strip():
             if output:
                 output.extend(b"\n\n")
-            output.extend(part.encode("utf-8"))
-            if len(output) > MAX_TEXT_BYTES:
-                raise ExtractError("limit")
+            if len(part) > cap - len(output):
+                raise ExtractError("limit", reason="output")
+            # A PDF part is a physical page. Keep Word paragraphs and table
+            # rows intact and retain the exact Markdown (including newlines).
+            pieces = io.StringIO(part, newline="") if segmented and suffix == ".docx" else (part,)
+            for piece in pieces:
+                encoded = piece.encode("utf-8")
+                if len(encoded) > MAX_TEXT_BYTES or len(output) + len(encoded) > cap:
+                    raise ExtractError("limit", reason="output")
+                output.extend(encoded)
     return bytes(output).strip()
 
 
@@ -342,6 +352,7 @@ def _main():
                 preview="--preview" in sys.argv[3:],
                 repair_only="--repair-only" in sys.argv[3:],
                 pdf_profile="--pdf-profile" in sys.argv[3:],
+                protected_body="--isolated-memory" in sys.argv[3:],
             )
         )
     except ImportError as exc:
@@ -359,7 +370,9 @@ def _main():
     except MemoryError:
         return 3
     except ExtractError as exc:
-        return {"limit": 3, "not_applicable": 6}.get(exc.code, 2)
+        if exc.code == "limit":
+            return next((n for n, reason in LIMIT_EXITS.items() if reason == exc.reason), 9)
+        return 6 if exc.code == "not_applicable" else 2
     except Exception:
         # Do not pass original names, content or exception messages to the parent.
         return 2

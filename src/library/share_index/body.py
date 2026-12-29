@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -12,9 +13,11 @@ from pathlib import Path, PurePosixPath
 
 from library.document_revisions._weknora_worker import WEKNORA_COMMIT
 
-from .connector import BodyScope, CatalogueSession, ConnectorError, valid_path
+from .connector import BodyScope, CatalogueSession, ConnectorError, is_sidecar, valid_path
 from .content import initialize_content
-from .extract import DOCREADER_REVISION, MAX_TEXT_BYTES, ExtractError, extract
+from .extract import DOCREADER_REVISION, MAX_BODY_BYTES, MAX_TEXT_BYTES, ExtractError, extract
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,11 @@ class BodyQueue:
                     DELETE FROM body_edits WHERE path=old.path;
                 END;
             """)
+            # Unchanged paths never reappear in a delta. Retire just their derived
+            # jobs, without changing the plan key or invalidating unrelated clues.
+            candidates = db.execute("SELECT path FROM body_job WHERE instr(path, '/._') > 0")
+            sidecars = [(path,) for (path,) in candidates if is_sidecar(path)]
+            db.executemany("DELETE FROM body_job WHERE path=?", sidecars)
 
     @staticmethod
     def clear(db):
@@ -290,6 +298,16 @@ class BodyQueue:
                                      recovery=recovery)
                 return ("ready" if body else "no_text"), body
             except ExtractError as exc:
+                if exc.code == "limit":
+                    retry = isolated_memory and not recovery and exc.reason in {
+                        "memory", "timeout", "cpu", "killed",
+                    }
+                    log.info("Private reader limit reason=%s recovery=%s retry=%s",
+                             exc.reason or "unknown", recovery, retry)
+                    if retry:
+                        # Publish the attempt only after the broker releases the mount.
+                        # The scheduler reserves attempts>0 for a separate protected wave.
+                        return "pending", ""
                 return exc.code, ""
             finally:
                 self.active -= 1
@@ -319,23 +337,27 @@ class BodyQueue:
         read_seconds = 0.0
         derived = 0
         sizes = {}
+        child_cap = MAX_BODY_BYTES if isolated_memory else MAX_TEXT_BYTES
         # During a listing, prefetch only a short slice and return the broker to
         # enumeration. Bound the tail to three worker waves during scans, one otherwise.
         max_pending = self.plan.workers * (3 if released is not None else 1)
         try:
             for path, size, stamp in rows:
-                pending = [t for t in tasks.values() if not t.done()]
-                if len(pending) >= max_pending:
-                    if released is not None:
+                while True:
+                    pending = []
+                    for k, task in tasks.items():
+                        if not task.done():
+                            pending.append(task)
+                        elif k not in sizes:
+                            sizes[k] = len(task.result()[1].encode("utf8"))
+                    # Reserve once per distinct child. The next read could be a
+                    # cached OCR transcript, even for a smaller local reader.
+                    reserved = derived + sum(sizes.values()) + len(pending) * child_cap
+                    fits = reserved + MAX_BODY_BYTES <= 8 * 1024**2
+                    if (fits and len(pending) < max_pending) or not pending or released is not None:
                         break
                     await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for k, task in tasks.items():
-                    if task.done() and k not in sizes:
-                        sizes[k] = len(task.result()[1].encode("utf8"))
-                reserved = sum(
-                    sizes.get(k, MAX_TEXT_BYTES) for _, _, _, k, _, c in sources if c is None
-                )
-                if derived + reserved >= 8 * 1024**2:
+                if not fits or len(pending) >= max_pending:
                     break
                 if time.monotonic() >= deadline or (
                     released is not None and read_bytes + size > 96 * 1024**2
@@ -402,9 +424,10 @@ class BodyQueue:
                 raise ConnectorError("interrupted")
             for path, size, stamp, digest, status, body, reused in complete:
                 if not db.execute(
-                    """UPDATE body_job SET status=?,digest=?,reused=?,attempts=attempts+1
+                    """UPDATE body_job SET status=CASE WHEN ?='pending' AND attempts>0
+                        THEN 'limit' ELSE ? END,digest=?,reused=?,attempts=attempts+1
                     WHERE status='pending' AND path=? AND size=? AND modified=? AND parser=?""",
-                    (status, digest, reused, path, size, stamp, DOCREADER_REVISION),
+                    (status, status, digest, reused, path, size, stamp, DOCREADER_REVISION),
                 ).rowcount:
                     raise ConnectorError("interrupted")
                 if status == "ready":

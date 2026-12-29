@@ -48,6 +48,11 @@ def valid_path(path: str) -> bool:
     )
 
 
+def is_sidecar(path: str) -> bool:
+    """Keep AppleDouble metadata in listings, not in the document body queue."""
+    return path.rpartition('/')[2].startswith('._')
+
+
 @dataclass(frozen=True)
 class BodyScope:
     """Operator-selected root and exact business folders, never supplied by HTTP."""
@@ -66,7 +71,8 @@ class BodyScope:
             return False
         parts = path[len(self.root) + 1:].split('/')
         return (len(parts) >= 3 and parts[1] in self.branches
-                and not parts[-1].startswith('~$') and PurePosixPath(path).suffix.lower() in SUPPORTED_SUFFIXES
+                and not parts[-1].startswith('~$') and not is_sidecar(path)
+                and PurePosixPath(path).suffix.lower() in SUPPORTED_SUFFIXES
                 and not any(x in path for x in HELD_MARKERS))
 
 

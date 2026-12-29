@@ -76,7 +76,7 @@ def _select(page, has_text):
         out = BytesIO()
         image.save(out, "JPEG", quality=90)
         if out.tell() > MAX_RASTER:
-            raise ExtractError("limit")
+            raise ExtractError("limit", reason="raster")
         return "mixed" if has_text else "scan", base64.b64encode(out.getvalue()).decode("ascii")
 
 

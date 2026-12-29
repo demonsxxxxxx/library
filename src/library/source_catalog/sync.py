@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, valid_path
+from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, is_sidecar, valid_path
 from library.share_index.extract import DOCREADER_REVISION, ExtractError, extract
 
 from .manifest import Inventory, Item, SourceUnavailable, _now
@@ -33,7 +33,7 @@ CREATE INDEX IF NOT EXISTS source_content ON source_revision(digest, parser);
 
 def _eligible(item: Item) -> str:
     name = PurePosixPath(item.path)
-    if (not valid_path(item.path) or name.name.startswith('~$')
+    if (not valid_path(item.path) or name.name.startswith('~$') or is_sidecar(item.path)
             or name.suffix.lower() not in SUPPORTED_SUFFIXES):
         return 'metadata'
     if not 0 < item.size <= MAX_FILE_BYTES:
@@ -107,7 +107,8 @@ class SourceSync:
             (generation, self.scope + '/', self.scope + '0'))
         changes = []
         for path, size, stamp, state, parser, old_size, old_stamp in rows:
-            if (old_size, old_stamp) == (size, stamp):
+            retire_sidecar = state != 'metadata' and is_sidecar(path)
+            if (old_size, old_stamp) == (size, stamp) and not retire_sidecar:
                 # Do not silently queue a full reparse when the parser changes.
                 # Historical rows stay available for targeted repair, not retrieval.
                 if parser != DOCREADER_REVISION and state != 'pending':
