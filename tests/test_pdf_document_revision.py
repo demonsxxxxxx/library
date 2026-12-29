@@ -380,11 +380,25 @@ def test_duplicate_image_bytes_share_one_asset(sample):
 
 def test_same_page_overlap_downgrades_only_the_conflicting_page(sample):
     pdf, document, archive = sample
-    baseline = build(sample)
+    # v0.9.3 already emits overlapping spans for the two columns of page 1.
+    # Construct a disjoint control, preserving the same per-page character union.
+    def disjoint(data):
+        export = frozen_export(data)
+        blocks = export.document.source_blocks
+        for left, right in zip(blocks, blocks[1:]):
+            if left.end > right.start:
+                assert left.locator.page == right.locator.page
+                assert left.start < right.start < left.end <= right.end
+                left.end = right.start
+        return export
+
+    clean = project_pages(disjoint(pdf), source_sha256=document.sha256)
+    assert not any(p.source_locator_overlap for p in clean)
+    baseline = build(sample, parser=disjoint)
     before = archive.read(baseline, allowed={baseline})
 
     def parser(data):
-        export = frozen_export(data)
+        export = disjoint(data)
         first = export.document.source_blocks[0]
         # Include a nested span: the next page must not inherit a shortened end.
         export.document.source_blocks.insert(1, first.model_copy(update={
@@ -394,6 +408,9 @@ def test_same_page_overlap_downgrades_only_the_conflicting_page(sample):
 
     pages = project_pages(parser(pdf), source_sha256=document.sha256)
     assert [p.source_locator_overlap for p in pages] == [True, False, False]
+    real = project_pages(frozen_export(pdf), source_sha256=document.sha256)
+    assert [p.source_locator_overlap for p in real] == [True, False, False]
+    assert [p.parts for p in real] == [p.parts for p in clean]
     ref = build(sample, parser=parser)
     archived = archive.read(ref, allowed={ref})
     assert archived.content == before.content

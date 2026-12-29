@@ -365,7 +365,7 @@ Ingest may index only a prefix or chunked section map for very large PDFs. Cover
 
 ### 3.2 Upload revisions, scanned PDFs and images
 
-`DOCUMENT_INGEST_PARSER=weknora` selects the pinned v0.9.1 DocReader for
+`DOCUMENT_INGEST_PARSER=weknora` selects the candidate v0.9.3 DocReader for
 PDF and Office uploads. The worker verifies the upstream modules. Library
 maps the result to physical pages or Word locations and archives coverage.
 The Word path removes section headers and footers from an in-memory copy;

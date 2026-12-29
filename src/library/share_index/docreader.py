@@ -20,6 +20,7 @@ from library.document_revisions._weknora_worker import (
     DocReaderSourceError,
     PdfPageLimit,
     _private_only,
+    private_scratch_policy,
 )
 from library.document_revisions.encrypted_input import EncryptedDocument, reject_encrypted_input
 from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES
@@ -380,4 +381,5 @@ def _main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(_main())
+    with private_scratch_policy():
+        raise SystemExit(_main())

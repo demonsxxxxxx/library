@@ -8,7 +8,7 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 
 | 环节 | 执行方 | 输入与产物 | 接入状态 |
 | --- | --- | --- | --- |
-| 文档解析 | Library、WeKnora DocReader v0.9.1 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
+| 文档解析 | Library、WeKnora DocReader v0.9.3 候选 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
 | 图片文字识别 | PaddleOCR | 解析扫描页和混合页时识别候选图像区域 → 按物理页归档 | 仅用于解析及异步补解析，检索复用归档文字 |
 | 路径编译 | Library 本地规则 | 文件名和目录层级 → 范围、标题、文种与版本线索 | P28 加入文种别名和直接父目录提示，跨部门目录词的业务含义待核 |
 | 单文档编译 | **DeepSeek** 与 Library | 同一修订的获准原文 → 摘要、术语、文号、表格线索与出处 | 已有合成原型和原生文字小样，业务验收待做。跨文档知识编译暂停 |
@@ -54,7 +54,7 @@ flowchart TB
     Source["只读公盘 · 已授权目录"] --> Scan["扫描并发布清单变更"]
     Scan --> Paths[("文件名、路径与来源代次")]
     Scan -->|"计划范围内的新增或修改"| Schedule["share-index 常驻调度 · 内容去重"]
-    Schedule -->|"普通任务最多 4 个进程，恢复任务最多 2 个"| Parse["WeKnora DocReader v0.9.1 · R4"]
+    Schedule -->|"普通任务最多 4 个进程，恢复任务最多 2 个"| Parse["WeKnora DocReader v0.9.3 · R5 候选"]
     Parse -->|"可恢复的资源超限仅重试一次"| Schedule
     Parse --> Merge["归档正文与位置，按物理页合并 PDF 补文"]
     Parse -->|"仅解析时按需补识别"| OCR["PaddleOCR · 提取图片文字"]

@@ -10,7 +10,7 @@ Metadata-only listing does not load it. No WeKnora database, HTTP server, queue
 or separate knowledge base is needed.
 
 Library reads the authorized original and passes bytes to a local child. The
-child verifies the pinned WeKnora v0.9.1 modules and uses `PDFParser` or
+child verifies the pinned WeKnora v0.9.3 modules and uses `PDFParser` or
 `Docx2Parser`. A missing or mismatched runtime stops extraction. Library checks
 physical page numbers and Word locations against the original. The two outputs
 serve different readers:
@@ -30,6 +30,17 @@ workers. If the projected text changes, advance the private reader revision.
 Run `tests/test_share_docreader.py` against the candidate runtime, then compare
 the same authorized PDF and DOCX samples across deployment boundaries. Check
 page order, table text, source locations and unreadable cases before resuming.
+
+## Upgrade from revision 4
+
+The private R5 candidate changes the parser version in the plan key. Do not
+open a serving R4 catalogue with R5. Old texts would be excluded from current
+matches; PDF checkpoints are keyed by digest and cannot simply be relabelled.
+Build and validate a separate candidate index, keep R4 available and defer
+cutover until existing results, OCR coverage and access controls are verified.
+The new reader verifies additional Office helpers and uses an unwritable
+scratch prefix for private children. Test PDF source block overlaps against the
+real v0.9.3 export; do not edit the revision stamp of a v0.9.1 fixture.
 
 ## Configure OCR for uploads
 

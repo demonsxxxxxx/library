@@ -13,8 +13,8 @@ MAX_TEXT_BYTES = 512 * 1024
 # A protected queue document may contain several independently bounded
 # pages or Word lines. Preview, local sync and the OCR wire keep their caps.
 MAX_BODY_BYTES = 4 * MAX_TEXT_BYTES
-# Keep R4 identity: resource accounting does not change projected Markdown.
-DOCREADER_REVISION = 4
+# v0.9.3 changes table and source projection. Do not reuse R4 transcripts.
+DOCREADER_REVISION = 5
 LIMIT_EXITS = {3: "memory", 8: "package", 9: "output", 10: "raster", 11: "input"}
 
 

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- 2026-12-29 · [R5 解析候选](docs/WEKNORA_INGEST.md#upgrade-from-revision-4) 固定 WeKnora v0.9.3。更新模拟 PDF 的真实上游导出，保留同页重叠与跨页错误的验证。126 项通过、7 项跳过。新旧索引切换前需核实历史正文及 OCR 覆盖。
+
 - 2026-12-29 · [R4 解析恢复](docs/SHARE-INDEX-BROKER.md#opt-in-to-selected-text-extraction) 将应用和 DocReader 环境统一到 python-docx 1.2.0、pypdf 6.14.2，保留 v0.9.1 及 R4 检索。过滤 macOS 附属文件，区分资源超限与硬限制，保留 OCR 断点并按文档完整发布。定向测试 288 项通过、7 项跳过，隔离容器验证混合 PDF、Word、加密跳过及超过 512 KiB 的正文。
 
 - 2026-12-29 · [P31 公盘检索切换与原页验收](docs/SEARCH_PHASE_31.zh-CN.md) 将 55 的 share-index 切换到 f41ccfc，五道原问在线累计返回 22 个 PDF 候选。独占验收进程完成 5 次真实首页回读与 5 次同页复开。22 个候选均缺页码提示，目标页和业务回答待验。
