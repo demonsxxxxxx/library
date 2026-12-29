@@ -51,6 +51,9 @@ async def test_mixed(store, monkeypatch):
     assert len(store.search("::Test upload text 2")) == 2
     assert store.search("::Test upload text 2")[0]["excerpt"].endswith("2 页")
     assert len(store.search("GRID-REF-5281")) == 2
+    # Search reads the published page map. Repeated hits must not schedule OCR.
+    assert len(calls) == 2
+    assert task.next() is None
     with store._transaction() as db:
         assert ocr_queue.enroll(db) == 0
         db.execute("DELETE FROM body_job WHERE path=?", (A,))

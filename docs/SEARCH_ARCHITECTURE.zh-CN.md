@@ -2,14 +2,17 @@
 
 [整体架构](../README.zh-CN.md#企业检索架构) · [现有数据路径](../DESIGN.md#where-a-document-goes) · [变更记录](../CHANGELOG.md#unreleased)
 
+接入方可按数据来源查阅各入口的工具名、调用参数、证据类型和部署状态。[Library 总架构与对外工具清单](SEARCH_PHASE_25.zh-CN.md)
+
 Library 服务于当前账号获准访问的文档。部门公盘是首个试点。项目编号、地区和阶段只在用户提供或能从上下文确认时用于限定范围。制度、流程和跨部门问题也可以从标题与正文开始调查。
 
 | 环节 | 执行方 | 输入与产物 | 接入状态 |
 | --- | --- | --- | --- |
 | 文档解析 | Library、WeKnora DocReader v0.9.1 | 已获准的 PDF 和 DOCX → 正文与位置线索 | 已有，公盘按解析计划选取文件 |
-| 图片文字识别 | PaddleOCR | 扫描页、混合页的候选图片区域 → 合并到对应物理页的文本 | 可选，按需处理 |
-| 离线知识编译 | **DeepSeek** | 获准片段 → 主题、可定位引文、文号与引用关系 | 合成库已验证多条引文、来源失效及引用选读。通用文种词表已在 55 私有索引回放。真实资料推理通道待核。 |
-| 在线调查与回答 | **InnovateX Harness 当前环境配置的模型** | 原问和工具结果 → 搜索决策、回读选择、澄清或带引用的回答 | 具体型号待定，企业连接器已用合成材料验证 |
+| 图片文字识别 | PaddleOCR | 解析扫描页和混合页时识别候选图像区域 → 按物理页归档 | 仅用于解析及异步补解析，检索复用归档文字 |
+| 路径编译 | Library 本地规则 | 文件名和目录层级 → 范围、标题、文种与版本线索 | P28 加入文种别名和直接父目录提示，跨部门目录词的业务含义待核 |
+| 单文档编译 | **DeepSeek** 与 Library | 同一修订的获准原文 → 摘要、术语、文号、表格线索与出处 | 已有合成原型和原生文字小样，业务验收待做。跨文档知识编译暂停 |
+| 在线调查与回答 | **InnovateX Harness 当前环境配置的模型** | 原问和工具结果 → 搜索决策、文字回读、按需看原页或图、澄清与引用 | 型号待定，原页补读需要视觉能力及图像授权，公盘交付待接入 |
 | 来源与访问控制 | Library | 当前身份、来源、代次、修订和位置 → 授权核验与原件交付 | 已有私有索引和原件核对机制，桌面端到端验收待完成 |
 
 ## 正式阶段记录
@@ -27,6 +30,20 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 | 2026-12-27 | [P14 公盘问句、页码定位与知识关联回放](SEARCH_PHASE_14.zh-CN.md) | 本地候选版在 40 条开发问题中为 21 条返回候选。合成知识库重开后，三份原件内找齐必要来源 16/17。 |
 | 2026-12-27 | [P15 召回前扩词与原件回读](SEARCH_PHASE_15.zh-CN.md) | 合成库在初次排序前按主体补充正式词。两批三读集齐分别为 17/17 和 15/15，短词语境仍需核对。 |
 | 2026-12-27 | [P16 公盘原文全库检索与 DeepSeek 主题页](SEARCH_PHASE_16.zh-CN.md) | 42,003 份就绪档案，首轮为空时补查，历史条件集齐 13/25。六份合成主题页核对 94 条原句。独立 SAG 分支 d80d58b。 |
+| 2026-12-27 | [P17 既有主题与增量归并](SEARCH_PHASE_17.zh-CN.md) | 同批合成回执的跨文档主题从 3 个增至 8 个。94 条引文保留出处，草稿、效力差异和例外并列待核。 |
+| 2026-12-27 | [P18 同源对照与复用选型](SEARCH_PHASE_18.zh-CN.md) | 公盘原文及 SAG 重排，四种编译线索、固定候选问答、写页与撤回。先试跨文档补搜和选择性编译。 |
+| 2026-12-28 | [P19 解析 OCR 与视觉补读](SEARCH_PHASE_19.zh-CN.md) | 混合 PDF 重复搜索新增 OCR 调用 0 次。获准 Word 原生字段完成 DeepSeek 与 SAG Decisions 通道核验。 |
+| 2026-12-28 | [P20 WeKnora Wiki 编译与来源撤回](SEARCH_PHASE_20.zh-CN.md) | 真实 Word 片段的模板归因、合并、模拟换版与撤回。长文保留原文选读，换版先隔离旧页并验证按有效来源重建。 |
+| 2026-12-28 | [P21 原生 Wiki 分块与换版](SEARCH_PHASE_21.zh-CN.md) | 两库实测八个 Word 片段。较小证据块降低定位后回读量，换版后两组均残留失效块引用。 |
+| 2026-12-28 | [P22 Agentic Search 私有工具](SEARCH_PHASE_22.zh-CN.md) | 所有者隔离试验完成 MCP 工具发现、原问与补搜、批读三份 Word 和整组引文核验。Harness 自主调查待验。 |
+| 2026-12-28 | [P23 Harness 会话隔离](SEARCH_PHASE_23.zh-CN.md) | MCP Client 按 Agent 分配独立 stdio 连接。合成同库验证跨会话、重建和授权变化，14 次调用符合预期。 |
+| 2026-12-29 | [P24 安装包与私有检索宿主](SEARCH_PHASE_24.zh-CN.md) | 新版 InnovateX 安装包完成合成回读与引文复验。企业登录成功，UAT 桌面模型目录返回 HTTP 422，自主调查待验。 |
+| 2026-12-29 | [P25 Library 总架构与对外工具清单](SEARCH_PHASE_25.zh-CN.md) | 核对 55 运行版和工作树。通用 stdio 17 项、HTTP 只读子集 10 项、内置 Agent 注册 15 项、私有会话试验 2 项。 |
+| 2026-12-29 | [P26 路径与单文档编译范围](SEARCH_PHASE_26.zh-CN.md) | 优先验证原件初筛和文内定位。暂停跨文档知识编译，保留查询时的多文件调查。 |
+| 2026-12-29 | [P27 路径编译与标题排序](SEARCH_PHASE_27.zh-CN.md) | 在截断前按标题相关性排序。留出标题前五命中 36/40 → 40/40，历史原问前五相同。 |
+| 2026-12-29 | [P28 目录词典与自然问句补搜](SEARCH_PHASE_28.zh-CN.md) | 零命中时按明确的文种补搜，历史题新增 5 题有候选，Agent 工具新增 22 个 PDF 定位。 |
+| 2026-12-29 | [P29 DocReader 环境恢复与 PDF 原页验证](SEARCH_PHASE_29.zh-CN.md) | P28 原测试集 165 项通过。现有渲染器通过合成 PDF 物理页验证，私有工具图像交付待确认。 |
+| 2026-12-29 | [P30 公盘 PDF 单页回读与引用复开](SEARCH_PHASE_30.zh-CN.md) | 私有 MCP 和宿主已用合成 PDF 跑通按页回读、错页拒绝和复开。55 真实原件需由独占服务读取，视觉问答待验。 |
 
 ## 离线加工
 
@@ -37,7 +54,7 @@ flowchart TB
     Scan --> Paths[("文件名、路径与来源代次")]
     Scan -->|"计划范围内的新增或修改"| Parse["WeKnora DocReader v0.9.1"]
     Parse --> Merge["归档正文与位置，按物理页合并 PDF 补文"]
-    Parse -->|"需要补识别的 PDF"| OCR["PaddleOCR · 提取图片文字"]
+    Parse -->|"仅解析时按需补识别"| OCR["PaddleOCR · 提取图片文字"]
     OCR --> Merge
     Merge --> FTS[("私有 SQLite · 正文与全文索引")]
     Paths --> Search["同一快照 · 识别字面输入和自然问句"]
@@ -46,43 +63,39 @@ flowchart TB
     Search -->|"字面输入或无范围请求"| Literal["路径或正文直查"]
     Literal -->|"无范围问句未命中"| Terms["提取业务短语 · 分辨标题和页内定位词"]
     Scope -->|"范围成立且有具体对象"| Terms
-    Terms --> Retry["按范围查路径与授权正文 · 查页优先返回物理页"]
-    Retry --> Hints["按路径去重 · 返回相对路径、大小或物理页提示"]
+    Terms --> NameRank["路径候选 · 按标题和版本日期后缀排序再取前 25"]
+    Terms --> BodyRank["授权正文 · 按范围筛选并定位命中页"]
+    NameRank --> Retry["融合候选 · 普通查找保留精确标题，查页优先返回物理页"]
+    BodyRank --> Retry
+    Retry -->|"命中"| Hints["按路径去重 · 返回相对路径、大小或物理页提示"]
     Literal -->|"命中"| Hints
-    FTS -.-> Filter["核对模型授权和片段指纹<br/>排除公盘 OCR 及来源不明的混合片段"]
-    Filter -.-> Jobs[("同库 knowledge_task · 片段、规则与令牌")]
-    Jobs -.->|"领取变更片段"| DS["DeepSeek · 编译业务知识"]
-    DS -.-> Check["逐项核验任务、引文、术语方向和完整文号"]
-    Check -.-> Knowledge[("同库 knowledge_link · 别名、文号与原文位置")]
-    Knowledge -.-> Resolve["按当前范围、修订和授权重查关联"]
-    Resolve -.-> Expand["合成回放 · 保留原问并追加一个已核验的正式词"]
-    Expand -.-> Rank["按同一主体加分 · 初次排序取前五"]
-    Rank -.-> Pair
-    Resolve -.-> Pair["唯一关联优先配对回读 · 冲突时核对原件"]
-    DS -.-> Topic["LLM Wiki 合成主题页 · 多条原句与来源区间"]
-    Topic -.-> Guard["核对原件身份、修订、废止与多号冲突"]
-    Guard -.-> Branch["按已召回分支追查最多两跳 · 三份原件"]
-    Frozen["SAG 合成决策回执 · 独立模型配置"] -.-> Branch
-    FTS -.-> Bench["55 断网快照 · 私有原名及完整归档正文"]
-    Bench -.-> Empty["首轮为空时补查标题与正文开头"]
-    Generic["DeepSeek · 通用文种候选词"] -.-> Empty
-    Bench -.-> Fast["SAG 1.1.2 全库及定向快搜对照"]
-    Scan -.->|"已确认删除、换版或撤权"| Hide["使受影响的来源关联失效"]
-    Hide -.-> Jobs
-    Jobs -.->|"同事务清理失效关联"| Knowledge
+    Retry -->|"零命中"| Alias["文种补搜 · 明确查找意图、唯一文种、保留原约束"]
+    Literal -->|"整句未命中且仅能识别文种"| Alias
+    Alias -->|"同一快照与授权范围"| Related["标题直接命中，或直接父目录与当前正文共同命中"]
+    Related -->|"至多五份定位候选"| Hints
+    Paths -.-> PathHints["目录发现 · 统计跨分支重复标签并留出核对"]
+    PathHints -.->|"业务复核后选入词典"| Alias
+    FTS -.-> Filter["按单份修订核对授权和片段指纹<br/>排除公盘 OCR 及混合补文"]
+    Filter -.-> DS["DeepSeek · 单文档编译"]
+    DS -.-> Check["核验文内术语、文号、条件、单位及表头与数据行"]
+    Check -.-> Evidence["单文档线索 · 绑定原句、位置与修订"]
+    Evidence -.->|"按当前权限与修订回查原文"| Search
+    Scan -.->|"移动、换版、删除或撤权"| Refresh["使受影响的线索失效，按变更范围更新"]
+    Refresh -.-> PathHints
+    Refresh -.-> Filter
     classDef model fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
     classDef ocr fill:#ffedd5,stroke:#c2410c,color:#7c2d12
-    class DS,Generic model
+    class DS model
     class OCR ocr
 ```
 
-实线表示仓库中的公盘加工与搜索能力，问句处理对应 P14 本地候选版。试点运行 P13。虚线表示知识编译链路，两张私有表已在合成库完成增量、撤权、重开与回读顺序验证。公盘试点采用词法检索，全库向量召回处于关闭状态。搜索使用归档时写入的 OCR 文字。清单覆盖、正文就绪、页面覆盖分别计量。原件有图片时，还需核对实际图文位置和可读性。[公盘解析](SHARE-INDEX.md) · [PDF 补识别](SHARE-INDEX-BROKER.md#private-pdf-completion)
+实线表示仓库中的公盘加工与搜索能力，问句处理对应 P28 本地候选版。试点运行 P13，使用词法检索。虚线表示隔离试验与待接入环节。路径按可见清单处理，单文档按授权、修订和解析覆盖处理。清单覆盖、正文就绪、页面覆盖分别计量。[公盘解析](SHARE-INDEX.md) · [PDF 补识别](SHARE-INDEX-BROKER.md#private-pdf-completion)
 
 **模型访问边界**
 
-公盘 OCR 数据仅用于私有检索和定位。企业接入时，Library 需要在离线编译和在线工具返回前分别核对模型授权与文本来源。原生文字与 OCR 补文合并后，无法区分来源的片段也留在私有索引内。若答案只存在于这些片段，向获准用户提供原件核对入口，模型按证据不足处理。[公盘 OCR 约束](SHARE-INDEX-BROKER.md#private-pdf-completion) · [按页合并逻辑](../src/library/share_index/ocr_queue.py)
+公盘 OCR 补文及来源无法区分的混合片段仅用于私有检索和定位。离线编译和在线工具交付前分别核对授权与来源。查询复用已存页标及全文索引。图表、扫描页和版式证据由具备视觉能力的环境模型直接核对获准原件的页或图。原页授权、视觉能力或可读性不足时，说明证据缺口并提供允许的原件核对入口。[公盘 OCR 约束](SHARE-INDEX-BROKER.md#private-pdf-completion) · [归档页标](../src/library/share_index/ocr_queue.py#L19) · [检索定位](../src/library/share_index/body.py#L469)
 
-编译结果用于扩充检索词和筛选候选。每条关联记录支持它的来源、修订、页段和适用范围。别名保留方向和歧义，区分申请、回复、签发、撤销等不同用途。Wiki 主题页可整理冲突和生效时间，导航指向候选，事实引用落在原件。
+路径线索用于发现候选和返回原件。文档线索用于查找原文位置，保留术语方向和适用条件。跨文档主题页、实体归并和关系图编译暂停。在线调查可以按需查阅多份原件，逐份核对出处。
 
 OCR 补文可以在原件摘要与解析版本相同的情况下改变正文。编译时还需检查所用页段指纹和编译规则版本。对内容相同的多条路径，分别核验权限和适用范围。发生冲突时保留各自出处，换版或撤权时先停止交付受影响的证据。[正文发布](../src/library/share_index/body.py) · [补文写回](../src/library/share_index/ocr_queue.py)
 
@@ -95,6 +108,7 @@ sequenceDiagram
     participant Model as 环境配置的在线模型（型号待定）
     participant Tools as Library 搜索与回读
     participant Source as 授权索引与原件
+    Note over Tools,Source: 所有者私有工具 · share_search 搜索与补搜，share_read 读原生 Word，share_read_page 读获准 PDF 物理页（P30 合成联调）
     User->>Harness: 业务原问与可用上文
     Harness->>Model: 问题和工具说明
     loop 在工具预算内按证据补查
@@ -103,13 +117,25 @@ sequenceDiagram
         Harness->>Tools: 执行通过检查的搜索或批量回读
         Tools->>Source: 核验当前权限、来源与修订
         Source-->>Tools: 命中线索、原文位置或覆盖缺口
-        Tools-->>Harness: 返回会话候选 ID 或已读证据，排除公盘 OCR 数据
-        Harness->>Harness: 记录本次搜索返回的候选和成功回读的证据
-        Harness->>Model: 提交获准的工具结果
+        alt 需要图像且原页授权与视觉能力完备
+            Tools->>Source: 公盘 PDF 由独占服务经只读代理取原件
+            Source-->>Tools: 原件字节及读取完成回执
+            Tools->>Tools: 核对修订和摘要，按物理页渲染并复验授权
+            Tools-->>Harness: 同一私有 MCP 连接交付单页 JPEG、页号与证据 ID
+            Harness->>Model: 视觉模型核对业务问题（真实公盘待验）
+        else 搜索、原生文字回读或证据不足
+            Tools-->>Harness: 返回候选 ID、获准原生文字或缺口
+            Harness->>Model: 提交获准的工具结果
+        end
+        Harness->>Harness: 私有调查在当前会话内存中保留候选与已读证据
     end
     Model-->>Harness: 结论及引用，或待澄清事项
     opt 回答包含事实引用
-        Harness->>Harness: 交付前对照 Library 已读证据核验引用（待接入）
+        Harness->>Tools: 用原候选 ID 重读文字窗口或重新取页
+        Tools->>Source: 复核当前授权、来源和修订
+        Source-->>Tools: 原生文字、原件与回执或访问失效
+        Tools-->>Harness: 文字窗口、重渲染的单页或失败状态
+        Harness->>Harness: 文字核对窗口与逐字引文，页图核对物理页和图像指纹
     end
     alt 证据充分且核验通过
         Harness-->>User: 交付通过核验的回答和出处
@@ -126,10 +152,11 @@ sequenceDiagram
     end
 ```
 
-图示为目标交互。Harness 复用 MCP Connector 和 stdio，向当前在线模型提供搜索和回读能力。隔离实验中的 `share_search`、`share_read` 是临时工具名。现有 Python Agent 在 `finish_research` 时核对 `read_files` 历史。企业入口还需把 Library 的核验规则接入回答交付环节，并在用户复开时重新验权。[上传库引用校验](../src/library/agent/citation_manifest.py)
+图示为目标交互。Harness 复用 MCP Connector 和 stdio，在线模型由运行环境决定。所有者隔离实验通过 `share_search` 和 `share_read` 搜索并回读原生 Word。独占服务和宿主都启用页图能力时，`share_read_page` 使用同一私有 MCP 客户端在内存交付图像。图像指纹用于确认复开的是同一页，页面含义仍需视觉核对。现有 Python Agent 在 `finish_research` 时核对 `read_files` 历史。企业入口还需接入回答交付校验及复开验权。[P30 验证范围](SEARCH_PHASE_30.zh-CN.md) · [上传库引用校验](../src/library/agent/citation_manifest.py)
 
 - **搜索**先按当前权限限定范围，文件名与正文独立召回，合并排序后保留来源。路径用于初筛和交付。正文覆盖不足时返回可回读的标题候选，并说明缺口。
 - **回读**使用本次会话候选 ID，核对来源、代次和修订。按用户目的区分草稿、递交件与批准件，页码描述原件中的物理位置。
+- **视觉补读**按实际需要读取对应物理页或原图，记录页、图或区域及原件修订。公盘仅有定位线索时，等待授权的原图证据。搜索和补读阶段的 OCR 请求数应为零。[验收记录](SEARCH_PHASE_19.zh-CN.md)
 - **交付**核对每个事实所需的主体、条件、时间和原文。点击时重新验权，引用失效则明确提示。多项目问题逐个报告覆盖情况。
 
 ## 试点边界与验收
@@ -148,7 +175,7 @@ sequenceDiagram
 
 Harness 试验通过 `tools/result` 按当前 Agent 实例登记搜索返回的 ID，使用 `tools.guard` 在回读前逐项核验。会话结束或连接作用域变更时清除登记。Library 仍需按调用身份重新核对来源权限、代次和修订。用户点击历史引用时，按当前权限重新定位已引用的原件。
 
-### 知识编译与检索验证
+### 知识编译与检索验证（历史实验）
 
 2026 年 12 月 26 日的隔离实验采用 42 份合成短文、6 个文档族和 24 个问题。离线 DeepSeek 只看合成材料。实验排序器按主体、标题和正文匹配，每题给 Luna 三份原文。评审逐题打乱两组回答顺序，核对事实、缺证和引文。正式桌面入口和真实员工原问仍待验收。
 

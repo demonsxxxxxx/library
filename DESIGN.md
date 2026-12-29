@@ -491,6 +491,7 @@ query_log
 query_sql
 analyze_container
 generate_chart
+finish_research
 ```
 
 Important retrieval tools:

@@ -49,7 +49,10 @@ For end-to-end acceptance, use an approved isolated share and the normal owner U
 2. Complete one sync. Confirm the listing, extraction and PDF completion
    separately. Search for `::` followed by the phrase. It must return the
    expected path and physical page. Compare the actual table, caption and
-   numbers with the original. Do not infer accuracy from HTTP success.
+   numbers with the original. Record the completed job and OCR request count.
+   Repeat a hit and a miss with the worker idle. Searches must issue zero OCR
+   requests and create zero new jobs for that revision. Verify the physical
+   page again. Count visual reads separately from parse-time recognition.
 3. Check a second path to the same content. Expect one PDF completion record
    and two authorized paths. Change one source and resync. The stale hit for
    that path must disappear without losing the other path.

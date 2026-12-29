@@ -9,13 +9,13 @@
 这是一个个人开发项目，首个大规模试点是部门公盘。即使不知道文件名，也可以从问题出发，
 在已入库的资料中查找证据，沿引用回到原文的具体页、段落或表格。
 
-[架构](#架构) · [技术路线与进度](#技术路线与进度) · [立即试用](#立即试用) · [使用手册](USAGE.zh-CN.md) · [MCP](#mcp-server)
+[架构](#架构) · [对外工具与接口全表](docs/SEARCH_PHASE_25.zh-CN.md) · [技术路线与进度](#技术路线与进度) · [立即试用](#立即试用) · [使用手册](USAGE.zh-CN.md) · [MCP](#mcp-server)
 
 ## 架构
 
 ### 企业检索架构
 
-**InnovateX Harness 按运行环境选择在线模型，具体型号待定。** 该模型决定搜索和回读步骤、判断证据并生成回答。Library 核对权限、检索范围、来源修订和引用。离线知识编译使用 DeepSeek，图片文字由 PaddleOCR 按需识别。
+**当前优先做路径编译和单文档编译，暂停跨文档知识编译。** Library 用目录和文件名初筛候选，DeepSeek 从单份文档的获准原文提取可定位线索。在线调查由宿主环境选择模型，可按需要查阅多份原件。PaddleOCR 仅在解析归档时按需使用。[当前范围与验收](docs/SEARCH_PHASE_26.zh-CN.md)
 
 ```mermaid
 flowchart TB
@@ -31,16 +31,13 @@ flowchart TB
     F["只读公盘"] -->|"增量扫描"| I
     F -->|"计划内文件"| P["WeKnora DocReader"]
     P --> I
-    P -->|"需要补识别的图片区域"| O["PaddleOCR"]
+    P -->|"解析时按需识别图片区域"| O["PaddleOCR"]
     O --> I
-    I -.->|"核对片段授权和来源"| D["DeepSeek · 离线知识编译"]
-    D -.->|"逐项核对引文、范围与修订"| K[("私有知识表 · 合成验证")]
-    S -.-> K
-    D -.-> Wiki["LLM Wiki 合成主题页 · 逐条核验原句与关联原件"]
-    Wiki -.->|"合成回放"| Reads["按引用分支选择原件"]
-    I -.-> Nav["空结果补查 · 原名、正文开头与通用文种"]
-    I -.-> SAG["独立 SAG 快搜 · 全库只读快照"]
-    SAG -.->|"合成决策排名"| Reads
+    I -.->|"目录与文件名"| PathHints["路径编译 · 项目、阶段、文种、版本线索"]
+    I -.->|"单份获准原生文字与位置"| D["DeepSeek · 单文档编译"]
+    D -.-> Check["核验术语、文号、表头、原句与位置"]
+    PathHints -.->|"初筛与排序"| S
+    Check -.->|"文内定位与回读"| S
     classDef online fill:#ede9fe,stroke:#7c3aed,color:#3b0764
     classDef offline fill:#dbf4ff,stroke:#0369a1,color:#0c4a6e
     classDef ocr fill:#ffedd5,stroke:#c2410c,color:#7c2d12
@@ -49,7 +46,7 @@ flowchart TB
     class O ocr
 ```
 
-图中虚线表示隔离验证及待接入环节。公盘 OCR 和混合片段仅供私有检索定位。SAG-Wiki 实测在断网环境查询原名和全文，决策模型使用独立合成实验配置。[企业检索详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [全库检索与知识页](docs/SEARCH_PHASE_16.zh-CN.md) · [数据库分工](docs/SEARCH_PHASE_12.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
+图中虚线表示隔离验证及待接入环节。公盘 OCR 和混合补文仅供私有检索定位。公盘原页视觉补读待接入。SAG-Wiki 使用独立的决策模型配置。[企业检索详图](docs/SEARCH_ARCHITECTURE.zh-CN.md) · [全库检索与知识页](docs/SEARCH_PHASE_16.zh-CN.md) · [既有主题与增量归并](docs/SEARCH_PHASE_17.zh-CN.md) · [OCR 与视觉补读](docs/SEARCH_PHASE_19.zh-CN.md) · [数据库分工](docs/SEARCH_PHASE_12.zh-CN.md) · [变更记录](CHANGELOG.md#unreleased)
 
 ### 当前可用的两条数据路径
 
@@ -107,7 +104,7 @@ Library 重新打开当前授权修订，核对原文和位置后才能引用。
 | 3. 项目与版本 | **试点**：在本机[分析命名规律](docs/CATALOGUE_DISCOVERY.md)，按项目、地区与交付阶段[登记和检索当前稿](docs/PROJECT_QUEUE_POC.md)，[核对两类 Word 表单的字段位置](docs/PROJECT_FORM_PILOT.md)。 | 识别用途不明的目录，分开保存业务版本记录与文件修订。内部稿不能证明已递交。 |
 | 4. 检索 | 公盘支持整句直查和自然问句补查。上传库可选 PDF 和 Word 正文召回、向量召回与重排序，已有 RRF 排名融合。[公盘实测](docs/SEARCH_PHASE_10.zh-CN.md) · [Word 正文](docs/WORD_REVISION_RECALL.md) · [上传库试点](docs/WEKNORA_RETRIEVAL_PILOT.md) | 分别验证关键词和向量召回，核对原件定位及失效版本拦截。 |
 | 5. Agentic Search | 上传库已有 Python 多轮调查。企业 Harness 已用合成材料验证只读搜索、批量回读、缺证回答和会话隔离方案。 | 在企业桌面验证账号、工具发现、引用复开与撤权。 |
-| 6. 知识编译 | 使用 DeepSeek 合成输出验证术语、文号、增量失效、回读顺序和跨进程恢复。[检索对照](docs/SEARCH_PHASE_08.zh-CN.md) · [断点恢复](docs/SEARCH_PHASE_09.zh-CN.md) · [私有知识表](docs/SEARCH_PHASE_12.zh-CN.md) | 真实片段来源授权、同步期间任务吞吐和业务问答待验。 |
+| 6. 知识编译 | 已有路径与问句规则，单文档原型已验证术语、文号和来源失效。[私有知识表](docs/SEARCH_PHASE_12.zh-CN.md) | 优先验证路径初筛和单份文档内的证据定位。跨文档归并暂停。[当前范围](docs/SEARCH_PHASE_26.zh-CN.md) |
 
 **如何验收：** 公盘侧用扫描表内的词查正文，按返回路径和页码打开原件。上传库侧用不提示文件名或版本的问题，
 验收项目范围、当前稿、引文定位和证据不足时的回答。见[检索回归用例](docs/SEARCH_ACCEPTANCE.md)。
@@ -270,11 +267,12 @@ MCP server 使用和 CLI 相同的后端发现模型:显式 `--server URL`,然�
 正在运行的后端,最后启动 embedded backend。MCP 客户端配置里使用和 CLI
 相同的 `LIBRARY_HOME`、数据库、存储以及可选 provider 环境变量即可。
 
-MCP 会暴露结构化 workflow tools,包括 `ask_library`、`upload_file`、
-`download_file`、`download_folder`、`export_conversation`、`search_files`、
-`get_file_metadata`,以及检索/读取工具 `recall_knowledge`、
-`search_metadata`、`search_journal`、`read_entries_metadata` 和
-`read_files`。
+上传库通用 stdio 共提供 17 项工具，其中 10 项只读工具也通过 HTTP 提供。
+外部 Agent 可依次调用 `recall_knowledge`、`read_entries_metadata` 和 `read_files` 自行调查。
+另 7 项工作流包括 `ask_library`、`search_files`、`get_file_metadata`、`upload_file`、
+`download_file`、`download_folder` 和 `export_conversation`。所有者隔离会话提供
+`share_search` 和 `share_read`，授权原页后可启用 `share_read_page`。宿主在交付前复核引文或页图。
+[接入示例与部署状态](docs/SEARCH_PHASE_25.zh-CN.md) · [单页回读与引用复开](docs/SEARCH_PHASE_30.zh-CN.md)
 
 一次对话 turn 渲染成事件流:
 

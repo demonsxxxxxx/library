@@ -9,7 +9,9 @@ from itertools import zip_longest
 
 from library.share_index.connector import CatalogueSession, ConnectorError
 from library.share_index import partitions
-from library.share_index.question import parse_question, prefers_recent
+from library.share_index.navigation import DirectoryHint, directory_hint
+from library.share_index.path_hints import EXACT_TITLE, norm, title_rank
+from library.share_index.question import QuestionScope, parse_question, prefers_recent
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
@@ -70,10 +72,11 @@ class CatalogueStore(IndexStore, InventoryLedger):
             # Incremental refresh can replace items within one generation.
             db.execute("BEGIN")
             request = parse_question(query)
-            if request is None:
+            scope = request.scope if request else QuestionScope.parse(query)
+            hint = directory_hint(query, scope) if request is None else None
+            if request is None and not hint:
                 return self._search_terms(db, (query,))
-            scope = request.scope
-            if not request.terms and (scope.codes or scope.stages):
+            if request and not request.terms and (scope.codes or scope.stages):
                 return []
             scopes = []
             if scope.codes or scope.stages:
@@ -100,20 +103,75 @@ class CatalogueStore(IndexStore, InventoryLedger):
                     return False
 
                 db.create_function("in_question_scope", 1, in_scope)
-                db.create_function("filename", 1, lambda path: path.rpartition("/")[2])
             else:
                 hits = self._search_terms(db, (query,))
-                if hits or not request.terms:
+                if hits or (request and not request.terms):
                     return hits
-            hits = self._search_terms(
-                db, request.terms, tuple(scopes), question=query,
-                page_title=request.title if request.page else None,
-            )
-            if not hits and request.fallback:
-                return self._search_terms(db, request.fallback, tuple(scopes), question=query)
-            return hits
+            if request:
+                hits = self._search_terms(
+                    db, request.terms, tuple(scopes), question=query,
+                    page_title=request.title if request.page else None,
+                )
+                if not hits and request.fallback:
+                    hits = self._search_terms(db, request.fallback, tuple(scopes), question=query)
+                if hits or request.page:
+                    return hits
+                hint = directory_hint(query, scope)
+            elif scopes:
+                hits = self._search_terms(db, (query,), tuple(scopes), question=query)
+                if hits:
+                    return hits
+            return self._related(db, hint, tuple(scopes)) if hint else []
 
-    def _path_metadata(self, db, query: str, scopes: tuple[str, ...]) -> dict[str, tuple[str, int]]:
+    def _related(self, db, hint: DirectoryHint, scopes: tuple[str, ...]) -> list[dict]:
+        """Return a small number of location hints from the same authorized snapshot."""
+        directories = "json_each(?) s CROSS JOIN" if scopes else ""
+        bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'" if scopes else ""
+        # Run the cheap literal test before the Python ancestor conflict check.
+        allowed = "AND in_question_scope(i.path)" if scopes else ""
+        params = (json.dumps(scopes),) if scopes else ()
+        rows = db.execute(
+            f"""SELECT i.path,i.size FROM {directories} items i
+                JOIN binding b ON b.published=i.generation JOIN saved_grant g ON g.state='active'
+                WHERE i.directory=0 AND b.root=? {bounds} AND instr(i.path,?) {allowed}""",
+            (*params, "broker:" + self.source, hint.title),
+        )
+        choices = {}
+        for path, size in rows:
+            match = hint.match(path)
+            if match:
+                choices[path] = (*match, size)
+        if not choices:
+            return []
+        confirmed = {}
+        if self.bodies:
+            # These paths already passed the original scope checks. Restrict
+            # the last FTS lookup to the eligible subset before its own limit.
+            db.create_function("in_question_scope", 1, choices.__contains__)
+            confirmed = self.bodies.match_ids(db, hint.title, scoped=True)
+        ranked = []
+        for path, (named, _, _) in choices.items():
+            if named or path in confirmed:
+                ranked.append((path not in confirmed, -title_rank(path, hint.title), len(path), path))
+        selected = []
+        projects = set()
+        contents = set()
+        for _, _, _, path in sorted(ranked):
+            _, project, size = choices[path]
+            content = confirmed.get(path)
+            if (project and project in projects) or (content is not None and content in contents):
+                continue
+            projects.add(project)
+            if content is not None:
+                contents.add(content)
+            selected.append(dict(id=path, path=path, excerpt=f"{size:,} B"))
+            if len(selected) == 5:
+                break
+        return selected
+
+    def _path_metadata(
+        self, db, query: str, scopes: tuple[str, ...], *, rank_titles: bool,
+    ) -> dict[str, tuple[str, int]]:
         # SQLite lower() folds ASCII letters only. Skip per-path folding when
         # it cannot change whether the literal matches.
         match = "instr(i.path, ?)"
@@ -123,16 +181,13 @@ class CatalogueStore(IndexStore, InventoryLedger):
         # '/' sorts immediately before '0', including for literal % and _.
         directories = ""
         bounds = ""
-        priority = "0"
-        params = ()
+        priority = "path_title_rank(i.path, ?)" if rank_titles else "0"
+        params = (norm(query),) if rank_titles else ()
         if scopes:
             directories = "json_each(?) s CROSS JOIN"
             bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'"
             match += " AND in_question_scope(i.path)"
-            # A matching folder can supply hundreds of unrelated short names.
-            # Rank file names before the limit, with the same ASCII folding.
-            priority = "instr(lower(filename(i.path)),lower(?))>0"
-            params = (query, json.dumps(scopes))
+            params += (json.dumps(scopes),)
         # item_types covers generation, directory and path. Look up file
         # sizes only for the short list, even after SQLite runs ANALYZE.
         rows = db.execute(
@@ -171,9 +226,17 @@ class CatalogueStore(IndexStore, InventoryLedger):
 
         recent = prefers_recent(question)
         leads = []
-        for both, names, texts in zip(groups, paths, bodies, strict=True):
+        for term, both, names, texts in zip(terms, groups, paths, bodies, strict=True):
             if recent:
                 both.sort(key=lambda p: metadata[p][1], reverse=True)
+            elif names and both:
+                # Reserve one exact title per subject even when only other
+                # files have an indexed body. Prefer a readable tie.
+                title = norm(term)
+                first = next(iter(names))
+                if title_rank(first, title) == EXACT_TITLE:
+                    exact = next((p for p in both if title_rank(p, title) == EXACT_TITLE), first)
+                    both.insert(0, exact)
             # Reserve the first round for every requested subject, even when
             # one phrase has only a path or only a body match.
             if not both and (names or texts):
@@ -185,7 +248,11 @@ class CatalogueStore(IndexStore, InventoryLedger):
         self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "",
         page_title: str | None = None,
     ) -> list[dict]:
-        paths = [self._path_metadata(db, term, scopes) for term in terms]
+        # Compile only matching names, before LIMIT. Literal lookup keeps its
+        # historical path order, including exact paths and folder fragments.
+        if question:
+            db.create_function("path_title_rank", 2, title_rank, deterministic=True)
+        paths = [self._path_metadata(db, term, scopes, rank_titles=bool(question)) for term in terms]
         metadata = _interleave(paths)
         selected = list(metadata)[:_RESULT_LIMIT]
         locations = {}

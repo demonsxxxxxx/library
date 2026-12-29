@@ -12,28 +12,19 @@ import json
 import math
 import random
 import re
-import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
 from library.share_index.connector import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, valid_path
 from library.share_index.extract import ExtractError, extract
+from library.share_index.navigation import directory_label
+from library.share_index.path_hints import VERSION as _VERSION
+from library.share_index.path_hints import marker_number, norm, version_key
 from library.source_catalog.manifest import Inventory, Item, SourceUnavailable
 
 
 _WORD = re.compile(r"[\u3400-\u9fff]{2,}|[a-z]{3,}")
 _TOKEN = re.compile(r"[a-z0-9]{3,}")
-_DATE = re.compile(
-    r"(?<!\d)(?:19|20)\d\d[-_.]?(?:0[1-9]|1[012])[-_.]?(?:0[1-9]|[12]\d|3[01])(?!\d)"
-)
-_VERSION = re.compile(
-    r"(?<![a-z0-9])(?:v(?:er(?:sion)?)?|rev(?:ision)?)[ _.-]*(\d{1,4}(?:\.\d+)*)(?![a-z0-9])"
-    r"|第\s*(\d{1,4}(?:\.\d+)*)\s*版"
-)
-
-
-def norm(value: str) -> str:
-    return unicodedata.normalize("NFKC", value).casefold()
 
 
 def tokens(value: str) -> set[str]:
@@ -49,24 +40,6 @@ def endings(stem: str) -> list[str]:
     if last.isascii():
         return [last] if len(last) <= 20 else []
     return [last[-n:] for n in range(2, min(8, len(last)) + 1)]
-
-
-def marker_number(match: re.Match) -> tuple[int, ...]:
-    return tuple(map(int, (match[1] or match[2]).split(".")))
-
-
-def version_key(path: str):
-    """Require one explicit marker; never strip other numbers or folder context."""
-    p = PurePosixPath(path)
-    stem = norm(p.stem)
-    markers = list(_VERSION.finditer(stem))
-    if len(markers) != 1:
-        return None
-    (match,) = markers
-    rest = _DATE.sub("", stem[: match.start()] + stem[match.end() :]).strip(" _-.()")
-    if not any(c.isalpha() for c in rest):
-        return None
-    return (str(p.parent), rest, p.suffix.casefold()), marker_number(match)
 
 
 def load_inventory(inv: Inventory):
@@ -119,6 +92,36 @@ def partition(files: list[Item]):
 
 def branch(item: Item, depth: int) -> str:
     return "/".join(item.path.split("/")[:-1][:depth])
+
+
+def directory_terms(files: list[Item], depth: int, held: set[str]):
+    """Suggest recurrent leaf labels. Count distinct parents, not their file copies."""
+    groups = defaultdict(set)
+    parents = Counter()
+    checks = Counter()
+    seen = set()
+    for item in files:
+        folder, _, name = item.path.rpartition("/")
+        if not folder or folder.count("/") < depth:
+            continue
+        label = directory_label(folder.rpartition("/")[2])
+        if not re.fullmatch(r"[一-鿿]{2,10}", label):
+            continue
+        group = branch(item, depth)
+        if group in held:
+            if label in norm(name):
+                checks[label] += 1
+            continue
+        if folder not in seen:
+            seen.add(folder)
+            groups[label].add(group)
+            parents[label] += 1
+    ordered = sorted(groups, key=lambda label: (-len(groups[label]), -parents[label], label))
+    return {
+        label: dict(branches=len(groups[label]), directories=parents[label], held_titles=checks[label])
+        for label in ordered
+        if len(groups[label]) >= 5
+    }
 
 
 def discover(files: list[Item]):
@@ -216,6 +219,7 @@ def discover(files: list[Item]):
         "same_name_size_groups": len(same),
         "same_name_size_files": sum(map(len, same)),
         "support": cutoff,
+        "directory_terms": directory_terms(files, depth, held),
         "training_terms": {w: counts[w] for w in sorted(vocab, key=lambda w: (-counts[w], w))},
         "context": dict(sorted(folder_terms.items(), key=lambda x: (-x[1], x[0]))[:24]),
     }

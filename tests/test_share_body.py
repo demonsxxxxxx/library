@@ -347,6 +347,20 @@ async def test_version_question_balances_title_and_body_matches_across_terms(sto
     assert store.search("采购协议")[0]["path"] == f"{root}/采购协议.pdf"
 
 
+async def test_exact_title_survives_body_and_name_fusion(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/Alpha/data"
+    target = f"{root}/综合/采购协议.jpg"
+    files = {f"{root}/{n:02}采购协议说明.pdf": "[Page 1]\n采购协议".encode() for n in range(25)}
+    publish(store, {**{p: (data, 1) for p, data in files.items()}, target: (b"image", 1)})
+    await run(store, Session(files))
+    hits = store.search("帮我找《采购协议》")
+    assert hits[0] == dict(id=target, path=target, excerpt="5 B")
+    assert len(hits) == len({h["path"] for h in hits}) == 25
+    assert all("正文匹配" in h["excerpt"] for h in hits[1:])
+    assert store.search("采购协议应该用哪版？")[0]["path"] in files
+
+
 async def test_question_uses_filename_of_body_hit_beyond_path_window(store, monkeypatch):
     configure_pdf_search(store, monkeypatch)
     root = "active/Alpha/data"

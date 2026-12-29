@@ -41,7 +41,7 @@ async def test_mcp_initialize_and_lists_readonly_tools() -> None:
 
     assert "generate_chart" not in tools
     assert "query_sql" not in tools
-    assert {"share_search", "share_read"}.isdisjoint(tools)
+    assert {"share_search", "share_read", "share_read_page"}.isdisjoint(tools)
 
 
 @pytest.mark.asyncio
@@ -192,7 +192,7 @@ async def test_mcp_workflow_call_uses_backend(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["generate_chart", "share_search", "share_read"])
+@pytest.mark.parametrize("name", ["generate_chart", "share_search", "share_read", "share_read_page"])
 async def test_mcp_call_rejects_non_exposed_tool(name: str) -> None:
     with pytest.raises(mcp_server.JsonRpcError) as exc_info:
         await mcp_server.handle_message(

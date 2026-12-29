@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Protocol, TextIO
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -706,6 +708,22 @@ async def call_mcp_tool(
     return await call_mcp_tool_local(name, arguments)
 
 
+@dataclass(frozen=True)
+class SessionImage:
+    """One JPEG with separately serializable metadata from a trusted session."""
+
+    metadata: dict[str, Any]
+    jpeg: bytes = field(repr=False)
+
+
+class SessionTools(Protocol):
+    """A trusted caller can supply an exclusive, connection-local tool set."""
+
+    def list_tools(self) -> list[dict[str, Any]]: ...
+
+    async def call(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any] | SessionImage: ...
+
+
 async def handle_message(
     message: Mapping[str, Any],
     *,
@@ -713,6 +731,7 @@ async def handle_message(
     api_token: str | None = None,
     discover_backend: bool = False,
     backend: McpBackend | None = None,
+    session_tools: SessionTools | None = None,
 ) -> dict[str, Any] | None:
     request_id = message.get("id")
     method = message.get("method")
@@ -747,7 +766,7 @@ async def handle_message(
     if method == "tools/list":
         return None if is_notification else _jsonrpc_result(
             request_id,
-            {"tools": list_mcp_tools()},
+            {"tools": session_tools.list_tools() if session_tools is not None else list_mcp_tools()},
         )
     if method == "tools/call":
         if is_notification:
@@ -755,9 +774,25 @@ async def handle_message(
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise JsonRpcError(INVALID_PARAMS, "tools/call requires params.name")
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments", {})
+        if session_tools is None:
+            arguments = arguments or {}
         if not isinstance(arguments, Mapping):
             raise JsonRpcError(INVALID_PARAMS, "tools/call params.arguments must be an object")
+        if session_tools is not None:
+            try:
+                payload = await session_tools.call(name, arguments)
+                if isinstance(payload, SessionImage):
+                    content = _mcp_json_content(payload.metadata)
+                    content["content"].append({
+                        "type": "image", "mimeType": "image/jpeg",
+                        "data": base64.b64encode(payload.jpeg).decode("ascii"),
+                    })
+                else:
+                    content = _mcp_json_content(payload, is_error="error" in payload)
+            except Exception:  # noqa: BLE001 - private tool errors can contain paths and credentials
+                content = _mcp_json_content({"error": "unavailable"}, is_error=True)
+            return _jsonrpc_result(request_id, content)
         try:
             result = await call_mcp_tool(
                 name,
@@ -807,6 +842,7 @@ async def run_stdio_server(
     stdout: TextIO = sys.stdout,
     server_url: str | None = None,
     api_token: str | None = None,
+    session_tools: SessionTools | None = None,
 ) -> int:
     write_lock = asyncio.Lock()
     # in_flight maps request id -> task for notifications/cancelled lookups.
@@ -835,7 +871,7 @@ async def run_stdio_server(
 
         async def _dispatch(message: Mapping[str, Any], request_id: Any) -> None:
             try:
-                response = await handle_message(message, backend=backend)
+                response = await handle_message(message, backend=backend, session_tools=session_tools)
             except asyncio.CancelledError:
                 # notifications/cancelled or shutdown: the client no longer
                 # expects a response for this request.

@@ -28,6 +28,8 @@ From the repository root, activate the Library environment. Set SOURCE to the ab
 
 ## Interpret the observations
 
+- P28 adds `directory_terms` for normalized immediate parent names present in at least five training branches. Each distinct parent counts once. The `held_titles` count measures occurrences in held-out filenames. Owner review determines which labels qualify for navigation. See [P28](SEARCH_PHASE_28.zh-CN.md).
+
 - The split uses the largest relative increase in branches with at least ten files, requiring five supported branches and 90% depth coverage. It holds out every fifth branch after a fixed shuffle. A shallow or flat collection may not support this evaluation. A branch is not a known project or a permission boundary.
 - The vocabulary uses only training filenames. It counts suffixes of the last Chinese word run or the final Latin word, requiring support in five branches and at least 0.1% of training files (minimum ten). Name matching uses NFKC and case folding. The identifier check considers shared letter/digit tokens, not a fixed prefix. Copies can cross branches; the body sample excludes training basenames.
 - `raw_suffixes` measures repeated strings, including fragments and workflow notes. `reviewed` measures reviewed suffix matches. `anywhere` searches the entire filename stem for those terms. All three are coverage, not classification accuracy.

@@ -35,6 +35,15 @@ def test_discover_unseen_vocabulary_and_hold_out_whole_branches():
     assert len(chosen) == 3 and all("归还凭据" in f.path for f, _ in chosen)
 
 
+def test_leaf_terms_count_branches_and_reserve_held_titles():
+    files = [_entry(f"部门{i}/02-交接清册/{n}.jpg") for i in range(5) for n in range(3)]
+    files += [_entry(f"部门1/领取凭据/{n}.pdf") for n in range(50)]
+    files += [_entry("留出/交接清册/交接清册.pdf"), _entry("留出/归还凭据/1.pdf")]
+    assert d.directory_terms(files, 1, {"留出"}) == {
+        "交接清册": dict(branches=5, directories=5, held_titles=1)
+    }
+
+
 def test_scope_is_not_forced_for_flat_folders():
     with pytest.raises(SourceUnavailable):
         d.partition([_entry(f"{n}.pdf") for n in range(200)])
