@@ -147,6 +147,21 @@ async def test_page_stdio_reopen_and_revoke(owner, store):
     assert state.login == 2
 
 
+async def test_directory_only_pdf_cannot_open_a_page_or_borrow_evidence(owner, store):
+    session, _, state, _ = owner
+    outside = "archive/其它目录/报销制度.pdf"
+    publish(store, {outside: (state.data, 42)})
+    hits = (await call(session, "share_search", query=QUERY))["hits"]
+    assert [hit["relative_path"] for hit in hits] == [PDF, outside]
+    hit = hits[1]
+    assert hit["path_only"] and not hit["page_readable"] and not hit["readable"]
+    assert await call(session, PAGE, candidate_id=hit["id"], page=1) == {
+        "error": "unavailable_candidate"
+    }
+    assert await session.verify_page(hit["id"], 1) is None
+    assert not state.login and not state.read and not session.page_evidence
+
+
 async def test_invalid_page_or_other_session_never_reads(owner):
     s, key, state, new_session = owner
     with new_session(None) as disabled:
@@ -230,6 +245,8 @@ async def test_owner_router_requires_credentials_when_delivering_and_reopening(
     owner, store, monkeypatch
 ):
     session, _, state, _ = owner
+    location = "archive/人事/入职流程.xlsx"
+    publish(store, {location: (b"fixture", 18)})
     origin = "https://library.test"
     settings = Settings(
         library_home=str(store.path.parent),
@@ -256,6 +273,13 @@ async def test_owner_router_requires_credentials_when_delivering_and_reopening(
         transport=httpx.ASGITransport(app=app), base_url=origin, headers=headers
     ) as client:
         session.client = client
+        query = "入职流程在哪里？"
+        (listing,) = (await call(session, "share_search", query=query))["hits"]
+        assert listing["relative_path"] == location and listing["path_only"]
+        assert not listing["page_readable"] and not listing["readable"]
+        client.headers["X-Share-Source"] = "other"
+        assert await call(session, "share_search", query=query) == {"error": "unavailable"}
+        client.headers["X-Share-Source"] = store.source
         (hit,) = (await call(session, "share_search", query=QUERY))["hits"]
         assert hit["page_readable"]
         result = await handle_message(
@@ -267,4 +291,5 @@ async def test_owner_router_requires_credentials_when_delivering_and_reopening(
         assert response.status_code == 404
         del client.headers["Authorization"]
         assert await session.verify_page(meta["evidence_id"], 1) is None
+        assert await call(session, "share_search", query=query) == {"error": "unavailable"}
         assert state.login == 1 and not session.page_evidence

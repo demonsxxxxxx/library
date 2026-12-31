@@ -16,6 +16,7 @@ tools/wiki_navigation.py
 tools/llm_wiki_pilot.py
 tools/share_search_eval.py
 tools/share_agent.py
+tools/share_owner_stdio.py
 tools/sag_wiki*.py
 **/__pycache__
 **/*.pyc

@@ -63,8 +63,8 @@ async def test_mcp_call_invokes_registered_tool(monkeypatch: pytest.MonkeyPatch)
     async def fake_session_scope():
         yield "db-session"
 
-    monkeypatch.setattr(mcp_server, "get_tool", lambda name: fake_registration)
-    monkeypatch.setattr(mcp_server, "session_scope", fake_session_scope)
+    monkeypatch.setattr("library.agent.tools.get_tool", lambda name: fake_registration)
+    monkeypatch.setattr("library.db.session.session_scope", fake_session_scope)
 
     response = await mcp_server.handle_message(
         {

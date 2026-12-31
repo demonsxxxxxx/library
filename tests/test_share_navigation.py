@@ -50,6 +50,22 @@ def test_direction_and_roles_for_related_documents(store):
     assert not store.search("补件回复在哪？")
 
 
+async def test_notice_precedes_replies_before_limit_and_after_body_merge(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/XY21/data"
+    target = root + "/收文/远程交接/采购变更通知书.pdf"
+    replies = [f"{root}/变更通知书回复-{i:02}.pdf" for i in range(28)]
+    files = dict.fromkeys(replies, "[Page 1]\n变更通知书的答复".encode())
+    files[target] = b"[Page 1]\nscan"
+    publish(store, {p: (v, 1) for p, v in files.items()})
+    _folders(store, ["active/XY21"])
+    await run(store, Session(files))
+    hits = store.search("XY21 的变更通知书在哪？")
+    assert hits[0]["path"] == target and len(hits) == 25
+    assert store.search("XY21 的变更通知书回复在哪？")[0]["path"] in replies
+    assert store.search("变更通知书")[0]["path"] in replies
+
+
 def test_fallback_only_after_direct_miss_and_never_across_a_second_title(store):
     files = ["会议纪要和培训记录", "会议纪要草稿", "会议纪要清单", "会议纪要模板"]
     publish(store, {f"部门/{name}.pdf": (b"x", 1) for name in files})
@@ -61,7 +77,7 @@ async def test_inherited_directory_requires_current_body_confirmation(store, mon
     folder = "active/XY21/data/02-会议纪要"
     target = folder + "/一月.pdf"
     files = {
-        target: "[Page 1]\n本次会议纪要".encode(),
+        target: "[Page 1]\ncover\n[Page 4]\n本次会议纪要，私有内容".encode(),
         folder + "/附件.pdf": b"[Page 1]\nphoto",
         folder + "/其他/摘要.pdf": "[Page 1]\n会议纪要".encode(),
         "active/XY22/data/会议纪要.pdf": b"[Page 1]\ncover",
@@ -70,10 +86,79 @@ async def test_inherited_directory_requires_current_body_confirmation(store, mon
     _folders(store, ["active/XY21"])
     await run(store, Session(files))
     query = "XY21 的会议记录去哪里看？"
-    assert [h["path"] for h in store.search(query)] == [target]
+    assert store.search(query) == [
+        dict(id=target, path=target, excerpt=f"{len(files[target])} B · 正文匹配 · 第 4 页")
+    ]
     with store._transaction() as db:
         db.execute("UPDATE items SET modified='2' WHERE path=?", (target,))
     assert not store.search(query)
+
+
+async def test_alias_page_hints_only_for_selected_confirmed_files(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    title_only = "active/XY20/data/营业执照.pdf"
+    files = {
+        title_only: b"[Page 1]\ncover",
+        "active/XY21/data/营业执照.pdf": "[Page 1]\n工商执照\n[Page 3]\n营业执照".encode(),
+        "active/XY22/data/营业执照.pdf": "[Page 7]\n营业执照".encode(),
+    }
+    publish(store, {path: (raw, 1) for path, raw in files.items()})
+    await run(store, Session(files))
+    query = "给我找三个不同项目的工商执照。"
+    hits = store.search(query)
+    assert [hit["path"] for hit in hits] == [
+        "active/XY21/data/营业执照.pdf",
+        "active/XY22/data/营业执照.pdf",
+        title_only,
+    ]
+    assert hits[0]["excerpt"].endswith("正文匹配 · 第 3 页")
+    assert hits[1]["excerpt"].endswith("正文匹配 · 第 7 页")
+    assert hits[2]["excerpt"] == f"{len(files[title_only])} B"
+    store.pause_grant()
+    assert not store.search(query)
+
+
+async def test_scoped_alias_can_use_a_current_opening_heading(store, monkeypatch):
+    configure_pdf_search(store, monkeypatch)
+    root = "active/AB31 美国 IND"
+    target = root + "/data/扫描件.pdf"
+    heading = "[Page 1]\n# 会议纪要\n仅限私有定位".encode()
+    files = {
+        target: heading,
+        root + "/data/培训记录.pdf": heading,
+        root + "/data/草稿.pdf": heading,
+        root + "/data/提及.pdf": "[Page 1]\n正文提到会议纪要".encode(),
+        root + "/data/引用.pdf": "[Page 1]\n# 会议纪要目录".encode(),
+        root + "/data/目录.pdf": "[Page 1]\n# 其他标题\n## 会议纪要".encode(),
+        root + "/data/第二页.pdf": "[Page 1]\ncover\n[Page 2]\n# 会议纪要".encode(),
+        root + "/data/截断.pdf": ("[Page 1]\n" + "x" * 164 + "\n# 会议纪要附件").encode(),
+        root + "/data/AB32/另件.pdf": heading,
+        "active/AB31 美国 NDA/data/扫描件.pdf": heading,
+    }
+    publish(store, {path: (raw, 1) for path, raw in files.items()})
+    _folders(store, [root, "active/AB31 美国 NDA"])
+    await run(store, Session(files))
+    query = "AB31 美国 IND 做资料核对，会议记录去哪里看？"
+    assert store.search(query) == [dict(id=target, path=target, excerpt="正文匹配 · 第 1 页")]
+    assert not store.search("做资料核对，会议记录去哪里看？")
+    assert not store.search("AB31 美国 IND 做资料核对，客户的会议记录去哪里看？")
+    assert not store.search("AB31 美国 IND 做资料核对，最新的会议记录去哪里看？")
+    with store._transaction() as db:
+        db.execute("UPDATE items SET modified='2' WHERE path=?", (target,))
+    assert not store.search(query)
+
+
+def test_verification_request_requires_one_unambiguous_document_kind(store):
+    root = "active/XY21"
+    names = ["签字页", "签字页模板", "签字页说明", "收件清单"]
+    paths = [f"{root}/data/{name}.pdf" for name in names]
+    publish(store, dict.fromkeys(paths, (b"cover", 1)))
+    _folders(store, [root])
+    assert [h["path"] for h in store.search("XY21 想核对签名，该翻哪份资料？")] == paths[:1]
+    assert not store.search("XY21 想核对电子签名，该翻哪份资料？")
+    assert not store.search("XY21 谁签了字？")
+    assert not store.search("XY21 签名和盖章该翻哪份资料？")
+    assert [h["path"] for h in store.search("XY21 签字页模板用哪版？")] == paths[1:2]
 
 
 @pytest.mark.parametrize(

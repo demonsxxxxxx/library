@@ -19,9 +19,14 @@ from library.share_index.store import Derived, IndexStore
 
 log = logging.getLogger(__name__)
 REFRESH_SECONDS = 30 * 60
+READY_WRITE_SECONDS = 5.0
 MAX_SCAN_ENTRIES = 5000
 MAX_SOURCE_BYTES = 2 * 1024**3
 MAX_DERIVED_BYTES = 32 * 1024**2
+
+
+def sqlite_busy(exc: sqlite3.Error) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xff) == sqlite3.SQLITE_BUSY
 
 
 class RunUnavailable(Exception):
@@ -56,12 +61,18 @@ class ShareIndexer:
             return partitions.TICK
         return REFRESH_SECONDS
 
-    def status(self) -> dict:
-        value = {"source_label": self.label, **self.store.status()}
+    def status(self, *, authorization_only: bool = False) -> dict:
+        # Read and citation checks need current access, not catalogue statistics.
+        if authorization_only:
+            value = {"catalogue": {"source_id": self.store.source}}
+        else:
+            value = {"source_label": self.label, **self.store.status()}
         state, due = self.store.grant_status()
+        if self.grant is None and state != "empty":
+            state, due = "disabled", None
+        if authorization_only:
+            return {**value, "sync": {"state": state}}
         if self.grant is not None or state != "empty":
-            if self.grant is None:
-                state, due = "disabled", None
             value["sync"] = {
                 "state": state,
                 "next_run": datetime.fromtimestamp(due, timezone.utc).isoformat() if due is not None else None,
@@ -121,6 +132,56 @@ class ShareIndexer:
         self._job = asyncio.create_task(self._read_batch(work, envelope, due, ocr=ocr if selected else None))
         self._job.add_done_callback(lambda _: self._changed.set())
 
+    async def _write_ready(self, write: Callable[[sqlite3.Connection], bool]) -> bool:
+        # The broker has verified this mount. Retry only the local transaction,
+        # including COMMIT. Drop the connection before yielding to pause/revoke.
+        deadline = time.monotonic() + READY_WRITE_SECONDS
+        while True:
+            if self._cleanup.locked() or self._check_memory is None:
+                return False
+            self._check_memory()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.error("Private share grant write timed out after broker ready (SQLITE_BUSY)")
+                raise RunUnavailable("busy")
+            try:
+                with self.store._transaction(timeout=min(0.05, remaining)) as db:
+                    return write(db)
+            except sqlite3.OperationalError as exc:
+                if not sqlite_busy(exc):
+                    raise
+            await asyncio.sleep(min(0.1, max(0, deadline - time.monotonic())))
+
+    async def _scan_ready(self, run_id: str, envelope: bytes | None, due: float) -> bool:
+        if envelope is None:
+            return self.store.phase(run_id, "scanning")
+
+        def write(db: sqlite3.Connection) -> bool:
+            # A revoked run loses its run_id. Commit scanning and its verified
+            # grant together, preserving the initial due time across mounts.
+            if not db.execute("""UPDATE state SET phase='scanning',error=NULL
+                    WHERE source=? AND run_id=? AND phase IN ('connecting','scanning')""",
+                    (self.store.source, run_id)).rowcount:
+                return False
+            return self.store._activate_grant(db, run_id, envelope, due)
+
+        return await self._write_ready(write)
+
+    async def resume_verified_grant(
+        self, envelope: bytes, due: float, scan_id: str | None = None,
+        *, guard: Callable[[], None] | None = None,
+    ) -> bool:
+        def write(db: sqlite3.Connection) -> bool:
+            if guard is not None:
+                guard()
+            return db.execute('''UPDATE saved_grant SET state='active',due=?
+                WHERE envelope=? AND state='blocked' AND EXISTS
+                (SELECT 1 FROM state WHERE source=? AND ((? IS NULL AND phase='succeeded')
+                OR (phase='scanning' AND run_id=?)))''',
+                (due, envelope, self.store.source, scan_id, scan_id)).rowcount == 1
+
+        return await self._write_ready(write)
+
     async def _read_batch(self, work, envelope, due, scan_id=None, released=None, *, ocr=None):
         # Only the wire reader owns the mount; parsing can outlive its receipt.
         try:
@@ -130,13 +191,8 @@ class ShareIndexer:
                 async with self.connector.connect(self.grant.account, self.grant.open(envelope)) as session:
                     if not isinstance(session, CatalogueSession) or self._cleanup.locked():
                         raise ConnectorError('interrupted')
-                    with self.store._transaction() as db:
-                        if not db.execute('''UPDATE saved_grant SET state='active',due=?
-                            WHERE envelope=? AND state='blocked' AND EXISTS
-                            (SELECT 1 FROM state WHERE source=? AND ((? IS NULL AND phase='succeeded')
-                            OR (phase='scanning' AND run_id=?)))''',
-                            (due, envelope, self.store.source, scan_id, scan_id)).rowcount:
-                            raise ConnectorError('interrupted')
+                    if not await self.resume_verified_grant(envelope, due, scan_id):
+                        raise ConnectorError('interrupted')
                     if ocr:
                         raw = await ocr.receive(session, work)
                     else:
@@ -152,12 +208,15 @@ class ShareIndexer:
                     self._body_retry = time.monotonic() + 60
         except Exception as exc:
             self._body_retry = time.monotonic() + 60
-            code = exc.code if isinstance(exc, ConnectorError) else type(exc).__name__
+            code = exc.code if isinstance(exc, (ConnectorError, RunUnavailable)) else type(exc).__name__
             log.error('Private extraction batch stopped (%s)', code)
             if ocr:
                 ocr.error = code
             else:
-                self.store.bodies.fail(code)
+                try:
+                    self.store.bodies.fail(code)
+                except sqlite3.Error:
+                    log.error("Unable to update private extraction status (%s)", code)
         finally:
             if released is not None:
                 released.set()
@@ -227,10 +286,7 @@ class ShareIndexer:
                     del password
                     if not isinstance(session, CatalogueSession):
                         raise ConnectorError("source_read")
-                    if not self.store.phase(run_id, "scanning"):
-                        return
-                    # A new mount is part of this run, not a new scheduled refresh.
-                    if envelope is not None and not store.activate_grant(run_id, envelope, due):
+                    if not await self._scan_ready(run_id, envelope, due):
                         return
                     if (store.bodies and store.bodies.plan.incremental and envelope is not None
                             and (scheduled or not store.status()['last_success'])):
@@ -298,13 +354,9 @@ class ShareIndexer:
                     return
                 async with self.connector.connect(username, password) as files:
                     del username, password
-                    if not self.store.phase(run_id, "scanning"):
-                        return
                     # 'ready' verifies the fixed account and mount. Publishing
                     # the search results still requires a complete stream + unmount.
-                    if envelope is not None and not self.store.activate_grant(
-                        run_id, envelope, time.time() + REFRESH_SECONDS,
-                    ):
+                    if not await self._scan_ready(run_id, envelope, time.time() + REFRESH_SECONDS):
                         return
                     old = self.store.fingerprints()
                     rows: list[Derived] = []

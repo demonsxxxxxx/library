@@ -91,6 +91,20 @@ test('only exact, unique quotes from a successful read in this investigation can
   assert.equal(await host.verify([]), null)
 })
 
+test('grant and busy errors clear stale page candidates and text evidence', async () => {
+  for (const error of ['grant_unavailable', 'busy']) {
+    const { host, find, fetch, page, pageCalls, replies } = pageFixture()
+    await find()
+    await fetch()
+    replies.rejected = true
+    replies.raw = 'Error: ' + JSON.stringify({ error, detail: 'private trace' })
+    assert.deepEqual(await find(), { error })
+    assert.deepEqual(await page(), { error: 'unavailable_candidate' })
+    assert.equal(pageCalls.length, 0)
+    assert.equal(await host.verify([quote]), null)
+  }
+})
+
 test('changed source or revoked access cancels the complete citation set', async () => {
   const { host, find, fetch, replies } = fixture()
   await find()

@@ -369,6 +369,76 @@ async def _save(client, password=SECRET):
     return await client.post(URL + "/authorization", json={"username": "owner", "password": password})
 
 
+async def test_authorization_view_is_live_and_skips_catalogue_statistics(scheduled, monkeypatch):
+    app, cfg, fake, _ = scheduled
+    cfg.share_index_catalogue = True
+    monkeypatch.setattr(routes, "BrokerConnector", lambda *args, **kwargs: fake)
+    url = URL + "?view=authorization"
+    async with _client(app) as client:
+        assert (await client.get(url, headers={"Host": "other.test"})).status_code == 403
+        client.headers["Origin"] = ORIGIN
+        assert (await client.get(url)).status_code == 401
+        client.headers.update(HEADERS)
+        assert (await client.get(url, headers={"X-Share-Source": "wrong"})).status_code == 412
+        full = (await client.get(URL)).json()
+        assert full["catalogue"]["source_id"] == cfg.share_index_source_id
+        assert "interval_minutes" in full["sync"]
+        client.headers["X-Share-Source"] = cfg.share_index_source_id
+        store = routes._service.store
+        monkeypatch.setattr(store, "status", lambda: pytest.fail("ran full catalogue statistics"))
+
+        async def check(expected):
+            response = await client.get(url)
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert response.json() == {
+                "catalogue": {"source_id": cfg.share_index_source_id},
+                "sync": {"state": expected},
+            }
+
+        await check("empty")
+        assert store.begin("test") and store.phase("test", "scanning")
+        assert store.activate_grant("test", b"fixture", 1)
+        await check("active")
+        envelope = store.reserve_grant()
+        await check("blocked")
+        assert store.activate_grant("test", envelope, 1)
+        await check("active")
+        store.pause_grant()
+        await check("paused")
+        store.pause_grant(revoke=True)
+        await check("empty")
+        assert fake.calls == 0
+
+
+async def test_authorization_view_during_sync_and_revoke(scheduled, monkeypatch):
+    app, cfg, fake, _ = scheduled
+    cfg.share_index_catalogue = True
+    entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def pending_login(*_):
+        entered.set()
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(fake, "connect", pending_login)
+    monkeypatch.setattr(routes, "BrokerConnector", lambda *args, **kwargs: fake)
+    headers = {**HEADERS, "X-Share-Source": cfg.share_index_source_id}
+    async with _client(app, headers=headers) as client, asyncio.timeout(10):
+        await client.get(URL)
+        service = routes._service
+        assert service.store.begin("previous") and service.store.phase("previous", "scanning")
+        assert service.store.activate_grant("previous", service.grant.seal(SECRET), 1)
+        assert service.store.phase("previous", "succeeded")
+        assert (await client.post(URL + "/sync")).status_code == 202
+        await entered.wait()
+        url = URL + "?view=authorization"
+        assert (await client.get(url)).json()["sync"]["state"] == "blocked"
+        assert (await client.delete(URL + "/authorization")).status_code == 200
+        assert (await client.get(url)).json()["sync"]["state"] == "empty"
+
+
 async def test_old_mode_never_saves_and_new_routes_require_owner(candidate):
     app, _, fake, _ = candidate
     async with _client(app) as client:

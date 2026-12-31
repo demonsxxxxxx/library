@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -9,9 +10,9 @@ from itertools import zip_longest
 
 from library.share_index.connector import CatalogueSession, ConnectorError
 from library.share_index import partitions
-from library.share_index.navigation import DirectoryHint, directory_hint
+from library.share_index.navigation import DirectoryHint, directory_hint, notice_reply
 from library.share_index.path_hints import EXACT_TITLE, norm, title_rank
-from library.share_index.question import QuestionScope, parse_question, prefers_recent
+from library.share_index.question import RELATED_HINT, QuestionScope, parse_question, prefers_recent, related_terms
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
@@ -74,7 +75,8 @@ class CatalogueStore(IndexStore, InventoryLedger):
             request = parse_question(query)
             scope = request.scope if request else QuestionScope.parse(query)
             hint = directory_hint(query, scope) if request is None else None
-            if request is None and not hint:
+            related = related_terms(query, scope) if self.bodies else ()
+            if request is None and not hint and not related:
                 return self._search_terms(db, (query,))
             if request and not request.terms and (scope.codes or scope.stages):
                 return []
@@ -121,7 +123,42 @@ class CatalogueStore(IndexStore, InventoryLedger):
                 hits = self._search_terms(db, (query,), tuple(scopes), question=query)
                 if hits:
                     return hits
-            return self._related(db, hint, tuple(scopes)) if hint else []
+            hits = self._related(db, hint, tuple(scopes)) if hint else []
+            if hits or not related:
+                return hits
+            # The same FTS query enforces publication, scope and grant before
+            # LIMIT. Partial overlap only suggests documents to investigate.
+            # Directory hints can temporarily narrow in_question_scope to
+            # filename candidates. A new FTS search needs the whole scope.
+            if scopes:
+                db.create_function("in_question_scope", 1, in_scope)
+            elif scope.regions:
+                db.create_function("in_question_scope", 1, lambda path: scope.matches(path.rpartition("/")[0]))
+            matches = self.bodies.match_ids(
+                db, related[0], scoped=bool(scopes or scope.regions), alternatives=related[1:],
+            )
+            selected = self._rank_related(db, query, matches)
+            return self._hits(selected, {}, dict.fromkeys(selected, RELATED_HINT))
+
+    @staticmethod
+    def _rank_related(db, query: str, matches: dict[str, int]) -> list[str]:
+        """Use the title and opening to break broad matches; keep BM25 on ties."""
+        if len(matches) < 2:
+            return list(matches)
+        pairs = set(re.findall(r"(?=([一-鿿]{2}))", query))
+        # Only current, authorized FTS winners (at most 25). Text stays in the
+        # private index process, including when the opening contains OCR.
+        openings = dict(db.execute(
+            "SELECT id,substr(text,1,1800) FROM body_content WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(matches.values())),),
+        ))
+
+        def coverage(path):
+            name = path.rpartition("/")[2]
+            opening = openings[matches[path]]
+            return sum((pair in opening) + 2 * (pair in name) for pair in pairs)
+
+        return sorted(matches, key=coverage, reverse=True)
 
     def _related(self, db, hint: DirectoryHint, scopes: tuple[str, ...]) -> list[dict]:
         """Return a small number of location hints from the same authorized snapshot."""
@@ -142,6 +179,8 @@ class CatalogueStore(IndexStore, InventoryLedger):
             if match:
                 choices[path] = (*match, size)
         if not choices:
+            if self.bodies and scopes and not hint.examples:
+                return self._opening_hits(db, hint)
             return []
         confirmed = {}
         if self.bodies:
@@ -157,17 +196,45 @@ class CatalogueStore(IndexStore, InventoryLedger):
         projects = set()
         contents = set()
         for _, _, _, path in sorted(ranked):
-            _, project, size = choices[path]
+            _, project, _ = choices[path]
             content = confirmed.get(path)
             if (project and project in projects) or (content is not None and content in contents):
                 continue
             projects.add(project)
             if content is not None:
                 contents.add(content)
-            selected.append(dict(id=path, path=path, excerpt=f"{size:,} B"))
+            selected.append(path)
             if len(selected) == 5:
                 break
-        return selected
+        # Locate the canonical document kind only in the final, FTS-confirmed
+        # files. A matching title by itself cannot establish a physical page.
+        visible = {path: confirmed[path] for path in selected if path in confirmed}
+        locations = self.bodies.locations(db, (hint.title,), visible) if self.bodies and visible else {}
+        sizes = {path: f"{choices[path][2]:,} B" for path in selected}
+        return self._hits(selected, sizes, locations)
+
+    def _opening_hits(self, db, hint: DirectoryHint) -> list[dict]:
+        """Try the archived first-page heading when scoped names give no clue."""
+        # match_ids applies the original scope, current revision and grant
+        # before LIMIT. Inspect one extra character to detect clipped headings.
+        matches = self.bodies.match_ids(db, hint.title, scoped=True)
+        selected = {}
+        checked = set()
+        for path, key in matches.items():
+            if key in checked or not path.lower().endswith(".pdf"):
+                continue
+            if not hint.compatible_name(path.rpartition("/")[2]):
+                continue
+            checked.add(key)
+            opening = db.execute(
+                "SELECT substr(text, 1, 181) FROM body_content WHERE id=?", (key,)
+            ).fetchone()[0]
+            if hint.opening_title(opening):
+                selected[path] = key
+                if len(selected) == 5:
+                    break
+        locations = self.bodies.locations(db, (hint.title,), selected)
+        return self._hits(list(selected), {}, locations)
 
     def _path_metadata(
         self, db, query: str, scopes: tuple[str, ...], *, rank_titles: bool,
@@ -250,8 +317,13 @@ class CatalogueStore(IndexStore, InventoryLedger):
     ) -> list[dict]:
         # Compile only matching names, before LIMIT. Literal lookup keeps its
         # historical path order, including exact paths and folder fragments.
+        notice = terms[0] if question and len(terms) == 1 and page_title is None else ""
+        rank_replies = notice.endswith(("通知", "通知书"))
         if question:
-            db.create_function("path_title_rank", 2, title_rank, deterministic=True)
+            def rank(path, term):
+                return -1 if notice_reply(path, term) else title_rank(path, term)
+
+            db.create_function("path_title_rank", 2, rank if rank_replies else title_rank, deterministic=True)
         paths = [self._path_metadata(db, term, scopes, rank_titles=bool(question)) for term in terms]
         metadata = _interleave(paths)
         selected = list(metadata)[:_RESULT_LIMIT]
@@ -267,13 +339,21 @@ class CatalogueStore(IndexStore, InventoryLedger):
             else:
                 leads = self._question_leads(db, question, terms, paths, bodies, metadata) if question else {}
                 order = dict.fromkeys([*leads, *selected[:_PATH_PREFIX], *matches, *selected])
-            selected = list(order)[:_RESULT_LIMIT]
+            # A body match can reintroduce a reply ahead of the notice.
+            if rank_replies:
+                selected = sorted(order, key=lambda path: notice_reply(path, notice))[:_RESULT_LIMIT]
+            else:
+                selected = list(order)[:_RESULT_LIMIT]
             visible = {path: matches[path] for path in selected if path in matches}
             locations = self.bodies.locations(db, terms, visible, page_first=page_title is not None)
             if page_title is not None:
                 selected = list(dict.fromkeys([*locations, *selected]))
 
         sizes = {path: size for path, (size, _) in metadata.items()}
+        return self._hits(selected, sizes, locations)
+
+    @staticmethod
+    def _hits(selected: list[str], sizes: dict[str, str], locations: dict[str, str]) -> list[dict]:
         hits = []
         for path in selected:
             hints = [source[path] for source in (sizes, locations) if path in source]

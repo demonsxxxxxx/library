@@ -222,7 +222,11 @@ async def _read_json(request: Request, fields: set[str]) -> dict[str, str]:
 
 
 @router.get("")
-async def status(service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+async def status(request: Request, service: ShareIndexer = Depends(_authorized)) -> JSONResponse:
+    if request.query_params.get("view") == "authorization" and isinstance(service.store, CatalogueStore):
+        if request.headers.get("x-share-source") != service.store.source:
+            raise HTTPException(412, "source_changed", headers=_PRIVATE_HEADERS)
+        return _private(service.status(authorization_only=True))
     return _private(service.status())
 
 

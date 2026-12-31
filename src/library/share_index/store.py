@@ -28,8 +28,8 @@ class IndexStore:
         self._initialize()
 
     @contextmanager
-    def _transaction(self):
-        db = sqlite3.connect(self.path, timeout=2)
+    def _transaction(self, *, timeout: float = 2):
+        db = sqlite3.connect(self.path, timeout=timeout)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -132,13 +132,16 @@ class IndexStore:
 
     def activate_grant(self, run_id: str, envelope: bytes, due: float) -> bool:
         with self._transaction() as db:
-            db.execute("PRAGMA secure_delete=ON")
-            return db.execute("""
-                INSERT INTO saved_grant(singleton,envelope,state,due)
-                SELECT 1,?,'active',? FROM state WHERE source=? AND run_id=? AND phase='scanning'
-                ON CONFLICT(singleton) DO UPDATE SET
-                    envelope=excluded.envelope,state=excluded.state,due=excluded.due
-            """, (envelope, due, self.source, run_id)).rowcount == 1
+            return self._activate_grant(db, run_id, envelope, due)
+
+    def _activate_grant(self, db: sqlite3.Connection, run_id: str, envelope: bytes, due: float) -> bool:
+        db.execute("PRAGMA secure_delete=ON")
+        return db.execute("""
+            INSERT INTO saved_grant(singleton,envelope,state,due)
+            SELECT 1,?,'active',? FROM state WHERE source=? AND run_id=? AND phase='scanning'
+            ON CONFLICT(singleton) DO UPDATE SET
+                envelope=excluded.envelope,state=excluded.state,due=excluded.due
+        """, (envelope, due, self.source, run_id)).rowcount == 1
 
     def pause_grant(self, *, revoke: bool = False, run_id: str | None = None) -> None:
         with self._transaction() as db:

@@ -24,6 +24,7 @@ KINDS = {
     "补充资料回复": ("补正回复", "补充材料回复", "补件回复", "补充资料答复", "补正答复"),
     "培训记录": ("培训登记", "培训情况记录"),
     "维修记录": ("维修台账", "维修登记", "维修情况记录"),
+    "签字页": ("签名页", "签署页"),
 }
 _PARAPHRASES = {
     "营业执照": re.compile(r"工商登记(?:的|那张|那份)?(?:证照|执照|证)"),
@@ -33,6 +34,12 @@ _LOOKUP = re.compile(
     r"帮我找|给我找|查找|搜索|找一下|查一下|去哪|哪里|在哪|哪份|有吗|有哪些|哪些|举例|找得到|能帮忙找到|吗[?？]?$"
 )
 _EXAMPLES = re.compile(r"不同的?项目|跨项目|各项目")
+_REVIEW = re.compile(r"^(?:做资料核对|核对资料|查验资料)\s*[,，]\s*")
+_CHECK_SIGNATURE = re.compile(
+    r"(?:想|要|需要)?(?:核对|核实|查验)(?:签名|签字)\s*[,，]?\s*"
+    r"(?:该|应该)?(?:翻|看|查)哪份(?:资料|文件|材料)\??"
+)
+_HEADING = re.compile(r"#{1,6}\s+(.+)")
 _FRAMING = re.compile(
     r"帮我找|给我找|查找|搜索|找一下|查一下|请问|麻烦|能帮忙找到|找得到|能找到|"
     r"去哪里看|去哪找|哪里找|在哪里|在哪|哪份|有哪些|哪些|文件|材料|资料|原件|"
@@ -42,6 +49,14 @@ _NUMBERING = re.compile(r"^\d{1,3}[.、 _-]+")
 _OTHER_ROLE = re.compile(
     r"回复|答复|回函|通知|申请表|审批表|模板|样本|范本|草稿|说明|清单|作废|旧版"
 )
+_REPLY = re.compile(r"回复|答复|回函")
+
+
+def notice_reply(path: str, term: str) -> bool:
+    """A response often repeats the title of the notice it answers."""
+    if not term.endswith(("通知", "通知书")) or _REPLY.search(term):
+        return False
+    return bool(_REPLY.search(path.rpartition("/")[2]))
 
 
 def directory_label(name: str) -> str:
@@ -53,15 +68,31 @@ class DirectoryHint:
     title: str
     examples: bool
 
+    def compatible_name(self, name: str) -> bool:
+        return not _OTHER_ROLE.search(name.replace(self.title, "")) and not any(
+            label in name for label in KINDS if label != self.title
+        )
+
+    def opening_title(self, opening: str) -> bool:
+        """Require an entire heading in the first 180 characters of page one."""
+        if not opening.startswith("[Page 1]\n"):
+            return False
+        for line in opening[:180].splitlines(keepends=True):
+            if line.startswith("[Page ") and line.strip() != "[Page 1]":
+                break
+            if not line.endswith("\n") and len(opening) > 180:
+                break
+            if heading := _HEADING.fullmatch(line.strip()):
+                return heading[1] == self.title
+        return False
+
     def match(self, path: str) -> tuple[bool, str] | None:
         """Return direct-title flag and project for a navigation candidate."""
         directory, _, name = path.rpartition("/")
         named = self.title in name
         if not named and directory_label(directory.rpartition("/")[2]) != self.title:
             return None
-        if _OTHER_ROLE.search(name.replace(self.title, "")):
-            return None
-        if any(label in name for label in KINDS if label != self.title):
+        if not self.compatible_name(name):
             return None
         if self.examples:
             codes = QuestionScope.parse(directory).codes
@@ -80,6 +111,14 @@ def directory_hint(query: str, scope: QuestionScope) -> DirectoryHint | None:
         return None
     for label in (*scope.codes, *scope.stages, *scope.regions):
         text = text.replace(label, " ")
+    if scope.codes:
+        text = _REVIEW.sub("", text.strip())
+        if _CHECK_SIGNATURE.fullmatch(text):
+            return DirectoryHint("签字页", False)
+        if text.startswith("公司的"):
+            subject = text.removeprefix("公司的")
+            if subject.startswith(("营业执照", *KINDS["营业执照"])):
+                text = subject
     examples = bool(_EXAMPLES.search(text))
     if examples:
         if scope.codes:

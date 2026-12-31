@@ -10,14 +10,14 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TextIO
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
 from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 
-from library.agent.tools import ToolContext, ToolRegistration, all_tool_defs, get_tool
-from library.db.session import session_scope
+if TYPE_CHECKING:
+    from library.agent.tools import ToolRegistration
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "library"
@@ -218,6 +218,9 @@ def _workflow_tool_defs() -> list[dict[str, Any]]:
 
 
 def list_agent_mcp_tools() -> list[dict[str, Any]]:
+    # Private sessions use their own registry and need no upload or LLM stack.
+    from library.agent.tools import all_tool_defs
+
     by_name = {
         tool_def.name: tool_def
         for tool_def in all_tool_defs()
@@ -644,6 +647,9 @@ async def call_mcp_tool_local(
 ) -> dict[str, Any]:
     if name not in READ_ONLY_TOOL_SET:
         raise JsonRpcError(INVALID_PARAMS, f"tool is not exposed over MCP: {name}")
+    from library.agent.tools import ToolContext, get_tool
+    from library.db.session import session_scope
+
     reg = get_tool(name)
     if reg is None:
         raise JsonRpcError(INVALID_PARAMS, f"unknown tool: {name}")

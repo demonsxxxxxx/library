@@ -477,13 +477,15 @@ class BodyQueue:
 
     def match_ids(
         self, db, query: str, path_filter: str = "", *, scoped: bool = False,
-        prefer_title: str | None = None,
+        prefer_title: str | None = None, alternatives: tuple[str, ...] = (),
     ) -> dict[str, int]:
         """Rank authorized current paths in the caller's read snapshot."""
         query = query.strip()
         if len(query) < 3:
             return {}
-        phrase = 'text : "' + query.replace('"', '""') + '"'
+        phrase = ' OR '.join(
+            'text : "' + term.replace('"', '""') + '"' for term in (query, *alternatives)
+        )
         path_filter = path_filter.strip()
         bounds = "AND in_question_scope(j.path)" if scoped else ""
         # Prefer the named document before truncation. Only the requested

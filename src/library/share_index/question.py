@@ -153,12 +153,7 @@ def _page_terms(text: str) -> tuple[str, str] | None:
     return _unquote(_phrase(topic)), _unquote(title.strip())
 
 
-def parse_question(query: str) -> Question | None:
-    """Return None for literal input, empty terms for a recognized vague request."""
-    normalized = unicodedata.normalize("NFKC", query)
-    if any(marker in normalized for marker in ("/", "\\", "::")):
-        return None
-    scope = QuestionScope.parse(query)
+def _without_scope(query: str, normalized: str, scope: QuestionScope) -> str:
     text = (normalized if scope.codes or scope.stages else query).strip().rstrip("?？。!！")
     if scope.codes or scope.stages:
         text = _CODE.sub(lambda m: " " if m[0].upper() in scope.codes else m[0], text)
@@ -167,7 +162,82 @@ def parse_question(query: str) -> Question | None:
         text = _REGION.sub("", text)
         text = re.sub(r"\(\s*\)", "", text)
         text = re.sub(r"项目(?:的)?(?=\s|的|,|$)", "", text)
-    text = re.sub(r"^(?:请问|请|麻烦)?(?:我要写|我想写)?[ ,，]*", "", text.strip())
+    return re.sub(r"^(?:请问|请|麻烦)?(?:我要写|我想写)?[ ,，]*", "", text.strip())
+
+
+_FACT_END = re.compile(
+    r"(?:分别|各自|各)?(?:是|为|有)?(?:多少(?:钱|人|件|份)?|什么时候|哪一天|哪天|几号|谁)(?:呢|啊)?$"
+)
+_COUNT = r"(?:[这那每]?[一二两三四五六七八九十百几\d]+|每)(?:批|份|笔|次|组|项)"
+_CHECK_FIELD = re.compile(r"^(?:帮我|帮忙|给我)?(?:查查|核对|核实|确认|列出)\s*")
+_DATE_QUESTION = re.compile(
+    rf"(?:{_COUNT})?(?:是)?在?(?:哪些日期|哪天|什么时间|什么时候)([\u4e00-\u9fff]{{2,8}})的"
+)
+_FIELD = re.compile(
+    r"(?:日期|时间|期限|金额|单价|数量|总额|费用|负责人|联系人|人数|编号|成本|产量)$"
+)
+_PROJECT_FOLDER = re.compile(
+    r"(?:找)?(?:项目)?(?:资料|文件|材料)?(?:应该|该)?(?:放|存在|保存|进)?"
+    r"(?:在哪(?:个)?(?:目录|文件夹|路径)|哪里|哪儿|的目录在哪(?:里|儿)?)"
+)
+
+
+def project_folder_query(query: str, scope: QuestionScope) -> bool:
+    """Accept only navigation requests with a single explicit project."""
+    if len(scope.codes) != 1 or _QUOTED.search(query):
+        return False
+    text = _without_scope(query, unicodedata.normalize("NFKC", query), scope)
+    return bool(_PROJECT_FOLDER.fullmatch(_phrase(_FIND.sub("", text))))
+
+
+def fact_terms(query: str) -> tuple[str, ...]:
+    """Extract bounded evidence anchors. Never infer field equivalence."""
+    normalized = unicodedata.normalize("NFKC", query)
+    if _QUOTED.search(query) or any(x in normalized for x in ("/", "\\", "::")):
+        return ()
+    scope = QuestionScope.parse(query)
+    if max(len(scope.codes), len(scope.stages), len(scope.regions)) > 1:
+        return ()
+    text, check = _CHECK_FIELD.subn("", _without_scope(query, normalized, scope))
+    text = _FIND.sub("", text)
+    if prefers_recent(query) or _page_terms(text):
+        return ()
+    # A question can place the action after the time expression.
+    if match := _DATE_QUESTION.fullmatch(_phrase(text)):
+        return (match[1] + "日期",)
+    stem, count = _FACT_END.subn("", text)
+    if not count and not (check and _FIELD.search(stem)):
+        return ()
+    stem = _phrase(stem)
+    # Keep ordinals such as 第三批. A count like 三批 constrains the answer,
+    # but is rarely part of a heading in the original document.
+    parts = []
+    for part in re.split(r"(?:里|中|内)?(?:[，,]|的)", stem):
+        part = re.sub(rf"^{_COUNT}", "", part.strip())
+        if not part:
+            continue
+        # Keep numbered qualifiers such as 第三批 intact.
+        if match := re.fullmatch(rf"(?:做|进行)?(.{{3,}}?)时?{_COUNT}(?:各自)?", part):
+            if not match[1].endswith("第"):
+                part = match[1]
+        parts.append(part.removesuffix("各自"))
+    if not parts or len(parts) > 2:
+        return ()
+    field = parts[-1]
+    if len(parts) == 1 and not _FIELD.search(field):
+        return ()
+    if field.endswith(("日期", "时间", "期限")):
+        parts.reverse()
+    return tuple(term for term in _specific(parts) if 3 <= len(term) <= 80)
+
+
+def parse_question(query: str) -> Question | None:
+    """Return None for literal input, empty terms for a recognized vague request."""
+    normalized = unicodedata.normalize("NFKC", query)
+    if any(marker in normalized for marker in ("/", "\\", "::")):
+        return None
+    scope = QuestionScope.parse(query)
+    text = _without_scope(query, normalized, scope)
     text, find = _FIND.subn("", text)
     if page := _page_terms(text):
         topic, title = page
@@ -196,3 +266,36 @@ def parse_question(query: str) -> Question | None:
 def question_terms(query: str) -> tuple[str, ...]:
     question = parse_question(query)
     return question.terms if question else ()
+
+
+RELATED_HINT = "相关词命中"
+
+
+def related_terms(query: str, scope: QuestionScope) -> tuple[str, ...]:
+    """Bound the final fallback to overlapping terms in a natural question."""
+    normalized = unicodedata.normalize("NFKC", query)
+    if (
+        _QUOTED.search(normalized)
+        or any(marker in normalized for marker in ("/", "\\", "::"))
+        or max(len(scope.codes), len(scope.regions), len(scope.stages)) > 1
+        or _page_terms(normalized.rstrip("?!。"))
+        or not re.search(
+            r"[?？]|^(?:请问|请查|查找|查询|找一下)|哪|什么|多少|几|谁|能否|有没有|怎么|[吗呢]$"
+            r"|帮我|给我|麻烦|核对|确认",
+            normalized,
+        )
+    ):
+        return ()
+    # Keep identifiers in the scope predicate. Matching a project code alone
+    # would promote every document in that project to a fact candidate.
+    text = _REGION.sub(" ", _STAGE.sub(" ", _CODE.sub(" ", normalized)))
+    text = re.sub(
+        r"麻烦|请问|帮我|给我|一下|怎么|哪里|哪个|什么|多少|分别|有没有|能不能|的|了吗", " ", text
+    )
+    terms = {}
+    for word in re.findall(r"[一-鿿]{3,}", text):
+        for start in range(len(word) - 2):
+            token = word[start : start + 3]
+            if not _GENERIC.fullmatch(token):
+                terms[token] = None
+    return tuple(terms)[:24]

@@ -38,8 +38,13 @@ async def owner(store):
     def dispatch(request):
         if request.method == "GET":
             assert request.url.path == "/v1/share-index"
+            assert request.url.params.get("view") == "authorization"
             return httpx.Response(
-                200, json={**store.status(), "sync": {"state": store.grant_status()[0]}}
+                200,
+                json={
+                    "catalogue": {"source_id": store.source},
+                    "sync": {"state": store.grant_status()[0]},
+                },
             )
         assert request.method == "POST" and request.url.path == "/v1/share-index/search"
         query = json.loads(request.content)["query"]
@@ -167,6 +172,291 @@ async def test_respect_scope_and_reject_invalid_input(owner):
     assert not session.evidence
 
 
+async def test_fact_followup_uses_original_scope_and_explicit_terms_win(owner):
+    session, queries = owner
+    question = "查一下 P2 三次交付记录的金额分别是多少？"
+    result = await call(session, "share_search", query=question)
+    assert [h["relative_path"] for h in result["hits"]] == [B]
+    assert result["hits"][0]["hint"] == "正文匹配"
+    assert queries == [question, "P2::交付记录"]
+    assert (await call(session, "share_read", ids=[result["hits"][0]["id"]], term="金额"))[
+        "passages"
+    ][0]["evidence_id"]
+    assert not (await call(session, "share_search", query=question, terms=["无关条款"]))["hits"]
+    assert queries[-1] == "P2::无关条款" and len(queries) == 3
+
+
+async def test_partial_overlap_needs_current_source_and_read_before_citation(owner, store):
+    session, queries = owner
+    query = "P2 的交付记录里，两个部门各自报了多少钱来着？"
+    result = await call(session, "share_search", query=query)
+    assert queries == [query]
+    assert [h["relative_path"] for h in result["hits"]] == [B]
+    hit = result["hits"][0]
+    assert hit["hint"] == "相关词命中"
+    assert not session.evidence
+    read = await call(session, "share_read", ids=[hit["id"]], term="交付记录")
+    evidence = read["passages"][0]["evidence_id"]
+    assert await session.verify([(evidence, "甲 | 15")])
+    with store._transaction() as db:
+        db.execute("UPDATE body_job SET status='pending' WHERE path=?", (B,))
+    assert not (await call(session, "share_search", query=query))["hits"]
+
+
+async def test_related_recall_uses_both_published_readers_and_current_grant(owner, store):
+    session, _ = owner
+    query = "交付记录里还记了哪些开支呢？"
+    with store._transaction() as db:
+        db.execute("UPDATE body_job SET parser=4 WHERE path=?", (B,))
+        db.execute(
+            "INSERT INTO body_content(digest,parser,suffix,text) VALUES('same',4,'.docx',?)",
+            ("旧版交付记录与开支",),
+        )
+    hits = (await call(session, "share_search", query=query))["hits"]
+    assert {hit["relative_path"] for hit in hits} == {A, B}
+    assert all(hit["readable"] and hit["hint"] == "相关词命中" for hit in hits)
+    assert hits[0]["relative_path"] == B
+    assert not store.search("P2 中国 IND 的交付记录还记了哪些开支呢？")
+    store.pause_grant()
+    assert not store.search(query)
+
+
+@pytest.mark.parametrize(
+    "query", ["P2::交付记录备案", "查一下 P2 《交付记录备案》", "P2 交付记录备案在哪一页？"]
+)
+async def test_partial_overlap_cannot_satisfy_exact_or_page_lookup(owner, store, query):
+    assert not store.search(query)
+
+
+@pytest.mark.parametrize("name", ["XY43申请表", "XY43检查表"])
+async def test_ordinary_filename_with_code_preserves_literal_lookup(store, owner, name):
+    path = "active/P2/data/" + name + ".docx"
+    add_listing(store, path)
+    assert [hit["path"] for hit in store.search(name)] == [path]
+
+
+async def test_related_lookup_resets_directory_candidate_filter(owner, store, monkeypatch):
+    session, _ = owner
+
+    def narrow_to_rejected_titles(db, hint, scopes):
+        db.create_function("in_question_scope", 1, lambda path: False)
+        return []
+
+    monkeypatch.setattr(store, "_related", narrow_to_rejected_titles)
+    monkeypatch.setattr("library.share_index.catalogue.directory_hint", lambda *args: object())
+    found = await call(session, "share_search", query="P2 的交付记录里，还有谁参加？")
+    assert [hit["relative_path"] for hit in found["hits"]] == [B]
+
+
+async def test_exact_body_hit_precedes_readable_partial_match(owner, store, monkeypatch):
+    session, _ = owner
+    pdf = "active/P2/data/金额.pdf"
+    add_listing(store, pdf)
+    with store._transaction() as db:
+        db.execute(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            (pdf, B),
+        )
+        db.execute(
+            "INSERT INTO body_content(digest,parser,suffix,text) "
+            "SELECT digest,parser,'.pdf','交付记录' FROM body_job WHERE path=?",
+            (pdf,),
+        )
+
+    def lookup(q):
+        if "::" in q:
+            return [dict(path=pdf, excerpt="正文匹配")]
+        return [dict(path=B, excerpt="相关词命中")]
+
+    monkeypatch.setattr(store, "search", lookup)
+    result = await call(session, "share_search", query="查一下 P2 三次交付记录的金额分别是多少？")
+    assert [row["relative_path"] for row in result["hits"]] == [pdf, B]
+
+
+async def test_fact_uses_remaining_budget_after_filtered_or_location_only_hits(owner, store):
+    session, queries = owner
+    question = "P2 交付记录的签收日期是哪天？"
+    with store._transaction() as db:
+        db.execute("UPDATE body_content SET text=text || ? WHERE digest='same'", ("\n" + question,))
+        db.execute("UPDATE body_job SET status='pending' WHERE path=?", (B,))
+    # A is outside P2, B is not current. No old transcript may survive the retry.
+    assert not (await call(session, "share_search", query=question))["hits"]
+    assert queries == [question, "P2::签收日期", "P2::交付记录"]
+    with store._transaction() as db:
+        db.execute("UPDATE body_job SET status='ready' WHERE path=?", (B,))
+        db.execute("UPDATE body_content SET text=? WHERE digest='same'", (TEXT,))
+    queries.clear()
+    location = "active/P2/data/签收日期.pdf"
+    add_listing(store, location)
+    result = await call(session, "share_search", query=question)
+    assert result["hits"][0]["relative_path"] == B
+    assert result["hits"][0]["readable"]
+
+
+async def test_fact_keeps_first_location_and_uses_second_readable_anchor(owner, store, monkeypatch):
+    session, queries = owner
+    folder = "active/P2/data/美国 IND"
+    location, record = f"{folder}/签收日期.pdf", f"{folder}/交付记录.docx"
+    add_listing(store, location, record)
+    with store._transaction() as db:
+        db.execute(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            (record, B),
+        )
+
+    def lookup(q):
+        if q.endswith("《签收日期》"):
+            return [dict(path=location, excerpt="1 B")]
+        if q.endswith("《交付记录》"):
+            return [dict(path=record, excerpt="正文匹配")]
+        return [dict(path=A, excerpt="正文匹配")]
+
+    monkeypatch.setattr(store, "search", lookup)
+    result = await call(session, "share_search", query="P2 美国 IND 交付记录的签收日期是哪天？")
+    assert len(queries) == 3
+    assert [x["relative_path"] for x in result["hits"]] == [record, location]
+    assert result["hits"][0]["readable"] and result["hits"][1]["path_only"]
+
+
+async def test_stage_prefix_collisions_do_not_displace_explicit_phrase(owner, store):
+    session, queries = owner
+    target = "active/P2/data/美国 IND/验收.docx"
+    wrong = [f"active/P2/data/中国 NDA/交付{i:02}.docx" for i in range(25)]
+    add_listing(store, *wrong, target)
+    with store._transaction() as db:
+        db.execute(
+            "INSERT INTO items SELECT published,?,1,0,'1' FROM binding", (target.rsplit("/", 1)[0],)
+        )
+        db.executemany(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            [(p, B) for p in [*wrong, target]],
+        )
+    result = await call(
+        session, "share_search", query="P2 美国 IND 签收日期是哪天？", terms=["交付记录"]
+    )
+    assert [h["relative_path"] for h in result["hits"]] == [target]
+    assert len(queries) <= 3 and result["hits"][0]["readable"]
+    assert not (await call(session, "share_search", query="P2 美国 IND", terms=["验收.docx"]))[
+        "hits"
+    ]
+
+
+async def test_notice_location_stays_ahead_of_readable_reply(owner, store):
+    session, _ = owner
+    notice = "active/P2/data/资料补交通知书.pdf"
+    reply = "active/P2/data/资料补交通知书回复.docx"
+    add_listing(store, notice, reply)
+    with store._transaction() as db:
+        db.execute(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            (reply, B),
+        )
+    result = await call(session, "share_search", query="找一下 P2 资料补交通知书")
+    assert [h["relative_path"] for h in result["hits"]] == [notice, reply]
+
+
+async def test_project_directory_reuses_only_current_locations(owner, store):
+    session, queries = owner
+    add_listing(store, "active/P20/data/summary.docx", "active/Other/data/P2.txt")
+    result = await call(session, "share_search", query="P2 的项目资料放在哪个目录？")
+    assert queries == ["P2 的项目资料放在哪个目录？", "P2"]
+    (hit,) = result["hits"]
+    assert hit["relative_path"] == B and hit["path_only"] and not hit["readable"]
+    assert not session.candidates
+    assert await call(session, "share_read", ids=[hit["id"]]) == {"error": "unavailable_candidate"}
+    assert not (await call(session, "share_search", query="P2 签收协议放在哪个目录？"))["hits"]
+    assert len(queries) == 3
+
+
+async def test_published_reader_and_exact_content_revision_are_both_required(
+    owner, store, monkeypatch
+):
+    session, _ = owner
+    with store._transaction() as db:
+        current = db.execute("SELECT parser FROM body_job WHERE path=?", (A,)).fetchone()[0]
+        db.execute("UPDATE body_job SET parser=? WHERE path=?", (current + 1, B))
+    monkeypatch.setattr("tools.share_agent.PUBLISHED_READERS", (current, current + 1))
+    assert (await call(session, "share_search", query="one.docx"))["hits"][0]["readable"]
+    assert (await call(session, "share_search", query="two.docx"))["hits"][0]["path_only"]
+    with store._transaction() as db:
+        db.execute(
+            "INSERT INTO body_content(digest,parser,suffix,text) VALUES('same',?,'.docx',?)",
+            (current + 1, "新版文字"),
+        )
+    hit = (await call(session, "share_search", query="two.docx"))["hits"][0]
+    assert (await call(session, "share_read", ids=[hit["id"]]))["passages"][0]["text"] == "新版文字"
+    monkeypatch.setattr("tools.share_agent.PUBLISHED_READERS", (current + 1,))
+    assert (await call(session, "share_search", query="one.docx"))["hits"][0]["path_only"]
+
+
+async def test_fact_selection_prioritizes_distinct_openable_sources(owner, store, monkeypatch):
+    session, _ = owner
+    paths = [f"active/P2/data/{i}.docx" for i in range(6)]
+    add_listing(store, *paths)
+    with store._transaction() as db:
+        for path, digest in zip(
+            paths, ["denied", "first", "first", "second", "third", "last"], strict=True
+        ):
+            db.execute(
+                "INSERT OR IGNORE INTO body_content(digest,parser,suffix,text) "
+                "SELECT ?,parser,'.docx',? FROM body_job WHERE path=?",
+                (digest, TEXT + digest, A),
+            )
+            db.execute(
+                "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+                "SELECT ?,1234,'1700000000000000123',parser,'ready',? FROM body_job WHERE path=?",
+                (path, digest, A),
+            )
+    session.allow_docx = lambda path, digest: digest != "denied"
+    monkeypatch.setattr(
+        store, "search", lambda q: [dict(path=p, excerpt="正文匹配") for p in paths]
+    )
+    fact = await call(session, "share_search", query="P2 交付记录的金额是多少？")
+    order = [h["relative_path"] for h in fact["hits"]]
+    assert order[:3] == [paths[1], paths[3], paths[4]]
+    assert sorted(order) == paths
+    listing = await call(session, "share_search", query="帮我找 P2 交付记录")
+    assert [h["relative_path"] for h in listing["hits"]] == paths
+
+
+async def test_independent_term_ranks_fuse_without_counting_repeated_rows(
+    owner, store, monkeypatch
+):
+    session, queries = owner
+    hits = {p: {"path": p, "excerpt": "正文匹配"} for p in (A, B)}
+    first = [hits[A], hits[A], hits[B]]
+    second = [hits[B]]
+    monkeypatch.setattr(store, "search", lambda q: first if q.endswith("交付记录") else second)
+    result = await call(
+        session, "share_search", query=QUESTION, terms=["交付记录", " 交付记录", "签收日期"]
+    )
+    assert [h["relative_path"] for h in result["hits"]] == [B, A]
+    assert queries == ["::交付记录", "::签收日期"]
+
+
+async def test_scope_verified_before_automatic_body_search_and_on_return(owner, store, monkeypatch):
+    session, queries = owner
+    current = "active/P2 美国 IND/data/交付记录.docx"
+    conflict = "active/P2 美国 NDA/data/交付记录.docx"
+    add_listing(store, current, conflict)
+    question = "查一下 P2 美国 IND 三次交付记录的金额是多少？"
+    monkeypatch.setattr(
+        store,
+        "search",
+        lambda q: (
+            [] if q == question else [dict(path=p, excerpt="1 B") for p in [conflict, current]]
+        ),
+    )
+    result = await call(session, "share_search", query=question)
+    assert queries == [question, "查一下 P2 美国 IND 《交付记录》"]
+    assert [h["relative_path"] for h in result["hits"]] == [current]
+    assert result["hits"][0]["path_only"]
+
+
 async def test_owner_policy_and_ids_are_conversation_local(owner, store):
     session, _ = owner
     ids = await search(session)
@@ -177,9 +467,136 @@ async def test_owner_policy_and_ids_are_conversation_local(owner, store):
         )
         hits = results["hits"]
         assert len(hits) == 2 and {hit["readable"] for hit in hits} == {False, True}
-        assert "active/" not in str(results) and "甲 |" not in str(results)
+        assert {hit["relative_path"] for hit in hits} == {A, B}
+        assert all(hit["title"] == hit["relative_path"].split("/")[-1] for hit in hits)
+        assert all(not hit["path_only"] for hit in hits)
+        assert "甲 |" not in str(results) and str(store.path) not in str(results)
         assert "error" in await call(other, "share_read", ids=[hit["id"] for hit in hits])
     assert not other.candidates and not other.evidence
+
+
+def add_listing(store, *paths):
+    with store._transaction() as db:
+        db.executemany(
+            "INSERT INTO items SELECT published,?,0,1234,'1700000000000000123' FROM binding",
+            [(path,) for path in paths],
+        )
+
+
+async def test_owner_search_keeps_only_published_locations_and_fences_reads(owner, store):
+    session, _ = owner
+    outside = "archive/P2/not-indexed/移交清册.xlsx"
+    pending = "active/P2/data/移交清册.docx"
+    add_listing(store, outside, pending, "archive/P20/移交清册.xlsx")
+    with store._transaction() as db:
+        db.execute("INSERT INTO items VALUES('old','archive/P2/移交清册旧版.pdf',0,42,'1')")
+        db.execute("INSERT INTO items SELECT published,'archive/P2',1,0,'1' FROM binding")
+        db.execute("INSERT INTO items SELECT published,'archive/P20',1,0,'1' FROM binding")
+        db.execute(
+            "INSERT INTO body_job(path,size,modified,parser,status) "
+            "SELECT ?,1234,'1700000000000000123',parser,'pending' FROM body_job LIMIT 1",
+            (pending,),
+        )
+    result = await call(session, "share_search", query="P2 的移交清册在哪？")
+    assert {h["relative_path"] for h in result["hits"]} == {outside, pending}
+    for hit in result["hits"]:
+        assert hit["path_only"] and not hit["readable"] and not hit.get("page_readable")
+        assert hit["size_bytes"] == 1234 and hit["modified_ns"] == "1700000000000000123"
+        assert hit["hint"] == "1,234 B" and "evidence_id" not in hit
+        assert await call(session, "share_read", ids=[hit["id"]]) == {
+            "error": "unavailable_candidate"
+        }
+        assert await session.verify([(hit["id"], hit["title"])]) is None
+    assert not session.evidence
+    assert not (await call(session, "share_search", query=QUESTION, terms=["移交清册"]))["hits"]
+    with store._transaction() as db:
+        db.execute("DELETE FROM items WHERE path=?", (outside,))
+    hits = (await call(session, "share_search", query="P2 的移交清册在哪？"))["hits"]
+    assert [hit["relative_path"] for hit in hits] == [pending]
+
+
+async def test_fusion_protects_first_three_ready_hits_and_fills_remaining_slots(owner, store):
+    session, _ = owner
+    ready = [f"active/P2/data/索引校核-{i}.docx" for i in range(6)]
+    locations = [f"Z/索引校核-{i}.jpg" for i in range(3)]
+    add_listing(store, *ready, *locations)
+    with store._transaction() as db:
+        db.executemany(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            [(path, A) for path in ready],
+        )
+    hits = (await call(session, "share_search", query="索引校核"))["hits"]
+    expected = ready[:3] + locations[:2] + ready[3:] + locations[2:]
+    assert [hit["relative_path"] for hit in hits] == expected
+    assert [hit["path_only"] for hit in hits[:5]] == [False, False, False, True, True]
+    assert await call(session, "share_read", ids=[hits[0]["id"], hits[3]["id"]]) == {
+        "error": "unavailable_candidate"
+    }
+    assert not session.evidence
+    assert (await call(session, "share_read", ids=[hits[0]["id"]]))["passages"]
+
+
+async def test_busy_search_discards_candidates_and_recovers_after_unlock(owner, store):
+    session, _ = owner
+    ids = await search(session)
+    session.db.execute("PRAGMA busy_timeout=5")
+    with store._transaction() as db:
+        db.execute("BEGIN EXCLUSIVE")
+        assert await call(session, "share_search", query=QUESTION) == {"error": "busy"}
+    assert await call(session, "share_read", ids=ids) == {"error": "unavailable_candidate"}
+    assert await search(session)
+
+
+@pytest.mark.parametrize("state", ["blocked", "paused", "revoked"])
+async def test_location_search_respects_active_owner_grant(owner, store, state):
+    session, _ = owner
+    target = "archive/保管目录/移交清册.pdf"
+    add_listing(store, target)
+    assert (await call(session, "share_search", query="移交清册"))["hits"]
+    if state == "blocked":
+        store.reserve_grant()
+    else:
+        store.pause_grant(revoke=state == "revoked")
+    result = await call(session, "share_search", query="移交清册")
+    assert result == {"error": "grant_unavailable"}
+    assert await call(session, "share_search", query="没有的材料") == result
+
+
+async def test_full_listing_and_scope_change(owner, store):
+    session, _ = owner
+    paths = [f"archive/档案-{i:02}.pdf" for i in range(26)]
+    add_listing(store, *paths)
+    result = await call(session, "share_search", query="档案")
+    assert result["window_full"]
+    assert [hit["relative_path"] for hit in result["hits"]] == paths[:25]
+    assert all(hit["path_only"] for hit in result["hits"]) and not session.candidates
+    with _session(session.client, store.path, "wrong-source", PLAN, lambda *_: True) as other:
+        assert await call(other, "share_search", query="档案") == {"error": "unavailable"}
+
+
+async def test_only_current_metadata_survives_stale_body_and_forged_hint(owner, store, monkeypatch):
+    session, _ = owner
+    old = (await search(session))[0]
+    with store._transaction() as db:
+        db.execute("UPDATE items SET modified='3',size=987 WHERE path=?", (A,))
+    monkeypatch.setattr(
+        store,
+        "search",
+        lambda q: [
+            {"path": A, "excerpt": "正文匹配 · 第 88 页 · 私有正文"},
+            {"path": A, "excerpt": "duplicate"},
+            {"path": "active/P/data", "excerpt": "folder"},
+            {"path": "outside/never-published", "excerpt": "fake"},
+            {"path": "../other", "excerpt": "bad"},
+        ],
+    )
+    (hit,) = (await call(session, "share_search", query="one.docx"))["hits"]
+    assert hit["relative_path"] == A and hit["hint"] == "987 B" and hit["path_only"]
+    assert not session.candidates
+    assert "error" in await call(session, "share_read", ids=[old])
+    assert "error" in await call(session, "share_read", ids=[hit["id"]])
+    assert not (await call(session, "share_search", query=QUESTION, terms=["交付记录"]))["hits"]
 
 
 @pytest.mark.parametrize(

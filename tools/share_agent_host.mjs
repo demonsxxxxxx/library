@@ -7,6 +7,7 @@ const read = 'mcp__library__share_read'
 const readPage = 'mcp__library__share_read_page'
 
 const publicErrors = new Set([
+  'busy', 'grant_unavailable',
   'invalid_query', 'invalid_terms', 'ambiguous_scope', 'invalid_read',
   'invalid_page', 'page_unavailable', 'unavailable_candidate', 'source_changed', 'unknown_tool',
 ])
@@ -54,7 +55,7 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
 
   function failed(code) {
     evidence.clear()
-    if (code === 'source_changed') pageCandidates.clear()
+    if (['source_changed', 'grant_unavailable', 'busy'].includes(code)) pageCandidates.clear()
     return { error: publicErrors.has(code) ? code : 'unavailable' }
   }
 

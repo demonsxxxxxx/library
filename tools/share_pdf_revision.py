@@ -128,14 +128,8 @@ async def apply_one(service, rowid: int, revision_id: UUID, data: dict, *, retry
         async with service.connector.connect(grant.account, grant.open(envelope)) as session:
             if not isinstance(session, CatalogueSession):
                 raise ConnectorError("interrupted")
-            with store._transaction() as db:
-                if not db.execute(
-                    """UPDATE saved_grant SET state='active',due=?
-                       WHERE state='blocked' AND envelope=? AND EXISTS
-                       (SELECT 1 FROM state WHERE source=? AND phase='succeeded')""",
-                    (due, envelope, store.source),
-                ).rowcount:
-                    raise ConnectorError("interrupted")
+            if not await service.resume_verified_grant(envelope, due):
+                raise ConnectorError("interrupted")
             # collect re-reads through the broker, checks metadata, calculates the
             # actual content key and waits for the release receipt before returning.
             result = await queue.collect(
