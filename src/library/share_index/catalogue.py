@@ -78,10 +78,10 @@ class CatalogueStore(IndexStore, InventoryLedger):
             related = related_terms(query, scope) if self.bodies else ()
             if request is None and not hint and not related:
                 return self._search_terms(db, (query,))
-            if request and not request.terms and (scope.codes or scope.stages):
+            if request and not request.terms and (scope.codes or scope.stages or scope.regions):
                 return []
             scopes = []
-            if scope.codes or scope.stages:
+            if scope.codes or scope.stages or (request and scope.regions):
                 # A different project's notes may quote the whole question.
                 # Confirm explicit scope before either retrieval channel runs.
                 rows = db.execute(

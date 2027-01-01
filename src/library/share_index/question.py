@@ -60,7 +60,7 @@ class QuestionScope:
     def directories(self, directories: Iterable[str]) -> list[str]:
         """Choose the first confirmed directory on each authorized branch."""
         if (
-            not (self.codes or self.stages)
+            not (self.codes or self.stages or self.regions)
             or max(len(self.codes), len(self.regions), len(self.stages)) > 1
         ):
             return []
@@ -154,8 +154,8 @@ def _page_terms(text: str) -> tuple[str, str] | None:
 
 
 def _without_scope(query: str, normalized: str, scope: QuestionScope) -> str:
-    text = (normalized if scope.codes or scope.stages else query).strip().rstrip("?？。!！")
-    if scope.codes or scope.stages:
+    text = (normalized if scope.codes or scope.stages or scope.regions else query).strip().rstrip("?？。!！")
+    if scope.codes or scope.stages or scope.regions:
         text = _CODE.sub(lambda m: " " if m[0].upper() in scope.codes else m[0], text)
         if scope.stages:
             text = re.sub(_STAGE.pattern + r"\s*(?:阶段)?", "", text, flags=_STAGE.flags)
@@ -299,3 +299,22 @@ def related_terms(query: str, scope: QuestionScope) -> tuple[str, ...]:
             if not _GENERIC.fullmatch(token):
                 terms[token] = None
     return tuple(terms)[:24]
+
+
+def allows_semantic_rewrite(query: str) -> bool:
+    """Only expand natural questions; literal and navigation semantics are exact."""
+    text = unicodedata.normalize("NFKC", query).strip()
+    scope = QuestionScope.parse(query)
+    request = parse_question(query)
+    if (
+        _QUOTED.search(text)
+        or any(marker in text for marker in ("/", "\\", "::"))
+        or re.search(r"\.(?:pdf|docx?|xlsx?|pptx?|txt)\b", text, re.I)
+        or _page_terms(text.rstrip("?!？。！"))
+        or project_folder_query(query, scope)
+    ):
+        return False
+    return bool(
+        (request and request.terms)
+        or re.search(r"[?？]|哪|什么|多少|几|谁|能否|怎么|[吗呢]$|帮我|请问|核对|确认", text)
+    )

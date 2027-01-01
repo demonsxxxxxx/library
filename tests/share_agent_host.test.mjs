@@ -285,3 +285,14 @@ test('closing after the raw response also prevents evidence registration and ima
   await assert.rejects(pending, /closed/)
   assert.equal(await host.verify([pageCitation]), null)
 })
+
+test('passes the original question and bounded rewrite plan through the existing private tool', async () => {
+  const { host, calls } = fixture()
+  const args = { query: '打回来了多久再交？', rewrite_terms: ['材料补正期限', '重新提交时限'] }
+  const result = await host.invoke(request(search, args))
+  assert.ok(result.hits.length)
+  assert.deepEqual(JSON.parse(calls[0].arguments), args)
+  assert.equal(calls.length, 1)
+  assert.equal(await host.verify([quote]), null)
+  host.close()
+})

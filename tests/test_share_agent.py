@@ -87,6 +87,7 @@ async def test_exclusive_tools_over_stdio(owner):
     messages = [
         {"jsonrpc": "2.0", "id": 0, "method": "tools/list"},
         request("share_search", query=QUESTION, terms=["交付记录"]),
+        {**request("share_search", query=QUESTION, rewrite_terms=["交付记录"]), "id": 2},
     ]
     stdin = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
     stdout = io.StringIO()
@@ -94,6 +95,9 @@ async def test_exclusive_tools_over_stdio(owner):
     replies = {r["id"]: r["result"] for r in map(json.loads, stdout.getvalue().splitlines())}
     assert {tool["name"] for tool in replies[0]["tools"]} == {"share_search", "share_read"}
     assert len(json.loads(replies[1]["content"][0]["text"])["hits"]) == 2
+    tool = next(t for t in replies[0]["tools"] if t["name"] == "share_search")
+    assert tool["inputSchema"]["properties"]["rewrite_terms"]["maxItems"] == 2
+    assert len(json.loads(replies[2]["content"][0]["text"])["hits"]) == 2
     assert await call(session, "read_files", ids=[A]) == {"error": "unknown_tool"}
 
 
@@ -680,3 +684,86 @@ async def test_unexpected_errors_omit_private_details(owner, monkeypatch):
 
     monkeypatch.setattr(session.client, "post", failed)
     assert await call(session, "share_search", query=QUESTION) == {"error": "unavailable"}
+
+
+async def test_first_turn_rewrite_retains_original_and_evidence(owner, store):
+    session, queries = owner
+    question = "这次被打回来了，多久要再交？"
+    with store._transaction() as db:
+        db.execute("DELETE FROM body_content")
+        db.execute("INSERT INTO body_content(digest,parser,suffix,text) SELECT digest,parser,'.docx',? FROM body_job LIMIT 1",
+                   ("材料补正期限为十五个工作日。",))
+    assert not (await call(session, "share_search", query=question))["hits"]
+    queries.clear()
+    result = await call(session, "share_search", query=question,
+                        rewrite_terms=["材料补正期限", "重新提交时限"])
+    assert len(queries) == 3 and queries[0] == question
+    assert {h["relative_path"] for h in result["hits"]} == {A, B}
+    hit = result["hits"][0]
+    assert hit["rewrite_only"] and hit["readable"] and not session.evidence
+    assert await session.verify([(hit["id"], "材料补正期限为十五个工作日。")]) is None
+    read = await call(session, "share_read", ids=[hit["id"]], term="材料补正期限")
+    evidence = read["passages"][0]["evidence_id"]
+    assert await session.verify([(evidence, "材料补正期限为十五个工作日。")])
+    store.pause_grant(revoke=True)
+    assert await session.verify([(evidence, "材料补正期限为十五个工作日。")]) is None
+
+
+async def test_rewrite_keeps_original_match_and_deduplicates(owner, store):
+    session, queries = owner
+    question = "交付记录有哪些？"
+    result = await call(session, "share_search", query=question,
+                        rewrite_terms=["交付记录", " 交付记录"])
+    assert len(queries) == 2 and queries[0] == question
+    assert result["hits"] and all(not h["rewrite_only"] for h in result["hits"])
+    for kwargs in ({"rewrite_terms": ["两字"]},
+                   {"rewrite_terms": ["交付记录", "签收日期", "费用金额"]},
+                   {"rewrite_terms": ["交付记录"], "terms": ["交付记录"]},
+                   {"rewrite_terms": ["交付记录》《其他文件"]}):
+        assert await call(session, "share_search", query=question, **kwargs) == {"error": "invalid_terms"}
+    assert len(queries) == 2
+
+
+async def test_rewrites_do_not_change_exact_or_directory_query(owner):
+    session, queries = owner
+    for query in ("《先审批再上传》", "one.docx", "P2 的资料放在哪个目录？",
+                  "《交付记录》哪一页提到日期？"):
+        baseline = await call(session, "share_search", query=query)
+        queries.clear()
+        rewritten = await call(session, "share_search", query=query,
+                               rewrite_terms=["先上传再审批"])
+        assert [h["relative_path"] for h in rewritten["hits"]] == [h["relative_path"] for h in baseline["hits"]]
+        assert all("rewrite_only" not in h for h in rewritten["hits"])
+        assert all("先上传再审批" not in q for q in queries)
+
+
+async def test_rewrite_applies_region_before_limit(owner, store):
+    session, queries = owner
+    # Same text in 25 other-market files, and one valid region-only target.
+    target = "active/P2/data/美国/验收.docx"
+    wrong = [f"active/P2/data/中国/验收{i:02}.docx" for i in range(25)]
+    add_listing(store, *wrong, target)
+    with store._transaction() as db:
+        db.executemany("INSERT INTO items SELECT published,?,1,0,'1' FROM binding",
+                       [(target.rsplit("/", 1)[0],), (wrong[0].rsplit("/", 1)[0],)])
+        db.execute("DELETE FROM body_content")
+        db.execute("INSERT INTO body_content(digest,parser,suffix,text) SELECT digest,parser,'.docx',? FROM body_job LIMIT 1",
+                   ("材料补正期限为十日。",))
+        db.executemany(
+            "INSERT INTO body_job(path,size,modified,parser,status,digest) "
+            "SELECT ?,1234,'1700000000000000123',parser,'ready',digest FROM body_job WHERE path=?",
+            [(p, B) for p in [*wrong, target]],
+        )
+    assert len(store.search("::材料补正期限")) == 25
+    assert target not in {h["path"] for h in store.search("::材料补正期限")}
+    query = "美国这次打回来了，多久要再交？"
+    result = await call(session, "share_search", query=query,
+                        rewrite_terms=["材料补正期限", "重新提交时限"])
+    assert queries[0] == query and len(queries) == 3
+    assert [h["relative_path"] for h in result["hits"]] == [target]
+    assert result["hits"][0]["readable"]
+    queries.clear()
+    result = await call(session, "share_search", query=query,
+                        rewrite_terms=["中国材料补正期限", "P9重新提交时限"])
+    assert all(not h["relative_path"].startswith("active/P2/data/中国") for h in result["hits"])
+    assert not any("P9" in q or "中国" in q for q in queries)

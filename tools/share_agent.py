@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from library.share_index.navigation import notice_reply
 from library.share_index.question import (
     RELATED_HINT,
     QuestionScope,
+    allows_semantic_rewrite,
     fact_terms,
     parse_question,
     project_folder_query,
@@ -42,7 +44,11 @@ def _tools(pages=False):
         {
             "name": "share_search",
             "description": (
-                "提交完整原问。明确的事实问题查空时会自动补搜。缺证时保留原问，terms 填 1–3 个至少三字的正文短语。"
+                "提交完整原问（仅用已确认的上下文补全指代）。自然语言事实题先理解对象、动作和所求字段，"
+                "在首次调用中用 rewrite_terms 给出至多两个可能出现在正式文件中的不同检索短语（至少三字）；"
+                "例如‘被打回后多久要再交’可尝试‘材料补正期限’和‘重新提交时限’。不要推断项目、地区、阶段、"
+                "版本、时间、数值或结论，不要放宽限制。原问和改写一起查，rewrite_only 为真表示仅改写命中，仍是候选。"
+                "明确引号、文件名、原页和目录请求不改写。缺证时保留原问，terms 填 1–3 个至少三字的正文短语。"
                 "window_full 表示候选可能截断，请用更具体的词补搜。readable 为真时可回读文字。"
                 "相关词命中仅表示部分重合。回读后核对主体、版本、单位及例外，缺证时补查或说明缺口。"
                 "relative_path 为相对路径。查目录时用命中文件的父目录定位。path_only 为真时仅供定位，禁止据此回答内容或引用。"
@@ -53,6 +59,13 @@ def _tools(pages=False):
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "rewrite_terms": {
+                        "type": "array",
+                        "description": "自然语言问题的正式业务短语，原问保持不变；不适用于精确查找。",
+                        "minItems": 1,
+                        "maxItems": 2,
+                        "items": {"type": "string", "minLength": 3, "maxLength": 80},
+                    },
                     "terms": {
                         "type": "array",
                         "minItems": 1,
@@ -425,7 +438,7 @@ class _Session:
 
     async def _search(self, args):
         query = args.get("query")
-        if set(args) - {"query", "terms"} or not _phrase(query, maximum=160):
+        if set(args) - {"query", "terms", "rewrite_terms"} or not _phrase(query, maximum=160):
             return {"error": "invalid_query"}
         scope = QuestionScope.parse(query)
         if max(len(scope.codes), len(scope.stages), len(scope.regions)) > 1:
@@ -433,6 +446,39 @@ class _Session:
         anchors = fact_terms(query)
         prefix = scope.codes[0] if scope.codes else ""
         queries = [query]
+        rewrites = []
+        if "rewrite_terms" in args:
+            proposed = args["rewrite_terms"]
+            if (
+                "terms" in args
+                or not isinstance(proposed, list)
+                or not 1 <= len(proposed) <= 2
+                or not all(_phrase(term, 3) for term in proposed)
+            ):
+                return {"error": "invalid_terms"}
+            if allows_semantic_rewrite(query):
+                seen = {unicodedata.normalize("NFKC", query).casefold().strip()}
+                for term in proposed:
+                    term = term.strip()
+                    key = unicodedata.normalize("NFKC", term).casefold()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    # The model cannot introduce constraints or query syntax.
+                    # Quoting makes the phrase literal, not an instruction.
+                    proposed_scope = QuestionScope.parse(term)
+                    if any(mark in term for mark in ('《', '》', '“', '”', '「', '」', '‘', '’', '"', "'")):
+                        return {"error": "invalid_terms"}
+                    if (
+                        not set(proposed_scope.codes) <= set(scope.codes)
+                        or not proposed_scope.regions <= scope.regions
+                        or not proposed_scope.stages <= scope.stages
+                    ):
+                        continue
+                    phrase = self._scoped_phrase(scope, term)
+                    parsed = parse_question(phrase)
+                    if len(phrase) <= 160 and parsed and parsed.terms == (term,) and parsed.scope == scope:
+                        rewrites.append(phrase)
         if "terms" in args:
             terms = args["terms"]
             if (
@@ -455,7 +501,7 @@ class _Session:
         full = False
         # Reserve room for every explicit phrase and spend only spare calls
         # on a truncated window. Never hold a read transaction across HTTP.
-        budget = 3 - len(queries)
+        budget = 3 - len(queries) - len(rewrites)
         for phrase in queries:
             group, clipped = await self._window(phrase, scope, body_only=explicit)
             full |= clipped
@@ -467,6 +513,13 @@ class _Session:
         suggestions = []
         if groups[0] and groups[0][0]["excerpt"] == RELATED_HINT:
             suggestions, groups[0] = groups[0], []
+        original_paths = {hit["path"] for hit in [*groups[0], *suggestions]}
+        rewrite_paths = set()
+        for phrase in rewrites:
+            group, clipped = await self._window(phrase, scope)
+            full |= clipped
+            rewrite_paths.update(hit["path"] for hit in group)
+            groups.append(group)
         if folder and not groups[0]:
             group, clipped = await self._window(prefix, scope)
             groups.append(group)
@@ -510,6 +563,8 @@ class _Session:
                 "hint": hit["excerpt"] if body else f"{candidate.size:,} B",
                 "readable": bool(body and body.readable),
             }
+            if rewrites:
+                result["rewrite_only"] = path in rewrite_paths and path not in original_paths
             if self.pages:
                 result["page_readable"] = bool(body and body.page_readable)
             if body:
@@ -517,7 +572,7 @@ class _Session:
                 ready.append(result)
             else:
                 locations.append(result)
-        if anchors:
+        if anchors or rewrites:
             ready = _evidence_first(ready, pending)
         if suggestions and confirmed:
             ready.sort(key=lambda hit: hit["hint"] == RELATED_HINT)

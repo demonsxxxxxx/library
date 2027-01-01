@@ -58,6 +58,7 @@ Library 服务于当前账号获准访问的文档。部门公盘是首个试点
 | 2027-01-01 | [P42 私有所有者会话](SEARCH_PHASE_42.zh-CN.md) | 独立 stdio 会话复用 MCP 分发和私有索引，默认仅定位，由受信宿主明确选择是否允许已授权原生 Word 回读。 |
 | 2027-01-01 | [P43 工具启动与事实问句](SEARCH_PHASE_43.zh-CN.md) | 上传库依赖改为按调用点加载。支持按动作查日期和列举式字段补查。 |
 | 2027-01-01 | [P44 发布一致性与同步复核](SEARCH_PHASE_44.zh-CN.md) | 核对所有者镜像与桌面工具文件，验证同步期间的候选失效和重新检索。 |
+| 2027-01-01 | [P45 自然语言检索理解](SEARCH_PHASE_45.zh-CN.md) | 私有 Harness 通过工具参数提供正式业务短语，原问与改写共同召回。真实模型效果待验。 |
 
 ## 离线加工
 
@@ -145,9 +146,9 @@ sequenceDiagram
     User->>Harness: 业务原问与可用上文
     Harness->>Model: 问题和工具说明
     loop 在工具预算内按证据补查
-        Model-->>Harness: 选择检索词或需要回读的候选
+        Model-->>Harness: 理解原问，给出至多两条正式检索短语或选读候选
         Harness->>Harness: 检查工具范围，回读前逐项核对本会话候选 ID
-        Harness->>Tools: 执行通过检查的搜索或批量回读
+        Harness->>Tools: 原问 + 可选 rewrite_terms，或批量回读
         Tools->>Source: 核验当前权限、来源与修订
         Source-->>Tools: 命中线索、原文位置或覆盖缺口
         opt 所有者调用 share_search
@@ -156,6 +157,7 @@ sequenceDiagram
                 Source-->>Tools: 候选或空结果
             end
             Tools->>Tools: 复核来源、当前授权、清单和已发布的正文修订
+            Tools->>Tools: P45 改写短语沿用原问范围，原问与改写共用三次请求预算
             Tools->>Tools: P36 候选工具融合短语排名，事实题优先三份可读且内容不同的原件
             Tools->>Tools: 前五优先三条正文已就绪候选和两条仅路径线索，空位互补
             Tools->>Tools: 明确查找通知时复核回复件排序
