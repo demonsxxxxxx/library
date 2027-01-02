@@ -76,12 +76,12 @@ class CatalogueStore(IndexStore, InventoryLedger):
             scope = request.scope if request else QuestionScope.parse(query)
             hint = directory_hint(query, scope) if request is None else None
             related = related_terms(query, scope) if self.bodies else ()
-            if request is None and not hint and not related:
+            if request is None and not hint and not related and not scope.formats:
                 return self._search_terms(db, (query,))
-            if request and not request.terms and (scope.codes or scope.stages or scope.regions):
+            if scope.ambiguous or (request and not request.terms and (scope.codes or scope.stages or scope.regions or scope.formats)):
                 return []
             scopes = []
-            if scope.codes or scope.stages or (request and scope.regions):
+            if scope.codes or scope.stages or scope.regions:
                 # A different project's notes may quote the whole question.
                 # Confirm explicit scope before either retrieval channel runs.
                 rows = db.execute(
@@ -100,10 +100,13 @@ class CatalogueStore(IndexStore, InventoryLedger):
                     parent = directory
                     while parent:
                         if parent in roots:
-                            return parent == directory or scope.matches(directory)
+                            return scope.matches_path(path)
                         parent = parent.rpartition('/')[0]
                     return False
 
+                db.create_function("in_question_scope", 1, in_scope)
+            elif scope.formats:
+                in_scope = scope.matches_path
                 db.create_function("in_question_scope", 1, in_scope)
             else:
                 hits = self._search_terms(db, (query,))
@@ -112,30 +115,33 @@ class CatalogueStore(IndexStore, InventoryLedger):
             if request:
                 hits = self._search_terms(
                     db, request.terms, tuple(scopes), question=query,
-                    page_title=request.title if request.page else None,
+                    page_title=request.title if request.page else None, scoped=bool(scope.formats),
                 )
                 if not hits and request.fallback:
-                    hits = self._search_terms(db, request.fallback, tuple(scopes), question=query)
+                    hits = self._search_terms(db, request.fallback, tuple(scopes), question=query, scoped=bool(scope.formats))
                 if hits or request.page:
                     return hits
                 hint = directory_hint(query, scope)
-            elif scopes:
-                hits = self._search_terms(db, (query,), tuple(scopes), question=query)
+            elif scopes or scope.formats:
+                hits = self._search_terms(db, (query,), tuple(scopes), question=query, scoped=bool(scope.formats))
                 if hits:
                     return hits
-            hits = self._related(db, hint, tuple(scopes)) if hint else []
+            hits = []
+            if hint:
+                if scope.formats and not scopes:
+                    hits = self._related(db, hint, (), scoped=True)
+                else:
+                    hits = self._related(db, hint, tuple(scopes))
             if hits or not related:
                 return hits
             # The same FTS query enforces publication, scope and grant before
             # LIMIT. Partial overlap only suggests documents to investigate.
             # Directory hints can temporarily narrow in_question_scope to
             # filename candidates. A new FTS search needs the whole scope.
-            if scopes:
+            if scopes or scope.formats:
                 db.create_function("in_question_scope", 1, in_scope)
-            elif scope.regions:
-                db.create_function("in_question_scope", 1, lambda path: scope.matches(path.rpartition("/")[0]))
             matches = self.bodies.match_ids(
-                db, related[0], scoped=bool(scopes or scope.regions), alternatives=related[1:],
+                db, related[0], scoped=bool(scopes or scope.regions or scope.formats), alternatives=related[1:],
             )
             selected = self._rank_related(db, query, matches)
             return self._hits(selected, {}, dict.fromkeys(selected, RELATED_HINT))
@@ -160,12 +166,12 @@ class CatalogueStore(IndexStore, InventoryLedger):
 
         return sorted(matches, key=coverage, reverse=True)
 
-    def _related(self, db, hint: DirectoryHint, scopes: tuple[str, ...]) -> list[dict]:
+    def _related(self, db, hint: DirectoryHint, scopes: tuple[str, ...], *, scoped: bool = False) -> list[dict]:
         """Return a small number of location hints from the same authorized snapshot."""
         directories = "json_each(?) s CROSS JOIN" if scopes else ""
         bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'" if scopes else ""
         # Run the cheap literal test before the Python ancestor conflict check.
-        allowed = "AND in_question_scope(i.path)" if scopes else ""
+        allowed = "AND in_question_scope(i.path)" if scopes or scoped else ""
         params = (json.dumps(scopes),) if scopes else ()
         rows = db.execute(
             f"""SELECT i.path,i.size FROM {directories} items i
@@ -179,7 +185,7 @@ class CatalogueStore(IndexStore, InventoryLedger):
             if match:
                 choices[path] = (*match, size)
         if not choices:
-            if self.bodies and scopes and not hint.examples:
+            if self.bodies and (scopes or scoped) and not hint.examples:
                 return self._opening_hits(db, hint)
             return []
         confirmed = {}
@@ -237,7 +243,7 @@ class CatalogueStore(IndexStore, InventoryLedger):
         return self._hits(list(selected), {}, locations)
 
     def _path_metadata(
-        self, db, query: str, scopes: tuple[str, ...], *, rank_titles: bool,
+        self, db, query: str, scopes: tuple[str, ...], *, rank_titles: bool, scoped: bool = False,
     ) -> dict[str, tuple[str, int]]:
         # SQLite lower() folds ASCII letters only. Skip per-path folding when
         # it cannot change whether the literal matches.
@@ -253,8 +259,9 @@ class CatalogueStore(IndexStore, InventoryLedger):
         if scopes:
             directories = "json_each(?) s CROSS JOIN"
             bounds = "AND i.path>=s.value||'/' AND i.path<s.value||'0'"
-            match += " AND in_question_scope(i.path)"
             params += (json.dumps(scopes),)
+        if scopes or scoped:
+            match += " AND in_question_scope(i.path)"
         # item_types covers generation, directory and path. Look up file
         # sizes only for the short list, even after SQLite runs ANALYZE.
         rows = db.execute(
@@ -313,7 +320,7 @@ class CatalogueStore(IndexStore, InventoryLedger):
 
     def _search_terms(
         self, db, terms: tuple[str, ...], scopes: tuple[str, ...] = (), *, question: str = "",
-        page_title: str | None = None,
+        page_title: str | None = None, scoped: bool = False,
     ) -> list[dict]:
         # Compile only matching names, before LIMIT. Literal lookup keeps its
         # historical path order, including exact paths and folder fragments.
@@ -324,13 +331,13 @@ class CatalogueStore(IndexStore, InventoryLedger):
                 return -1 if notice_reply(path, term) else title_rank(path, term)
 
             db.create_function("path_title_rank", 2, rank if rank_replies else title_rank, deterministic=True)
-        paths = [self._path_metadata(db, term, scopes, rank_titles=bool(question)) for term in terms]
+        paths = [self._path_metadata(db, term, scopes, rank_titles=bool(question), scoped=scoped) for term in terms]
         metadata = _interleave(paths)
         selected = list(metadata)[:_RESULT_LIMIT]
         locations = {}
         if self.bodies:
             bodies = [
-                self.bodies.match_ids(db, term, scoped=bool(scopes), prefer_title=page_title)
+                self.bodies.match_ids(db, term, scoped=bool(scopes or scoped), prefer_title=page_title)
                 for term in terms
             ]
             matches = _interleave(bodies)

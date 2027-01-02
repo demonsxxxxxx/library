@@ -32,9 +32,10 @@ function fixture({ callTool, pdfId = 'pdf1' } = {}) {
         ? { hits: [{ id: entry.id, title: '交付记录', readable: true }] }
         : { passages: [{ ...entry, evidence_id: 'e' + (calls.length - 1) }] }
       if (payload.hits) payload.hits.push({ id: pdfId, readable: false, page_readable: true })
+      const badRewrite = replies.rejectRewrite && Object.hasOwn(JSON.parse(call.arguments), 'rewrite_terms')
       const result = {
-        isError: replies.rejected,
-        content: [{ type: 'text', text: replies.raw ?? (replies.rejected ? 'private error' : JSON.stringify(payload)) }],
+        isError: replies.rejected || !!badRewrite,
+        content: [{ type: 'text', text: badRewrite ? JSON.stringify({ error: 'invalid_terms' }) : replies.raw ?? (replies.rejected ? 'private error' : JSON.stringify(payload)) }],
         meta: { secret: 'private meta' },
       }
       return { results: [{ callId: call.id, result }] }
@@ -295,4 +296,33 @@ test('passes the original question and bounded rewrite plan through the existing
   assert.equal(calls.length, 1)
   assert.equal(await host.verify([quote]), null)
   host.close()
+})
+
+
+test('invalid optional rewrite retries exactly once with unchanged original, intent and format', async () => {
+  const { host, calls, replies } = fixture()
+  replies.rejectRewrite = true
+  const args = { query: '帮我找 P2 的 Word 验收通知', file_type: 'word', intent: 'file', rewrite_terms: ['两字'] }
+  const result = await host.invoke(request(search, args))
+  assert.ok(result.hits.length)
+  assert.equal(result.rewrite_discarded, true)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(JSON.parse(calls[1].arguments), { query: args.query, file_type: 'word', intent: 'file' })
+  assert.notEqual(calls[0].id, calls[1].id)
+  assert.equal(await host.verify([quote]), null)
+})
+
+test('invalid legacy plan and grant/source/transport failures never trigger rewrite retry', async () => {
+  const args = { query: 'P2 交付记录', rewrite_terms: ['两字'] }
+  for (const error of ['grant_unavailable', 'source_changed', 'busy', 'unavailable', 'invalid_query']) {
+    const { host, calls, replies } = fixture()
+    replies.rejected = true
+    replies.raw = JSON.stringify({ error })
+    assert.deepEqual(await host.invoke(request(search, args)), { error })
+    assert.equal(calls.length, 1)
+  }
+  const { host, calls, replies } = fixture()
+  replies.rejectRewrite = true
+  assert.deepEqual(await host.invoke(request(search, { ...args, terms: ['交付记录'] })), { error: 'invalid_terms' })
+  assert.equal(calls.length, 1)
 })

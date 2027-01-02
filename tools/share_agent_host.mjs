@@ -151,8 +151,23 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
     }
     if (call.name === readPage) return invokePage(call.arguments)
     const request = { type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments }
-    const result = await dispatch(request)
+    let result = await dispatch(request)
     requireOpen()
+    // Optional semantic hints must not turn a valid original into "no evidence".
+    // The backend validates malformed terms before dispatch; retry exactly once
+    // with the unchanged original and other constraints. Never retry access,
+    // source, format or transport errors, or a conflicting legacy terms plan.
+    if (request.name === search && result.error === 'invalid_terms') {
+      let args
+      try { args = JSON.parse(request.arguments) } catch { return result }
+      if (args && typeof args === 'object' && !Array.isArray(args) &&
+          Object.hasOwn(args, 'rewrite_terms') && !Object.hasOwn(args, 'terms')) {
+        const { rewrite_terms: discarded, ...original } = args
+        result = await dispatch({ ...request, id: randomUUID(), arguments: JSON.stringify(original) })
+        requireOpen()
+        if (!result.error) result = { ...result, rewrite_discarded: true }
+      }
+    }
     if (result.error) return result
     if (request.name === search) {
       for (const hit of result.hits) {
