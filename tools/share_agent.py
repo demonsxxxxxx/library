@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
@@ -25,8 +26,10 @@ from library.share_index.extract import PUBLISHED_READERS
 from library.share_index.grant import GrantUnavailable
 from library.share_index.navigation import notice_reply
 from library.share_index.question import (
+    FORMAT_SUFFIXES,
     RELATED_HINT,
     QuestionScope,
+    allows_semantic_rewrite,
     fact_terms,
     parse_question,
     project_folder_query,
@@ -42,7 +45,13 @@ def _tools(pages=False):
         {
             "name": "share_search",
             "description": (
-                "提交完整原问。明确的事实问题查空时会自动补搜。缺证时保留原问，terms 填 1–3 个至少三字的正文短语。"
+                "提交完整原问（仅用已确认的上下文补全指代）。自然语言事实题先理解对象、动作和所求字段，"
+                "在首次调用中用 rewrite_terms 给出至多两个可能出现在正式文件中的不同检索短语（至少三字）；"
+                "明确找文件时 intent=file，查事实时 intent=fact；明确 PDF、Excel、Word 时填 file_type，保留原问里的格式和范围。"
+                "例如‘被打回后多久要再交’可尝试‘材料补正期限’和‘重新提交时限’。不要推断项目、地区、阶段、"
+                "版本、时间、数值或结论，不要放宽限制。原问和改写一起查，rewrite_only 为真表示仅改写命中，仍是候选。"
+                "明确引号、文件名、原页和目录请求不改写。缺证时保留原问，terms 填 1–3 个至少三字的正文短语。"
+                "补搜项无效时明确报错，可移除 rewrite_terms 后重试一次原问；冲突范围或格式不能放宽。"
                 "window_full 表示候选可能截断，请用更具体的词补搜。readable 为真时可回读文字。"
                 "相关词命中仅表示部分重合。回读后核对主体、版本、单位及例外，缺证时补查或说明缺口。"
                 "relative_path 为相对路径。查目录时用命中文件的父目录定位。path_only 为真时仅供定位，禁止据此回答内容或引用。"
@@ -53,6 +62,15 @@ def _tools(pages=False):
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "intent": {"type": "string", "enum": ["file", "fact"]},
+                    "file_type": {"type": "string", "enum": sorted(FORMAT_SUFFIXES)},
+                    "rewrite_terms": {
+                        "type": "array",
+                        "description": "自然语言问题的正式业务短语，原问保持不变；不适用于精确查找。",
+                        "minItems": 1,
+                        "maxItems": 2,
+                        "items": {"type": "string", "minLength": 3, "maxLength": 80},
+                    },
                     "terms": {
                         "type": "array",
                         "minItems": 1,
@@ -205,14 +223,17 @@ async def _render_page(raw: bytes, page: int) -> bytes | None:
     return jpeg
 
 
-def _ranked_hits(groups: list[list[dict]]) -> list[dict]:
+def _ranked_hits(groups: list[list[dict]], *, original: list[dict] | None = None) -> list[dict]:
     """Fuse independent phrases by rank, preserving round-robin order on ties."""
     unique = []
+    signatures = set()
     for group in groups:
         paths = {}
         for hit in group:
             paths.setdefault(hit["path"], hit)
-        if paths:
+        signature = frozenset(paths)
+        if paths and signature not in signatures:
+            signatures.add(signature)
             unique.append(list(paths.values()))
     if len(unique) == 1:
         return unique[0]
@@ -224,7 +245,22 @@ def _ranked_hits(groups: list[list[dict]]) -> list[dict]:
                 path = hit["path"]
                 first.setdefault(path, hit)
                 scores[path] = scores.get(path, 0.0) + 1 / (60 + rank)
-    return [first[path] for path in sorted(first, key=scores.__getitem__, reverse=True)]
+    ranked = [first[path] for path in sorted(first, key=scores.__getitem__, reverse=True)]
+    if original:
+        # Reserve the original's first three *distinct* readable originals.
+        # Related-word suggestions are removed by the caller, not promoted.
+        leads = []
+        digests = set()
+        for hit in original:
+            candidate = hit["candidate"]
+            if isinstance(candidate, _Candidate) and (candidate.readable or candidate.page_readable) and candidate.digest not in digests:
+                leads.append(hit)
+                digests.add(candidate.digest)
+            if len(leads) == 3:
+                break
+        protected = {hit["path"] for hit in leads}
+        return leads + [hit for hit in ranked if hit["path"] not in protected]
+    return ranked
 
 
 def _evidence_first(ready: list[dict], candidates: dict[str, _Candidate]) -> list[dict]:
@@ -381,7 +417,7 @@ class _Session:
                 raise GrantUnavailable
             for hit in raw:
                 path = hit["path"]
-                if not valid_path(path) or not scope.matches(path.rpartition("/")[0]):
+                if not valid_path(path) or not scope.matches_path(path):
                     continue
                 candidate = self._candidate(path)
                 if candidate is None or (body_only and not isinstance(candidate, _Candidate)):
@@ -391,7 +427,7 @@ class _Session:
 
     @staticmethod
     def _scoped_phrase(scope: QuestionScope, term: str) -> str:
-        label = " ".join((*scope.codes, *scope.regions, *scope.stages))
+        label = scope.label()
         return f"查一下 {label} 《{term}》"
 
     async def _window(
@@ -425,14 +461,55 @@ class _Session:
 
     async def _search(self, args):
         query = args.get("query")
-        if set(args) - {"query", "terms"} or not _phrase(query, maximum=160):
+        if set(args) - {"query", "terms", "rewrite_terms", "intent", "file_type"} or not _phrase(query, maximum=160):
             return {"error": "invalid_query"}
         scope = QuestionScope.parse(query)
-        if max(len(scope.codes), len(scope.stages), len(scope.regions)) > 1:
+        if scope.ambiguous:
             return {"error": "ambiguous_scope"}
+        intent = args.get("intent")
+        if "intent" in args and intent not in ("file", "fact"):
+            return {"error": "invalid_query"}
+        file_type = args.get("file_type")
+        # A model hint cannot invent/replace explicit constraints.
+        if "file_type" in args and (not isinstance(file_type, str) or scope.formats != {file_type}):
+            return {"error": "invalid_query"}
         anchors = fact_terms(query)
-        prefix = scope.codes[0] if scope.codes else ""
+        prefix = scope.label()
         queries = [query]
+        rewrites = []
+        if "rewrite_terms" in args:
+            proposed = args["rewrite_terms"]
+            if (
+                "terms" in args
+                or not isinstance(proposed, list)
+                or not 1 <= len(proposed) <= 2
+                or not all(_phrase(term, 3) for term in proposed)
+            ):
+                return {"error": "invalid_terms"}
+            if allows_semantic_rewrite(query):
+                seen = {unicodedata.normalize("NFKC", query).casefold().strip()}
+                for term in proposed:
+                    term = term.strip()
+                    key = unicodedata.normalize("NFKC", term).casefold()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    # The model cannot introduce constraints or query syntax.
+                    # Quoting makes the phrase literal, not an instruction.
+                    proposed_scope = QuestionScope.parse(term)
+                    if any(mark in term for mark in ('《', '》', '“', '”', '「', '」', '‘', '’', '"', "'")):
+                        return {"error": "invalid_terms"}
+                    if (
+                        not set(proposed_scope.codes) <= set(scope.codes)
+                        or not proposed_scope.regions <= scope.regions
+                        or not proposed_scope.stages <= scope.stages
+                        or not proposed_scope.formats <= scope.formats
+                    ):
+                        continue
+                    phrase = self._scoped_phrase(scope, term)
+                    parsed = parse_question(phrase)
+                    if len(phrase) <= 160 and parsed and parsed.terms == (term,) and parsed.scope == scope:
+                        rewrites.append(phrase)
         if "terms" in args:
             terms = args["terms"]
             if (
@@ -467,15 +544,13 @@ class _Session:
         suggestions = []
         if groups[0] and groups[0][0]["excerpt"] == RELATED_HINT:
             suggestions, groups[0] = groups[0], []
-        if folder and not groups[0]:
-            group, clipped = await self._window(prefix, scope)
-            groups.append(group)
-            full |= clipped
-        elif not explicit and anchors:
+        original_paths = {hit["path"] for hit in [*groups[0], *suggestions]}
+        rewrite_paths = set()
+        if not folder and not explicit and anchors:
             for term in anchors:
                 if not budget or self._can_read(groups[-1]):
                     break
-                scoped = bool(scope.stages or scope.regions)
+                scoped = bool(scope.stages or scope.regions or scope.formats)
                 phrase = self._scoped_phrase(scope, term) if scoped else prefix + "::" + term
                 if len(phrase) > 160:
                     continue
@@ -487,10 +562,23 @@ class _Session:
                     group = await self._scoped_body(term, scope)
                 groups.append(group)
 
+        original_paths.update(hit["path"] for group in groups for hit in group)
+        baseline_ranked = _ranked_hits(groups)
+        executed_rewrites = []
+        for phrase in rewrites:
+            if budget <= 0:
+                break
+            budget -= 1
+            group, clipped = await self._window(phrase, scope)
+            full |= clipped
+            rewrite_paths.update(hit["path"] for hit in group)
+            groups.append(group)
+            executed_rewrites.append(phrase)
+
         ready = []
         locations = []
         pending = {}
-        ranked = _ranked_hits(groups)
+        ranked = _ranked_hits(groups, original=baseline_ranked if executed_rewrites else None)
         confirmed = {hit["path"] for hit in ranked}
         ranked.extend(hit for hit in suggestions if hit["path"] not in confirmed)
         for hit in ranked:
@@ -510,6 +598,8 @@ class _Session:
                 "hint": hit["excerpt"] if body else f"{candidate.size:,} B",
                 "readable": bool(body and body.readable),
             }
+            if executed_rewrites:
+                result["rewrite_only"] = path in rewrite_paths and path not in original_paths
             if self.pages:
                 result["page_readable"] = bool(body and body.page_readable)
             if body:
@@ -517,12 +607,20 @@ class _Session:
                 ready.append(result)
             else:
                 locations.append(result)
-        if anchors:
+        if anchors or executed_rewrites:
             ready = _evidence_first(ready, pending)
         if suggestions and confirmed:
             ready.sort(key=lambda hit: hit["hint"] == RELATED_HINT)
         hits = ready[:3] + locations[:2] + ready[3:] + locations[2:]
         request = parse_question(query)
+        if intent == "file" and request and request.terms:
+            from library.share_index.path_hints import norm, title_rank
+
+            # A correct name/format is a useful result even without a reader.
+            # Do not change the fact-reading/citation contract.
+            titles = [norm(term) for term in request.terms]
+            hits.sort(key=lambda hit: -max(title_rank(hit["relative_path"], term) for term in titles))
+        # Stable sort keeps title ranking within each role, with replies last.
         if request and len(request.terms) == 1:
             hits.sort(key=lambda hit: notice_reply(hit["relative_path"], request.terms[0]))
         # Only a returned candidate can be read in this session.

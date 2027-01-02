@@ -31,6 +31,15 @@ function uniqueSpan(passage, quote) {
   return { start, end: start + Array.from(quote).length }
 }
 
+function withoutOptionalRewrite(raw) {
+  let args
+  try { args = JSON.parse(raw) } catch { return null }
+  if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      !Object.hasOwn(args, 'rewrite_terms') || Object.hasOwn(args, 'terms')) return null
+  const { rewrite_terms: discarded, ...original } = args
+  return original
+}
+
 // Keep one instance per private investigation. The regular AgentLoop supplies
 // log: {turn, step}, which records arguments and result content in the Session.
 // Only enable pages with the same private MCP client's bound callTool. The
@@ -59,7 +68,7 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
     return { error: publicErrors.has(code) ? code : 'unavailable' }
   }
 
-  function payloadOf(result, expectedBlocks) {
+  function payloadOf(result, expectedBlocks, canRetryRewrite = false) {
     const blocks = result?.content
     if (!Array.isArray(blocks) || blocks.length !== (result.isError ? 1 : expectedBlocks) ||
         blocks[0]?.type !== 'text' || typeof blocks[0].text !== 'string') return failed()
@@ -71,11 +80,14 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
     } catch {
       return failed()
     }
+    // This validation error precedes any backend search. Keep existing evidence
+    // in place until the retry resolves so concurrent invalidations still win.
+    if (canRetryRewrite && payload?.error === 'invalid_terms') return { error: 'invalid_terms' }
     if (result.isError || payload?.error) return failed(payload?.error)
     return payload
   }
 
-  async function dispatch(call) {
+  async function dispatch(call, canRetryRewrite = false) {
     requireOpen()
     let batch
     try {
@@ -89,7 +101,7 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
     const entries = batch?.results
     const item = entries?.[0]
     if (entries?.length !== 1 || item?.callId !== call.id) return failed()
-    const payload = payloadOf(item.result, 1)
+    const payload = payloadOf(item.result, 1, canRetryRewrite)
     if (payload?.error) return payload
     const rows = call.name === search ? payload?.hits : payload?.passages
     if (!Array.isArray(rows) || rows.some(row => typeof row?.id !== 'string')) return failed()
@@ -151,8 +163,14 @@ export function shareInvestigation({ tools, agent, signal, callTool }) {
     }
     if (call.name === readPage) return invokePage(call.arguments)
     const request = { type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments }
-    const result = await dispatch(request)
+    const original = request.name === search ? withoutOptionalRewrite(request.arguments) : null
+    let result = await dispatch(request, original !== null)
     requireOpen()
+    if (original && result.error === 'invalid_terms') {
+      result = await dispatch({ ...request, id: randomUUID(), arguments: JSON.stringify(original) })
+      requireOpen()
+      if (!result.error) result = { ...result, rewrite_discarded: true }
+    }
     if (result.error) return result
     if (request.name === search) {
       for (const hit of result.hits) {

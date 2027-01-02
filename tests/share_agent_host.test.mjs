@@ -32,9 +32,11 @@ function fixture({ callTool, pdfId = 'pdf1' } = {}) {
         ? { hits: [{ id: entry.id, title: '交付记录', readable: true }] }
         : { passages: [{ ...entry, evidence_id: 'e' + (calls.length - 1) }] }
       if (payload.hits) payload.hits.push({ id: pdfId, readable: false, page_readable: true })
+      const badRewrite = replies.rejectRewrite && Object.hasOwn(JSON.parse(call.arguments), 'rewrite_terms')
+      if (!badRewrite && replies.exception) throw replies.exception
       const result = {
-        isError: replies.rejected,
-        content: [{ type: 'text', text: replies.raw ?? (replies.rejected ? 'private error' : JSON.stringify(payload)) }],
+        isError: replies.rejected || !!badRewrite,
+        content: [{ type: 'text', text: badRewrite ? JSON.stringify({ error: 'invalid_terms' }) : replies.raw ?? (replies.rejected ? 'private error' : JSON.stringify(payload)) }],
         meta: { secret: 'private meta' },
       }
       return { results: [{ callId: call.id, result }] }
@@ -284,4 +286,90 @@ test('closing after the raw response also prevents evidence registration and ima
   queueMicrotask(host.close)
   await assert.rejects(pending, /closed/)
   assert.equal(await host.verify([pageCitation]), null)
+})
+
+test('passes the original question and bounded rewrite plan through the existing private tool', async () => {
+  const { host, calls } = fixture()
+  const args = { query: '打回来了多久再交？', rewrite_terms: ['材料补正期限', '重新提交时限'] }
+  const result = await host.invoke(request(search, args))
+  assert.ok(result.hits.length)
+  assert.deepEqual(JSON.parse(calls[0].arguments), args)
+  assert.equal(calls.length, 1)
+  assert.equal(await host.verify([quote]), null)
+  host.close()
+})
+
+
+test('invalid optional rewrite retries exactly once with unchanged original, intent and format', async () => {
+  const { host, calls, replies } = fixture()
+  replies.rejectRewrite = true
+  const args = { query: '帮我找 P2 的 Word 验收通知', file_type: 'word', intent: 'file', rewrite_terms: ['两字'] }
+  const result = await host.invoke(request(search, args))
+  assert.ok(result.hits.length)
+  assert.equal(result.rewrite_discarded, true)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(JSON.parse(calls[1].arguments), { query: args.query, file_type: 'word', intent: 'file' })
+  assert.notEqual(calls[0].id, calls[1].id)
+  assert.equal(await host.verify([quote]), null)
+})
+
+test('successful rewrite fallback preserves earlier evidence for a fresh verification read', async () => {
+  const { host, find, fetch, calls, replies } = fixture()
+  await find()
+  await fetch()
+  replies.rejectRewrite = true
+  replies.raw = JSON.stringify({ hits: [{ id: 'file2' }] })
+  const result = await host.invoke(request(search, { query: '验收通知', rewrite_terms: ['两字'] }))
+  assert.deepEqual(result, { hits: [{ id: 'file2' }], rewrite_discarded: true })
+  replies.raw = undefined
+  assert.deepEqual(await host.verify([quote]), [{ id: 'file1', evidence_id: 'e1', start: 25, end: 31 }])
+  assert.deepEqual(calls.map(call => call.name), [search, read, search, search, read])
+  assert.equal(calls[4].arguments, calls[1].arguments)
+})
+
+test('a failed rewrite fallback invalidates earlier evidence even after the service recovers', async () => {
+  for (const error of ['invalid_terms', 'grant_unavailable', 'source_changed', 'busy', 'unavailable']) {
+    const { host, find, fetch, calls, replies } = fixture()
+    await find()
+    await fetch()
+    replies.rejectRewrite = true
+    replies.rejected = true
+    replies.raw = JSON.stringify({ error })
+    if (error === 'unavailable') replies.exception = new Error('private transport error')
+    assert.deepEqual(await host.invoke(request(search, { query: '验收通知', rewrite_terms: ['两字'] })), { error })
+    replies.rejected = false
+    replies.raw = undefined
+    replies.exception = undefined
+    assert.equal(await host.verify([quote]), null)
+    assert.deepEqual(calls.map(call => call.name), [search, read, search, search])
+  }
+})
+
+test('a successful rewrite fallback cannot restore evidence invalidated by a concurrent source change', async () => {
+  const { host, find, fetch, page, reply, replies } = pageFixture()
+  await find()
+  await fetch()
+  replies.rejectRewrite = true
+  replies.raw = JSON.stringify({ hits: [] })
+  const pending = host.invoke(request(search, { query: '验收通知', rewrite_terms: ['两字'] }))
+  reply.error = 'source_changed'
+  assert.deepEqual(await page(), { error: 'source_changed' })
+  assert.equal((await pending).rewrite_discarded, true)
+  replies.raw = undefined
+  assert.equal(await host.verify([quote]), null)
+})
+
+test('invalid legacy plan and grant/source/transport failures never trigger rewrite retry', async () => {
+  const args = { query: 'P2 交付记录', rewrite_terms: ['两字'] }
+  for (const error of ['grant_unavailable', 'source_changed', 'busy', 'unavailable', 'invalid_query']) {
+    const { host, calls, replies } = fixture()
+    replies.rejected = true
+    replies.raw = JSON.stringify({ error })
+    assert.deepEqual(await host.invoke(request(search, args)), { error })
+    assert.equal(calls.length, 1)
+  }
+  const { host, calls, replies } = fixture()
+  replies.rejectRewrite = true
+  assert.deepEqual(await host.invoke(request(search, { ...args, terms: ['交付记录'] })), { error: 'invalid_terms' })
+  assert.equal(calls.length, 1)
 })

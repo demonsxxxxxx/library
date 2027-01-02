@@ -471,7 +471,17 @@ class BodyQueue:
         path_filter, _, query = query.rpartition("::")
         with self.store._transaction() as db:
             db.execute("BEGIN")
-            matches = self.match_ids(db, query, path_filter)
+            # A canonical project/region/stage/format prefix is a structural
+            # scope, not a substring (P2 must not match P20 or another parent).
+            from .question import QuestionScope
+
+            scope = QuestionScope.parse(path_filter)
+            scoped = bool(scope.label()) and path_filter.strip().casefold() == scope.label().casefold()
+            if scoped and scope.ambiguous:
+                return []
+            if scoped:
+                db.create_function("in_question_scope", 1, scope.matches_path)
+            matches = self.match_ids(db, query, "" if scoped else path_filter, scoped=scoped)
             hints = self.locations(db, (query,), matches)
         return [dict(id=path, path=path, excerpt=hint) for path, hint in hints.items()]
 

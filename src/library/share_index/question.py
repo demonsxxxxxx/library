@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from library.share_index.connector import valid_path
 
@@ -18,6 +19,38 @@ _STAGE = re.compile(r"(?<![A-Z0-9])(?:IND|BLA|NDA)(?![A-Z0-9])", re.I | re.ASCII
 
 _QUOTED = re.compile(r"""“([^”]+)”|「([^」]+)」|《([^》]+)》|"([^"]+)"|'([^']+)'|‘([^’]+)’""")
 _WIDE = re.compile(r"[０-９Ａ-Ｚａ-ｚ]")
+# Explicit file formats are independent of business document kinds. Do not
+# reinterpret a quoted title or a literal extension/path as a format request.
+_FORMAT = re.compile(r"(?<![A-Z0-9.])(?:PDF|EXCEL|XLSX?|WORD|DOCX?)(?![A-Z0-9])", re.I | re.ASCII)
+_FILE_EXTENSION = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|txt)\b", re.I)
+_EXCLUDED_FORMAT = re.compile(
+    r"(?:不要|不需要|不是|不含|不包含|不包括|排除|除了|非|NOT\s+)[^，,。？！?]{0,5}?" + _FORMAT.pattern
+    + "|" + _FORMAT.pattern + r"\s*(?:格式|版本|版|文件|文档)?\s*(?:除外|以外|不要|不需要)",
+    re.I,
+)
+_FORMAT_TYPES = {
+    "PDF": "pdf", "EXCEL": "excel", "XLS": "excel", "XLSX": "excel",
+    "WORD": "word", "DOC": "word", "DOCX": "word",
+}
+FORMAT_SUFFIXES = {"pdf": (".pdf",), "excel": (".xls", ".xlsx"), "word": (".doc", ".docx")}
+
+
+def _format_tokens(text: str) -> frozenset[str]:
+    return frozenset(_FORMAT_TYPES[m.upper()] for m in _FORMAT.findall(text))
+
+
+def _strip_formats(text: str) -> str:
+    # Quoted text remains lexical evidence, not a structural condition.
+    chunks = []
+    start = 0
+    for match in _QUOTED.finditer(text):
+        chunks.append(re.sub(_FORMAT.pattern + r"\s*(?:格式|版本|版|文件|文档)?(?:的)?", " ", text[start:match.start()], flags=_FORMAT.flags))
+        chunks.append(match[0])
+        start = match.end()
+    chunks.append(re.sub(_FORMAT.pattern + r"\s*(?:格式|版本|版|文件|文档)?(?:的)?", " ", text[start:], flags=_FORMAT.flags))
+    return "".join(chunks)
+
+
 _VERSION_REQUEST = re.compile(r"哪(?:一|个)?版本?|最新版")
 
 
@@ -36,16 +69,26 @@ class QuestionScope:
     codes: tuple[str, ...]
     regions: frozenset[str]
     stages: frozenset[str]
+    formats: frozenset[str] = frozenset()
+    unsupported_format: bool = False
 
     @classmethod
     def parse(cls, query: str) -> QuestionScope:
         # Identifiers inside a title belong to the search phrase.
         text = unicodedata.normalize("NFKC", _QUOTED.sub(" ", query)).upper()
-        return cls(_codes(text), frozenset(_REGION.findall(text)), frozenset(_STAGE.findall(text)))
+        literal = _FILE_EXTENSION.search(text) or any(x in text for x in ("/", "\\", "::"))
+        formats = frozenset() if literal else _format_tokens(text)
+        negative = bool(formats and _EXCLUDED_FORMAT.search(text))
+        return cls(_codes(text), frozenset(_REGION.findall(text)), frozenset(_STAGE.findall(text)), formats, negative)
 
     def matches(self, directory: str) -> bool:
         path = unicodedata.normalize("NFKC", directory).upper()
         if self.codes:
+            # A nested mention cannot reassign a file to a different project.
+            # Until a verified project-root map exists, reject conflicting
+            # identifiers anywhere on the directory branch.
+            if _codes(path) != self.codes:
+                return False
             # Ignore market/stage names above the project itself.
             project = next((m for m in _CODE.finditer(path) if m[0] == self.codes[0]), None)
             if project is None:
@@ -57,11 +100,25 @@ class QuestionScope:
             not self.stages or set(_STAGE.findall(path)) == self.stages
         )
 
+    def matches_path(self, path: str) -> bool:
+        if self.ambiguous:
+            return False
+        if self.formats and PurePosixPath(path).suffix.casefold() not in FORMAT_SUFFIXES[next(iter(self.formats))]:
+            return False
+        return self.matches(path.rpartition("/")[0])
+
+    def label(self) -> str:
+        return " ".join((*self.codes, *sorted(self.regions), *sorted(self.stages), *sorted(self.formats)))
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.unsupported_format or max(len(self.codes), len(self.regions), len(self.stages), len(self.formats)) > 1
+
     def directories(self, directories: Iterable[str]) -> list[str]:
         """Choose the first confirmed directory on each authorized branch."""
         if (
-            not (self.codes or self.stages)
-            or max(len(self.codes), len(self.regions), len(self.stages)) > 1
+            not (self.codes or self.stages or self.regions)
+            or self.ambiguous
         ):
             return []
         matches: dict[str, None] = {}
@@ -154,14 +211,17 @@ def _page_terms(text: str) -> tuple[str, str] | None:
 
 
 def _without_scope(query: str, normalized: str, scope: QuestionScope) -> str:
-    text = (normalized if scope.codes or scope.stages else query).strip().rstrip("?？。!！")
-    if scope.codes or scope.stages:
+    text = (normalized if scope.codes or scope.stages or scope.regions else query).strip().rstrip("?？。!！")
+    if scope.codes or scope.stages or scope.regions:
         text = _CODE.sub(lambda m: " " if m[0].upper() in scope.codes else m[0], text)
         if scope.stages:
             text = re.sub(_STAGE.pattern + r"\s*(?:阶段)?", "", text, flags=_STAGE.flags)
         text = _REGION.sub("", text)
         text = re.sub(r"\(\s*\)", "", text)
         text = re.sub(r"项目(?:的)?(?=\s|的|,|$)", "", text)
+    if scope.formats:
+        text = _strip_formats(text)
+        text = re.sub(r"\s+", " ", text)
     return re.sub(r"^(?:请问|请|麻烦)?(?:我要写|我想写)?[ ,，]*", "", text.strip())
 
 
@@ -196,7 +256,7 @@ def fact_terms(query: str) -> tuple[str, ...]:
     if _QUOTED.search(query) or any(x in normalized for x in ("/", "\\", "::")):
         return ()
     scope = QuestionScope.parse(query)
-    if max(len(scope.codes), len(scope.stages), len(scope.regions)) > 1:
+    if scope.ambiguous:
         return ()
     text, check = _CHECK_FIELD.subn("", _without_scope(query, normalized, scope))
     text = _FIND.sub("", text)
@@ -246,9 +306,11 @@ def parse_question(query: str) -> Question | None:
     if quoted:
         return Question(scope, _specific(quoted))
     text, ask = _ASK.subn("", text)
-    if not (find or ask):
+    if not (find or ask or scope.formats):
         return None
     subject = _phrase(text)
+    if scope.formats:
+        subject = re.sub(r"\s*(?:那个|那份|那张|这份|这一份)\s*$", "", subject).strip()
     subject = re.sub(r"(?:的(?:文件|资料|原件|文档))?(?:吗|呢)?$", "", subject)
     if shared := _PARALLEL.fullmatch(subject):
         terms = _specific(name + shared[2] for name in re.split("[和与及、]", shared[1]))
@@ -277,7 +339,7 @@ def related_terms(query: str, scope: QuestionScope) -> tuple[str, ...]:
     if (
         _QUOTED.search(normalized)
         or any(marker in normalized for marker in ("/", "\\", "::"))
-        or max(len(scope.codes), len(scope.regions), len(scope.stages)) > 1
+        or scope.ambiguous
         or _page_terms(normalized.rstrip("?!。"))
         or not re.search(
             r"[?？]|^(?:请问|请查|查找|查询|找一下)|哪|什么|多少|几|谁|能否|有没有|怎么|[吗呢]$"
@@ -289,6 +351,8 @@ def related_terms(query: str, scope: QuestionScope) -> tuple[str, ...]:
     # Keep identifiers in the scope predicate. Matching a project code alone
     # would promote every document in that project to a fact candidate.
     text = _REGION.sub(" ", _STAGE.sub(" ", _CODE.sub(" ", normalized)))
+    if scope.formats:
+        text = _strip_formats(text)
     text = re.sub(
         r"麻烦|请问|帮我|给我|一下|怎么|哪里|哪个|什么|多少|分别|有没有|能不能|的|了吗", " ", text
     )
@@ -299,3 +363,22 @@ def related_terms(query: str, scope: QuestionScope) -> tuple[str, ...]:
             if not _GENERIC.fullmatch(token):
                 terms[token] = None
     return tuple(terms)[:24]
+
+
+def allows_semantic_rewrite(query: str) -> bool:
+    """Only expand natural questions; literal and navigation semantics are exact."""
+    text = unicodedata.normalize("NFKC", query).strip()
+    scope = QuestionScope.parse(query)
+    request = parse_question(query)
+    if (
+        _QUOTED.search(text)
+        or any(marker in text for marker in ("/", "\\", "::"))
+        or _FILE_EXTENSION.search(text)
+        or _page_terms(text.rstrip("?!？。！"))
+        or project_folder_query(query, scope)
+    ):
+        return False
+    return bool(
+        (request and request.terms)
+        or re.search(r"[?？]|哪|什么|多少|几|谁|能否|怎么|[吗呢]$|帮我|请问|核对|确认", text)
+    )
