@@ -546,11 +546,7 @@ class _Session:
             suggestions, groups[0] = groups[0], []
         original_paths = {hit["path"] for hit in [*groups[0], *suggestions]}
         rewrite_paths = set()
-        if folder and not groups[0]:
-            group, clipped = await self._window(prefix, scope)
-            groups.append(group)
-            full |= clipped
-        elif not explicit and anchors:
+        if not folder and not explicit and anchors:
             for term in anchors:
                 if not budget or self._can_read(groups[-1]):
                     break
@@ -617,14 +613,16 @@ class _Session:
             ready.sort(key=lambda hit: hit["hint"] == RELATED_HINT)
         hits = ready[:3] + locations[:2] + ready[3:] + locations[2:]
         request = parse_question(query)
-        if request and len(request.terms) == 1:
-            hits.sort(key=lambda hit: notice_reply(hit["relative_path"], request.terms[0]))
         if intent == "file" and request and request.terms:
             from library.share_index.path_hints import norm, title_rank
 
             # A correct name/format is a useful result even without a reader.
             # Do not change the fact-reading/citation contract.
-            hits.sort(key=lambda hit: -max(title_rank(hit["relative_path"], norm(term)) for term in request.terms))
+            titles = [norm(term) for term in request.terms]
+            hits.sort(key=lambda hit: -max(title_rank(hit["relative_path"], term) for term in titles))
+        # Stable sort keeps title ranking within each role, with replies last.
+        if request and len(request.terms) == 1:
+            hits.sort(key=lambda hit: notice_reply(hit["relative_path"], request.terms[0]))
         # Only a returned candidate can be read in this session.
         hits = hits[:25]
         self.candidates.update({h["id"]: pending[h["id"]] for h in hits if not h["path_only"]})

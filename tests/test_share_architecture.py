@@ -109,6 +109,51 @@ async def test_excel_location_is_not_sheet_evidence(owner, store):
         assert await call(session, "share_read", ids=[hit["id"]]) == {"error": "unavailable_candidate"}
 
 
+@pytest.mark.parametrize("folder", ["XY42（中国IND）", "XY42/中国/IND"])
+async def test_folder_lookup_filters_before_limit(owner, store, folder):
+    session, _ = owner
+    target = f"active/{folder}/data/项目清单.xlsx"
+    wrong = [(f"active/XY42/美国/NDA/{i}.xlsx", None) for i in range(26)]
+    _documents(session, store, [*wrong, (target, None), ("active/XY420（中国IND）/data/目录.xlsx", None)])
+    query = "XY42 中国 IND 的项目资料在哪个目录？"
+    result = await call(session, "share_search", query=query)
+    assert [h["relative_path"] for h in result["hits"]] == [target]
+    assert result["hits"][0]["path_only"]
+    assert not session.candidates
+
+
+@pytest.mark.parametrize("exclusion", ["PDF 除外", "不含 PDF", "ＰＤＦ格式以外", "不包括 PDF"])
+async def test_excluded_format_never_becomes_a_positive_filter(owner, store, exclusion):
+    session, queries = owner
+    _documents(session, store, [(f"active/P2/data/营业执照.{ext}", "营业执照") for ext in ("pdf", "docx")])
+    query = f"找一下 P2 营业执照，{exclusion}"
+    for plan in ({}, {"terms": ["营业执照"]}, {"file_type": "pdf"}):
+        assert await call(session, "share_search", query=query, **plan) == {"error": "ambiguous_scope"}
+    assert not queries
+    assert not store.search(query)
+
+
+@pytest.mark.parametrize("name", ["PDF_质量手册.docx", "Word 使用说明.pdf", "Excel_模板.PPTX"])
+async def test_format_word_in_literal_filename(owner, store, name):
+    session, queries = owner
+    target = f"active/P2/data/{name}"
+    _documents(session, store, [(target, None), ("active/P2/data/质量手册.pdf", None)])
+    assert [hit["path"] for hit in store.search(name)] == [target]
+    result = await call(session, "share_search", query=name, rewrite_terms=["质量手册"])
+    assert [hit["relative_path"] for hit in result["hits"]] == [target]
+    assert queries == [name]
+
+
+async def test_file_intent_preserves_notice_over_reply(owner, store):
+    session, _ = owner
+    original = "active/P2/data/关于资料补交通知书.pdf"
+    reply = "active/P2/data/资料补交通知书回复.docx"
+    _documents(session, store, [(original, None), (reply, "资料补交通知书回复")])
+    result = await call(session, "share_search", query="找一下 P2 资料补交通知书", intent="file")
+    assert [hit["relative_path"] for hit in result["hits"]] == [original, reply]
+    assert result["hits"][0]["path_only"]
+
+
 async def test_original_rank_survives_broad_correlated_rewrites(owner, store):
     session, queries = owner
     target = "active/P2/data/甲-正式说明.docx"

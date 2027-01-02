@@ -22,6 +22,12 @@ _WIDE = re.compile(r"[０-９Ａ-Ｚａ-ｚ]")
 # Explicit file formats are independent of business document kinds. Do not
 # reinterpret a quoted title or a literal extension/path as a format request.
 _FORMAT = re.compile(r"(?<![A-Z0-9.])(?:PDF|EXCEL|XLSX?|WORD|DOCX?)(?![A-Z0-9])", re.I | re.ASCII)
+_FILE_EXTENSION = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|txt)\b", re.I)
+_EXCLUDED_FORMAT = re.compile(
+    r"(?:不要|不需要|不是|不含|不包含|不包括|排除|除了|非|NOT\s+)[^，,。？！?]{0,5}?" + _FORMAT.pattern
+    + "|" + _FORMAT.pattern + r"\s*(?:格式|版本|版|文件|文档)?\s*(?:除外|以外|不要|不需要)",
+    re.I,
+)
 _FORMAT_TYPES = {
     "PDF": "pdf", "EXCEL": "excel", "XLS": "excel", "XLSX": "excel",
     "WORD": "word", "DOC": "word", "DOCX": "word",
@@ -70,11 +76,9 @@ class QuestionScope:
     def parse(cls, query: str) -> QuestionScope:
         # Identifiers inside a title belong to the search phrase.
         text = unicodedata.normalize("NFKC", _QUOTED.sub(" ", query)).upper()
-        formats = _format_tokens(text) if not any(x in text for x in ("/", "\\", "::")) else frozenset()
-        negative = bool(formats and re.search(
-            r"(?:不要|不需要|不是|排除|除了|非|NOT\s+)[^，,。？！?]{0,5}?" + _FORMAT.pattern,
-            text, re.I,
-        ))
+        literal = _FILE_EXTENSION.search(text) or any(x in text for x in ("/", "\\", "::"))
+        formats = frozenset() if literal else _format_tokens(text)
+        negative = bool(formats and _EXCLUDED_FORMAT.search(text))
         return cls(_codes(text), frozenset(_REGION.findall(text)), frozenset(_STAGE.findall(text)), formats, negative)
 
     def matches(self, directory: str) -> bool:
@@ -369,7 +373,7 @@ def allows_semantic_rewrite(query: str) -> bool:
     if (
         _QUOTED.search(text)
         or any(marker in text for marker in ("/", "\\", "::"))
-        or re.search(r"\.(?:pdf|docx?|xlsx?|pptx?|txt)\b", text, re.I)
+        or _FILE_EXTENSION.search(text)
         or _page_terms(text.rstrip("?!？。！"))
         or project_folder_query(query, scope)
     ):

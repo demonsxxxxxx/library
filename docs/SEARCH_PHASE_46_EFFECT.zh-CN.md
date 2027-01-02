@@ -2,6 +2,24 @@
 
 关联 [设计](SEARCH_PHASE_46_DESIGN.zh-CN.md) · [Issue #21](https://github.com/demonsxxxxxx/library/issues/21)
 
+## 2027-01-02 评审修复复测
+
+修复前的 `f62e343` 在新增 10 个 Python 场景和宿主引文回退成功场景中均复现问题。修复后用合成目录、实际检索代码及模拟传输验证以下行为。
+
+| 场景 | 结果 |
+|---|---|
+| 项目目录 | 括号及分层目录都找回唯一目标。26 份错误地区或阶段的文件被排除，单次检索只交付位置 |
+| 排除格式 | “PDF 除外”“不含 PDF”等请求返回 `ambiguous_scope`，原问、显式正文短语和格式参数均受约束 |
+| 精确文件名 | 标题中的 PDF、Word、Excel 保留字面含义，原文件名可以直接命中 |
+| 通知原件 | 即使回复件标题前缀更匹配，`intent=file` 仍将通知原件排在前面 |
+| 引文复开 | 无效改写回退成功后可以重新核验已有引用。重试失败或并发换源后旧引文失效 |
+
+本次使用 Windows、CPython 3.12、锁定依赖和 Node 24。下文列出的四个定向 Python 测试文件共 142 项通过，Node 宿主 22 项通过，修改的 Python 文件通过 Ruff。
+
+扩展套件选取 `tests/test_share_*.py`、`test_mcp_server_unit.py`、`test_catalogue_discovery.py` 和 `test_source_catalog.py`。相同环境下，修复前 392 通过、58 失败、10 跳过，修复后 402 通过、58 失败、10 跳过。逐项比对失败 ID 完全相同。部分失败涉及私有 WeKnora 运行时，仍需在具备依赖的环境复核。
+
+另将 112 条历史问法交给解析器回放，36 条格式问句均能提取指定格式并保留对应文种。16 条“能帮我把……翻出来吗”仍需宿主改写或相关词补搜。真实公盘、实际模型生成与桌面引用复开待验。
+
 ## 实测环境与边界
 
 2027-01-02，隔离 Linux，CPython 3.12、SQLite FTS5、锁定的项目依赖，Node 24。P45 对照为 PR #20 原候选树 `a1c948f9250bf1324433f4af293b1d1fa15c5395`（远程 `ffc293d8`）；P46 是本提交。相同的合成 SQLite Catalogue + 实际私有 MCP dispatch + httpx MockTransport 连接真实 catalogue 搜索；无 SMB、公盘、实际公司模型、线上服务或真实资料。故障反例特意构造，不代表业务问题总体分布。手工给定的补搜词不是模型改写准确率。

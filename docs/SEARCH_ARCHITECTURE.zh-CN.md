@@ -84,6 +84,8 @@ flowchart TB
     Search -->|"字面输入或无范围请求"| Literal["路径或正文直查"]
     Literal -->|"无范围问句未命中"| Terms["提取业务短语 · 分辨标题和页内定位词"]
     Scope -->|"范围成立且有具体对象"| Terms
+    Scope -->|"查项目目录"| Folder["在已确认的目录分支中取文件位置"]
+    Folder --> Hints
     Terms --> NameRank["路径候选 · 按标题和版本日期后缀排序再取前 25"]
     Terms --> BodyRank["授权正文 · 按范围筛选并定位命中页"]
     NameRank --> Retry["融合候选 · 普通查找保留精确标题，查页优先返回物理页"]
@@ -154,14 +156,14 @@ sequenceDiagram
         Source-->>Tools: 命中线索、原文位置或覆盖缺口
         opt 所有者调用 share_search
             opt 过滤后缺少可读证据且有明确线索和剩余预算
-                Tools->>Source: 按事件、字段或项目编号补搜
+                Tools->>Source: 按事件或字段补搜
                 Source-->>Tools: 候选或空结果
             end
             Tools->>Tools: 复核来源、当前授权、清单和已发布的正文修订
             Tools->>Tools: P45 改写短语沿用原问范围，原问与改写共用三次请求预算
             Tools->>Tools: P36 候选工具融合短语排名，事实题优先三份可读且内容不同的原件
             Tools->>Tools: 前五优先三条正文已就绪候选和两条仅路径线索，空位互补
-            Tools->>Tools: 明确查找通知时复核回复件排序
+            Tools->>Tools: 查文件时按标题排序，查通知时优先原件再列回复件
         end
         opt 所有者回读原文或原页
             Tools->>Source: 通过轻量视图实时核对来源与授权

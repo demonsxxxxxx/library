@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- 2027-01-02 · [P46 检索与引文复核](docs/SEARCH_PHASE_46_EFFECT.zh-CN.md) 修复项目目录查空、排除格式被当作必选、文件名被误识别、回复件排在通知原件前及改写回退丢失引文。定向 Python 142 项、Node 22 项通过。扩展测试与修复前有相同的 58 项失败。
+
 ### Changed
 
 - 2027-01-02 · [P46 检索架构收敛](docs/SEARCH_PHASE_46_DESIGN.zh-CN.md) 按 #21 先约束同一路径的项目和格式，再截断；保护原问证据和既有锚点预算，结构化意图及错误补搜安全降级。新增 10 项 Python、2 项 Node 通过；[效果、对照与未跑项](docs/SEARCH_PHASE_46_EFFECT.zh-CN.md)。

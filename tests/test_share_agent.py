@@ -367,13 +367,13 @@ async def test_project_directory_reuses_only_current_locations(owner, store):
     session, queries = owner
     add_listing(store, "active/P20/data/summary.docx", "active/Other/data/P2.txt")
     result = await call(session, "share_search", query="P2 的项目资料放在哪个目录？")
-    assert queries == ["P2 的项目资料放在哪个目录？", "P2"]
+    assert queries == ["P2 的项目资料放在哪个目录？"]
     (hit,) = result["hits"]
     assert hit["relative_path"] == B and hit["path_only"] and not hit["readable"]
     assert not session.candidates
     assert await call(session, "share_read", ids=[hit["id"]]) == {"error": "unavailable_candidate"}
     assert not (await call(session, "share_search", query="P2 签收协议放在哪个目录？"))["hits"]
-    assert len(queries) == 3
+    assert len(queries) == 2
 
 
 async def test_published_reader_and_exact_content_revision_are_both_required(

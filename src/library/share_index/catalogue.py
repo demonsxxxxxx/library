@@ -12,7 +12,14 @@ from library.share_index.connector import CatalogueSession, ConnectorError
 from library.share_index import partitions
 from library.share_index.navigation import DirectoryHint, directory_hint, notice_reply
 from library.share_index.path_hints import EXACT_TITLE, norm, title_rank
-from library.share_index.question import RELATED_HINT, QuestionScope, parse_question, prefers_recent, related_terms
+from library.share_index.question import (
+    RELATED_HINT,
+    QuestionScope,
+    parse_question,
+    prefers_recent,
+    project_folder_query,
+    related_terms,
+)
 from library.share_index.store import IndexStore
 from library.source_catalog.manifest import InventoryLedger
 
@@ -74,11 +81,12 @@ class CatalogueStore(IndexStore, InventoryLedger):
             db.execute("BEGIN")
             request = parse_question(query)
             scope = request.scope if request else QuestionScope.parse(query)
+            folder = project_folder_query(query, scope)
             hint = directory_hint(query, scope) if request is None else None
             related = related_terms(query, scope) if self.bodies else ()
-            if request is None and not hint and not related and not scope.formats:
+            if request is None and not hint and not related and not scope.formats and not folder:
                 return self._search_terms(db, (query,))
-            if scope.ambiguous or (request and not request.terms and (scope.codes or scope.stages or scope.regions or scope.formats)):
+            if scope.ambiguous or (request and not request.terms and scope.label() and not folder):
                 return []
             scopes = []
             if scope.codes or scope.stages or scope.regions:
@@ -105,6 +113,11 @@ class CatalogueStore(IndexStore, InventoryLedger):
                     return False
 
                 db.create_function("in_question_scope", 1, in_scope)
+                if folder:
+                    # The confirmed roots and per-path predicate supply all
+                    # constraints. Directory names need not contain a literal label.
+                    entries = self._path_metadata(db, "", tuple(scopes), rank_titles=False)
+                    return self._hits(list(entries), {p: size for p, (size, _) in entries.items()}, {})
             elif scope.formats:
                 in_scope = scope.matches_path
                 db.create_function("in_question_scope", 1, in_scope)
